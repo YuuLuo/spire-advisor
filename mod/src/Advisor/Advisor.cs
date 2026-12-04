@@ -1,3 +1,4 @@
+using MegaCrit.Sts2.Core.Context;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -355,9 +356,9 @@ public sealed class AdvisorLoop : IDisposable
         try
         {
             RunState? run = RunManager.Instance?.DebugOnlyGetState();
-            if (run != null && run.Players.Count == 1 && run.Players[0]?.Character?.Id != null)
+            if (run != null && LocalContext.GetMe(run) is { Character.Id: not null } me)
             {
-                return Labels.NormalizeCharacterId(run.Players[0].Character.Id.Entry);
+                return Labels.NormalizeCharacterId(me.Character.Id.Entry);
             }
         }
         catch { }
@@ -808,7 +809,7 @@ public sealed class AdvisorLoop : IDisposable
             _shownState = r.State;
             if (r.State == ScanState.Multiplayer)
             {
-                _hud.SetStatus(Labels.Chinese ? "多人对局：暂不支持" : "multiplayer run: not supported");
+                _hud.SetStatus(Labels.Chinese ? "暂时无法识别本机玩家" : "local player unavailable");
                 _hud.SetQuickActions(null);
             }
             else if (!_client.Connected)
@@ -1477,7 +1478,7 @@ public sealed class AdvisorLoop : IDisposable
         string floor = run == null ? "" : (zh ? $" · 第{run.CurrentActIndex + 1}幕 {run.TotalFloor}层" : $" · act {run.CurrentActIndex + 1} floor {run.TotalFloor}");
         if (d.Context is CombatContext cc && cc.State != null)
         {
-            var pcs = run?.Players[0].PlayerCombatState;
+            var pcs = run?.Players[d.ActingSeat].PlayerCombatState;
             return floor + (zh ? $" · 回合 {cc.State.RoundNumber}" : $" · turn {cc.State.RoundNumber}") + (pcs != null ? (zh ? $" · 能量 {pcs.Energy}" : $" · energy {pcs.Energy}") : "");
         }
         if (d.Context is CardSelectContext sc)

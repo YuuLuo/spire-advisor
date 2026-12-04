@@ -154,6 +154,9 @@ public sealed class FrameSource
             Encoder.Options.KnownDrawPositions = false;
             d.Episode?.DrawKnowledge.Clear();
         }
+        bool multiplayer = d.Episode!.Run.Players.Count > 1;
+        Encoder.Options.ViewMode = multiplayer ? 1 : 0;
+        Encoder.Options.ViewSeat = multiplayer ? d.ActingSeat : -1;
         Encoder.EncodeDecision(d, episodeId, stepId, autoSteps);
         return Encoder.Payload.ToArray();
     }

@@ -76,7 +76,7 @@ public static class SelectionCapture
     public static int PatchCount { get; private set; }
 
     /// <summary>The newest prompt whose Task is not complete; completed prompts are dropped.</summary>
-    public static SelectionPrompt? Top()
+    public static SelectionPrompt? Top(Player player)
     {
         for (int i = _open.Count - 1; i >= 0; i--)
         {
@@ -85,7 +85,14 @@ public static class SelectionCapture
                 _open.RemoveAt(i);
             }
         }
-        return _open.Count == 0 ? null : _open[_open.Count - 1];
+        for (int i = _open.Count - 1; i >= 0; i--)
+        {
+            if (ReferenceEquals(_open[i].Player, player))
+            {
+                return _open[i];
+            }
+        }
+        return null;
     }
 
     public static void Clear() => _open.Clear();
