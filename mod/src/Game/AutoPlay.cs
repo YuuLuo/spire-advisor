@@ -1,3 +1,4 @@
+using MegaCrit.Sts2.Core.Context;
 using System;
 using System.Linq;
 using System.Text.Json.Nodes;
@@ -157,7 +158,7 @@ public sealed class AutoPlay
         RunState? observedRun = RunManager.Instance.DebugOnlyGetState();
         if (observedRun != null && observedRun.Players.Count > 0)
         {
-            string? entry = observedRun.Players[0].Character?.Id.Entry;
+            string? entry = LocalContext.GetMe(observedRun)?.Character?.Id.Entry;
             if (!string.IsNullOrWhiteSpace(entry))
             {
                 _lastRunCharacter = entry.ToUpperInvariant();

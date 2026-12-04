@@ -64,7 +64,7 @@ public static class CombatDecision
         s_hooks.Begin(state);
         try
         {
-            CombatSeatInfo seat = info.SeatSlot(0, player);
+            CombatSeatInfo seat = info.SeatSlot(d.ActingSeat, player);
             NotReady why = CombatReadiness.Seat(cm, rm, player, true);
             seat.State = why;
             seat.ReadyToEndTurn = why == NotReady.ReadyToEndTurn;
