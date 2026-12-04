@@ -105,6 +105,77 @@ public sealed class ManagedServer : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr hObject);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetHandleInformation(IntPtr hObject, out uint lpdwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(IntPtr processHandle, int processInformationClass, IntPtr processInformation, int processInformationLength, out int returnLength);
+
+    private const uint HANDLE_FLAG_INHERIT = 0x1;
+    private const int ProcessHandleInformationClass = 51;
+    private const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
+
+    /// <summary>
+    /// .NET's Process.Start (UseShellExecute=false) calls CreateProcess with bInheritHandles=TRUE, so the
+    /// managed server (powershell -> python) would inherit every inheritable handle the game has open at that
+    /// moment -- including Godot's handles on profile save files (progress.save, current_run.save, prefs.save).
+    /// The long-lived server then keeps those files open and the game can no longer rename/delete them
+    /// ("Failed to rename file", "Error deleting path ... current_run.save"), which breaks saving, abandoning and
+    /// starting runs. Clear the inherit flag on all of the game's existing handles right before Start(); the
+    /// stdout/stderr pipes are created by Process.Start afterwards and are still inherited as intended.
+    /// </summary>
+    private static int ClearInheritableHandles()
+    {
+        if (!OperatingSystem.IsWindows()) return 0;
+        IntPtr self = Process.GetCurrentProcess().Handle;
+        int size = 64 * 1024;
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                int status = NtQueryInformationProcess(self, ProcessHandleInformationClass, buf, size, out int needed);
+                if (status == STATUS_INFO_LENGTH_MISMATCH)
+                {
+                    size = Math.Max(size * 2, needed + 4096);
+                    continue;
+                }
+                if (status < 0) return -1;
+
+                // PROCESS_HANDLE_SNAPSHOT_INFORMATION { ULONG_PTR NumberOfHandles; ULONG_PTR Reserved;
+                //   PROCESS_HANDLE_TABLE_ENTRY_INFO Handles[] { HANDLE HandleValue; ULONG_PTR HandleCount;
+                //   ULONG_PTR PointerCount; ACCESS_MASK GrantedAccess; ULONG ObjectTypeIndex;
+                //   ULONG HandleAttributes; ULONG Reserved; } }
+                long count = Marshal.ReadIntPtr(buf).ToInt64();
+                int headerSize = IntPtr.Size * 2;
+                int entrySize = IntPtr.Size * 3 + 16;
+                long maxEntries = (size - headerSize) / entrySize;
+                if (count > maxEntries) count = maxEntries;
+                int cleared = 0;
+                for (long i = 0; i < count; i++)
+                {
+                    IntPtr h = Marshal.ReadIntPtr(buf, (int)(headerSize + i * entrySize));
+                    if (GetHandleInformation(h, out uint flags) && (flags & HANDLE_FLAG_INHERIT) != 0
+                        && SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0))
+                    {
+                        cleared++;
+                    }
+                }
+                return cleared;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+        return -1;
+    }
+
     private readonly Config _cfg;
     private readonly string _modDir;
     private readonly string _dataDir;
@@ -939,6 +1010,19 @@ public sealed class ManagedServer : IDisposable
             if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
             {
                 return;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    int cleared = ClearInheritableHandles();
+                    Log.Info($"managed server: cleared inherit flag on {cleared} game handle(s) before launch");
+                }
+                catch (Exception e)
+                {
+                    Log.Warn("managed server: could not clear inheritable handles: " + e.Message);
+                }
             }
 
             if (!proc.Start())
