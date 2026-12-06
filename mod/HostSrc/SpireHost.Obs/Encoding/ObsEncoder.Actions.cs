@@ -25,7 +25,7 @@ public sealed partial class ObsEncoder
             int r = _w.AddRow(T.Actions);
             Span<int> row = _w.Row(T.Actions, r);
             row[ActionC.Verb] = (int)a.Verb;
-            row[ActionC.Seat] = a.Seat;
+            row[ActionC.Seat] = EffectiveActionSeat(a.Seat);
             (int table, int srcRow) = SourceRow(a);
             row[ActionC.SrcTable] = table;
             row[ActionC.SrcRow] = srcRow;

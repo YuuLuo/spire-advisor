@@ -53,6 +53,12 @@ public sealed partial class ObsEncoder
     public EncoderOptions Options = new EncoderOptions();
     public readonly EncoderStats Stats = new EncoderStats();
 
+    /// <summary>
+    /// Optional Solo-Seat Projection: when non-null, projects a multiplayer run onto this single player as seat 0
+    /// (<c>n_seats = 1</c>) so solo-trained models run with zero OOD shift. Null keeps single/multi-seat encoding bit-identical.
+    /// </summary>
+    public Player? SoloPlayer;
+
     /// <summary>Frames encoded by all encoders of this process (module counter obs.frames_encoded).</summary>
     public static long FramesEncodedTotal;
     public int CatalogHash;
@@ -102,7 +108,7 @@ public sealed partial class ObsEncoder
     {
         long t0 = Stopwatch.GetTimestamp();
         Begin(d.Episode, d);
-        EncodeBody(d.Kind, d.SubKind, d.ActingSeat);
+        EncodeBody(d.Kind, d.SubKind, EffectiveActingSeat());
         EncodeActions(d);
         Lap(7);
         Finish(MsgType.Obs, episodeId, stepId, autoSteps, Result.InProgress, t0);
@@ -159,7 +165,7 @@ public sealed partial class ObsEncoder
         _ctx = ctx;
         _run = ctx.Run;
         _d = d;
-        _nSeats = _run.Players.Count;
+        _nSeats = SoloPlayer != null ? 1 : _run.Players.Count;
         CombatManager cm = CombatManager.Instance;
         _inCombat = cm.IsInProgress && _run.CurrentRoom is CombatRoom;
         _cs = _inCombat ? ((CombatRoom)_run.CurrentRoom!).CombatState : null;
@@ -355,7 +361,13 @@ public sealed partial class ObsEncoder
         Lap(6);
     }
 
-    private int SeatOf(Player? p)
+    private Player SeatPlayer(int s) => SoloPlayer ?? _run.Players[s];
+
+    private int EffectiveActingSeat() => _d == null ? -1 : (SoloPlayer != null ? (_d.ActingSeat >= 0 ? 0 : -1) : _d.ActingSeat);
+
+    private int EffectiveActionSeat(int seat) => SoloPlayer != null ? (seat >= 0 ? 0 : seat) : seat;
+
+    private int RealSeatOf(Player? p)
     {
         if (p == null)
         {
@@ -370,6 +382,19 @@ public sealed partial class ObsEncoder
             }
         }
         return -1;
+    }
+
+    private int SeatOf(Player? p)
+    {
+        if (p == null)
+        {
+            return -1;
+        }
+        if (SoloPlayer != null)
+        {
+            return ReferenceEquals(p, SoloPlayer) ? 0 : -1;
+        }
+        return RealSeatOf(p);
     }
 
     private void EncodeGlobal(DecisionKind kind, int subKind, int actingSeat)
@@ -407,13 +432,13 @@ public sealed partial class ObsEncoder
             g[Gl.CombatRound] = cs.RoundNumber;
             g[Gl.CombatSide] = Enum(Ev.CombatSide, (int)cs.CurrentSide);
             int phaseSeat = actingSeat >= 0 ? actingSeat : 0;
-            PlayerCombatState? pcs = phaseSeat < _nSeats ? run.Players[phaseSeat].PlayerCombatState : null;
+            PlayerCombatState? pcs = phaseSeat < _nSeats ? SeatPlayer(phaseSeat).PlayerCombatState : null;
             g[Gl.PlayerPhase] = pcs == null ? 0 : Enum(Ev.PlayerTurnPhase, (int)pcs.Phase);
         }
         int alive = 0;
         for (int s = 0; s < _nSeats; s++)
         {
-            if (run.Players[s].Creature.IsAlive)
+            if (SeatPlayer(s).Creature.IsAlive)
             {
                 alive++;
             }
@@ -476,7 +501,7 @@ public sealed partial class ObsEncoder
         }
         for (int s = 0; s < _nSeats; s++)
         {
-            Player p = _run.Players[s];
+            Player p = SeatPlayer(s);
             Creature c = p.Creature;
             int r = _w.AddRow(T.Seats);
             Span<int> row = _w.Row(T.Seats, r);

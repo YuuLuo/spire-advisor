@@ -34,12 +34,21 @@ public static class CombatDecision
     private static readonly HookCache s_hooks = new HookCache();
 
     /// <summary>SpireHost.Driver.Combat/CombatHandler.cs Enumerate (single seat): Ready, or the engine-wide reason.</summary>
-    public static NotReady Enumerate(CombatManager cm, RunManager rm, Player player, CombatContext info, Decision d)
+    public static NotReady Enumerate(CombatManager cm, RunManager rm, Player player, CombatContext info, Decision d, bool isLocalSeat = true)
     {
         NotReady engine = CombatReadiness.Engine(cm, rm, out CombatState? state);
         if (engine != NotReady.Ready)
         {
-            return engine;
+            // In multiplayer, another player's queued/paused action leaves ActionQueueSet non-empty even while
+            // ActionExecutor is idle and this seat's own queue is empty.
+            bool otherSeatQueueOnly = engine == NotReady.QueueNotEmpty
+                && state != null
+                && state.Players.Count > 1
+                && (CombatReadiness.FindQueue(rm.ActionQueueSet, player.NetId)?.actions.Count ?? 0) == 0;
+            if (!otherSeatQueueOnly)
+            {
+                return engine;
+            }
         }
         if (state == null)
         {
@@ -65,7 +74,7 @@ public static class CombatDecision
         try
         {
             CombatSeatInfo seat = info.SeatSlot(0, player);
-            NotReady why = CombatReadiness.Seat(cm, rm, player, true);
+            NotReady why = CombatReadiness.Seat(cm, rm, player, isLocalSeat);
             seat.State = why;
             seat.ReadyToEndTurn = why == NotReady.ReadyToEndTurn;
             if (why != NotReady.Ready)
@@ -188,13 +197,21 @@ public static class CombatDecision
                 }
                 else if (potion.IsValidTarget(self))
                 {
-                    d.Add(Verb.UsePotion, s, slot, GameRef.OfCreature(self, IndexOf(creatures, self)));
+                    int selfIdx = IndexOf(creatures, self);
+                    if (selfIdx >= 0)
+                    {
+                        d.Add(Verb.UsePotion, s, slot, GameRef.OfCreature(self, selfIdx));
+                    }
                 }
                 break;
             case TargetType.Self:
                 if (potion.IsValidTarget(self))
                 {
-                    d.Add(Verb.UsePotion, s, slot, GameRef.OfCreature(self, IndexOf(creatures, self)));
+                    int selfIdx = IndexOf(creatures, self);
+                    if (selfIdx >= 0)
+                    {
+                        d.Add(Verb.UsePotion, s, slot, GameRef.OfCreature(self, selfIdx));
+                    }
                 }
                 break;
             case TargetType.AnyAlly:
@@ -554,7 +571,7 @@ public static class RoomDecisions
     }
 
     /// <summary>SpireHost.Driver.Rooms/Treasure.cs TreasureHandler.Step, the three pages of a single seat.</summary>
-    public static void Treasure(TreasureRoom room, TreasurePhase page, IReadOnlyList<RelicModel> relics, bool finished, TreasureContext context, Decision d)
+    public static void Treasure(TreasureRoom room, TreasurePhase page, IReadOnlyList<RelicModel> relics, bool finished, TreasureContext context, Decision d, bool allowSkip = true)
     {
         context.Room = room;
         context.Finished = finished;
@@ -575,7 +592,10 @@ public static class RoomDecisions
         {
             d.Add(Verb.ChooseOption, 0, GameRef.OfTreasureRelic(relics[i], i));
         }
-        d.Add(Verb.Skip, 0);
+        if (allowSkip)
+        {
+            d.Add(Verb.Skip, 0);
+        }
     }
 
     /// <summary>
@@ -618,7 +638,9 @@ public static class RoomDecisions
         bool customOk = p is FoulPotion
             ? kind == DecisionKind.Shop && (
                   run.CurrentRoom is MerchantRoom
-                  || (run.CurrentRoom is EventRoom er && er.LocalMutableEvent is FakeMerchant fm && !fm.StartedFight))
+                  || (run.CurrentRoom is EventRoom er
+                      && (run.Players.Count == 1 ? er.LocalMutableEvent : RunManager.Instance.EventSynchronizer.GetEventForPlayer(owner)) is FakeMerchant fm
+                      && !fm.StartedFight))
             : p.PassesCustomUsabilityCheck;
         if (p.Usage != PotionUsage.AnyTime || !customOk)
         {
