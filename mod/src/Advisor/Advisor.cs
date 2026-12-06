@@ -64,6 +64,7 @@ public sealed class AdvisorLoop : IDisposable
 
     // ---- the decision point on screen ----
     private ulong _lastHash;
+    private ulong _lastLocalHash;
     private int _lastEpisode = -1;
     private int _step;
     private int _autoSteps;
@@ -75,7 +76,11 @@ public sealed class AdvisorLoop : IDisposable
     private DecisionKind _shownKind;
     private ScanState _shownState;
     private bool _shownIsMultiplayer;
+    private bool _shownIsTeammateView;
     private int _shownPlayerCount = 1;
+    private string _shownTargetName = "";
+    private bool _shownCoopVisionLinked;
+    private ulong _shownTargetNetId;
     private string _contextLine = "";
     private JsonObject? _reply;
     private double? _runPwin;
@@ -94,6 +99,26 @@ public sealed class AdvisorLoop : IDisposable
     private string _lastError = "";
     private string _serverError = "";
     private string _autoPlayWarning = "";
+
+    // ---- simultaneous dual-player companion advice (multiplayer Dual mode) ----
+    private long _compSerial;
+    private long _compShownSerial = -1;
+    private ulong _compLastHash;
+    private ulong _compTargetNetId;
+    private string _compTargetName = "";
+    private string _compTargetChar = "";
+    private string _compModelChar = "";
+    private string _compContextLine = "";
+    private bool _compLinked;
+    private DecisionKind _compKind;
+    private ScanState _compState = ScanState.NoRun;
+    private string _compBusyNote = "";
+    private readonly List<string> _compLabels = new List<string>();
+    private JsonObject? _compReply;
+    private double? _compPwin;
+    private double? _compTotalMs;
+    private double _compEncodeMs;
+    private double _compLastValidMs;
 
     /// <summary>The current ASK decision with its reply, for assist / auto-play (null otherwise).</summary>
     public Decision? AskDecision { get; private set; }
@@ -129,8 +154,15 @@ public sealed class AdvisorLoop : IDisposable
         _assistKey = ParseKeyOrDefault(cfg.AssistKey, Key.F9);
         _autoplayKey = ParseKeyOrDefault(cfg.AutoplayKey, Key.F10);
         _settingsKey = ParseKeyOrDefault(cfg.SettingsKey, Key.F11);
-        _hud = new Hud(root, cfg.HudScale, new Vector2(cfg.HudX, cfg.HudY), cfg.StartVisible, cfg.StartDetailed);
+        _hud = new Hud(root, cfg.HudScale, new Vector2(cfg.HudX, cfg.HudY), cfg.StartVisible, cfg.StartDetailed, cfg.DualLayoutHorizontal);
         _hud.SetKeysHint(cfg.DetailKey, cfg.ToggleKey, cfg.SettingsKey);
+        _hud.LayoutToggled = horiz =>
+        {
+            _cfg.DualLayoutHorizontal = horiz;
+            _cfg.Save(_configPath);
+            Render();
+            RenderCompanion();
+        };
         _topBarWinRate = new TopBarWinRate(cfg.ShowTopbarWinrate);
         _marks = new Highlighter(root, cfg.HudScale) { Enabled = cfg.HighlightEnabled };
         _settings = new SettingsPanel(
@@ -148,6 +180,7 @@ public sealed class AdvisorLoop : IDisposable
                     _autoPlayWarning = Labels.Chinese ? "多人对局已禁用自动爬塔" : "Auto-Play is disabled in multiplayer";
                     RefreshBackgroundGuard();
                     _settings?.RefreshFromConfig();
+                    UpdateHeaderModel();
                     ConnectionStatus(null);
                     Render();
                     return;
@@ -257,6 +290,7 @@ public sealed class AdvisorLoop : IDisposable
             CheckReconnect();
             PollControlReplies();
             PollReply();
+            PollCompanionReply();
             if (!_client.Connected && _runPwin.HasValue)
             {
                 _runPwin = null;
@@ -419,10 +453,10 @@ public sealed class AdvisorLoop : IDisposable
             RunState? run = RunManager.Instance?.DebugOnlyGetState();
             if (run != null && run.Players.Count > 0)
             {
-                Player me = LocalContext.GetMe(run) ?? run.Players[0];
-                if (me?.Character?.Id != null)
+                Player p = LocalContext.GetMe(run) ?? run.Players[0];
+                if (p?.Character?.Id != null)
                 {
-                    return Labels.NormalizeCharacterId(me.Character.Id.Entry);
+                    return Labels.NormalizeCharacterId(p.Character.Id.Entry);
                 }
             }
         }
@@ -766,6 +800,7 @@ public sealed class AdvisorLoop : IDisposable
         bool a = Input.IsKeyPressed(_assistKey);
         bool ap = Input.IsKeyPressed(_autoplayKey);
         bool st = Input.IsKeyPressed(_settingsKey);
+        bool modHeld = Input.IsKeyPressed(Key.Shift) || Input.IsKeyPressed(Key.Ctrl) || Input.IsKeyPressed(Key.Alt);
 
         if (h && !_highlightDown)
         {
@@ -785,23 +820,34 @@ public sealed class AdvisorLoop : IDisposable
         {
             _hud.ToggleDetail();
             Render();
+            if (_scanner.TargetMode == AdvisorTargetMode.Dual && IsInMultiplayerRun())
+            {
+                RenderCompanion();
+            }
         }
         if (a && !_assistDown && _cfg.AssistClickEnabled)
         {
             AssistTop();
         }
-        bool modHeld = Input.IsKeyPressed(Key.Shift) || Input.IsKeyPressed(Key.Ctrl) || Input.IsKeyPressed(Key.Alt);
         if (ap && !_autoplayDown && !modHeld)
         {
             if (IsInMultiplayerRun())
             {
-                _autoPlay.Enabled = false;
-                _autoPlay.ResetPending();
-                _autoPlayWarning = Labels.Chinese ? "多人对局已禁用自动爬塔" : "Auto-Play is disabled in multiplayer";
-                RefreshBackgroundGuard();
-                _settings.RefreshFromConfig();
-                ConnectionStatus(null);
-                Render();
+                bool yieldToCoopVision = CoopVisionBridge.IsInstalled
+                    && _autoplayKey == ParseKeyOrDefault(CoopVisionBridge.ToggleHotkey, Key.F10);
+                if (_autoPlay.Enabled)
+                {
+                    _autoPlay.Enabled = false;
+                    _autoPlay.ResetPending();
+                    RefreshBackgroundGuard();
+                    _settings.RefreshFromConfig();
+                }
+                if (!yieldToCoopVision)
+                {
+                    _autoPlayWarning = Labels.Chinese ? "多人对局已禁用自动爬塔" : "Auto-Play is disabled in multiplayer";
+                    ConnectionStatus(null);
+                    Render();
+                }
             }
             else
             {
@@ -854,6 +900,7 @@ public sealed class AdvisorLoop : IDisposable
     {
         AskDecision = null;
         _lastHash = 0;
+        _lastLocalHash = 0;
         _shownSerial = -1;
         _reply = null;
         _runPwin = null;
@@ -864,7 +911,11 @@ public sealed class AdvisorLoop : IDisposable
         _shownSelection = null;
         _shownAutoIndex = -1;
         _shownIsMultiplayer = false;
+        _shownIsTeammateView = false;
         _shownPlayerCount = 1;
+        _shownTargetName = "";
+        _shownCoopVisionLinked = false;
+        _shownTargetNetId = 0;
         _ranked.Clear();
         _lastMarked = -1;
         _asked.Clear();
@@ -881,6 +932,29 @@ public sealed class AdvisorLoop : IDisposable
         _rfMismatchStreak = 0;
         _lastMismatchRf = 0;
         InputLog.Events.Clear();
+        ClearCompanionState();
+    }
+
+    private void ClearCompanionState()
+    {
+        _client.ClearCompanion();
+        _compShownSerial = -1;
+        _compLastHash = 0;
+        _compTargetNetId = 0;
+        _compTargetName = "";
+        _compTargetChar = "";
+        _compModelChar = "";
+        _compContextLine = "";
+        _compLinked = false;
+        _compState = ScanState.NoRun;
+        _compBusyNote = "";
+        _compLabels.Clear();
+        _compReply = null;
+        _compPwin = null;
+        _compTotalMs = null;
+        _compEncodeMs = 0;
+        _compLastValidMs = 0;
+        _hud.SetCompanionVisible(false);
     }
 
     private void Step(double nowMs)
@@ -917,11 +991,26 @@ public sealed class AdvisorLoop : IDisposable
         }
         if (r.State == ScanState.Busy)
         {
+            ulong prevTargetNetId = _shownTargetNetId;
+            bool prevTeammateView = _shownIsTeammateView;
+            _shownIsMultiplayer = r.IsMultiplayer;
+            _shownPlayerCount = r.PlayerCount;
+            _shownIsTeammateView = r.IsTeammateView;
+            _shownTargetName = r.TargetName;
+            _shownCoopVisionLinked = r.CoopVisionLinked;
+            _shownTargetNetId = r.IsMultiplayer ? (r.TargetPlayer?.NetId ?? 0UL) : 0UL;
             AskDecision = null;
             _marks.Clear();
             _lastMarked = -1;
+            if (r.IsTeammateView != prevTeammateView || (r.IsTeammateView && prevTargetNetId != _shownTargetNetId))
+            {
+                _hud.SetContext(TargetPrefix());
+                _hud.ClearRows();
+                _lastHash = 0;
+            }
             ConnectionStatus(Labels.Chinese ? "等待中 · " + BusyText(r.Note) : "waiting · " + r.Note);
             UpdateMismatchWarning();
+            StepCompanion(nowMs, r.IsMultiplayer);
             return;
         }
         Decision d = r.Decision;
@@ -933,29 +1022,58 @@ public sealed class AdvisorLoop : IDisposable
             _autoPlayWarning = "";
         }
         long t0 = Stopwatch.GetTimestamp();
-        int encodedStep = (_skipNextStepIncrement && r.State == ScanState.Ask && _step > 0) ? _step : _step + 1;
+        int encodedStep = (_skipNextStepIncrement && r.State == ScanState.Ask && !r.IsTeammateView && _step > 0) ? _step : _step + 1;
         Player? soloPlayer = r.IsMultiplayer ? r.TargetPlayer : null;
         byte[] frame = _frames.Encode(d, episode, encodedStep, _autoSteps, soloPlayer);
         _encodeMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
         ulong hash = FrameSource.ContentHash(frame);
-        AskDecision = r.State == ScanState.Ask ? d : null;
-        if (hash == _lastHash)
+        ulong targetNetId = r.IsMultiplayer ? (r.TargetPlayer?.NetId ?? 0UL) : 0UL;
+        AskDecision = (r.State == ScanState.Ask && !r.IsTeammateView) ? d : null;
+        if (r.IsTeammateView && _lastMarked >= 0)
+        {
+            _marks.Clear();
+            _lastMarked = -1;
+        }
+        bool sameView = hash == _lastHash
+            && r.IsTeammateView == _shownIsTeammateView
+            && targetNetId == _shownTargetNetId
+            && r.CoopVisionLinked == _shownCoopVisionLinked;
+        if (sameView)
         {
             ConnectionStatus(null);
             UpdateMismatchWarning();
-            if (!_settings.Visible && _lastMarked < 0 && ((_shownSerial == _serial && _reply != null) || _shownState == ScanState.Auto))
+            if (!_settings.Visible && !r.IsTeammateView && _lastMarked < 0 && ((_shownSerial == _serial && _reply != null) || _shownState == ScanState.Auto))
             {
                 Render();
             }
+            StepCompanion(nowMs, r.IsMultiplayer);
             return;
         }
+        ulong prevLocalHash = _lastLocalHash;
         _lastHash = hash;
+        if (!r.IsTeammateView)
+        {
+            _lastLocalHash = hash;
+        }
         _serverError = "";
-        ResolvePrevious(r);
+        bool returnedToSameLocal = !r.IsTeammateView
+            && r.State == ScanState.Ask
+            && _askedOpen
+            && _step > 0
+            && hash == prevLocalHash
+            && InputLog.Events.Count == 0;
+        if (!r.IsTeammateView && !returnedToSameLocal)
+        {
+            ResolvePrevious(r);
+        }
         _shownState = r.State;
         _shownKind = d.Kind;
         _shownIsMultiplayer = r.IsMultiplayer;
+        _shownIsTeammateView = r.IsTeammateView;
         _shownPlayerCount = r.PlayerCount;
+        _shownTargetName = r.TargetName;
+        _shownCoopVisionLinked = r.CoopVisionLinked;
+        _shownTargetNetId = targetNetId;
         _shownActions.Clear();
         _shownActions.AddRange(d.Actions);
         _shownAutoIndex = r.AutoIndex;
@@ -980,8 +1098,13 @@ public sealed class AdvisorLoop : IDisposable
         req.Header["game"] = r.IsMultiplayer && r.TargetPlayer != null
             ? _session + "-" + episode + "-p" + r.TargetPlayer.NetId
             : _session + "-" + episode;
-        int loggedPrev = r.State == ScanState.Ask ? _prevAction : -1;
-        if (r.State == ScanState.Ask)
+        int loggedPrev = (r.State == ScanState.Ask && !r.IsTeammateView && !returnedToSameLocal) ? _prevAction : -1;
+        if (r.IsTeammateView || returnedToSameLocal)
+        {
+            req.Header["prev_action"] = -1;
+            req.Header["peek"] = true;
+        }
+        else if (r.State == ScanState.Ask)
         {
             if (_skipNextStepIncrement && _step > 0)
             {
@@ -1025,7 +1148,243 @@ public sealed class AdvisorLoop : IDisposable
         Log.Info($"decision #{_serial} {r.State} {d.Kind} actions={d.Actions.Count} prev={loggedPrev} encode={_encodeMs:0.00}ms bytes={frame.Length}");
         ConnectionStatus(null);
         Render();
-        _ = nowMs;
+        StepCompanion(nowMs, r.IsMultiplayer);
+    }
+
+    private void StepCompanion(double nowMs, bool isMultiplayer)
+    {
+        if (!isMultiplayer || _scanner.TargetMode != AdvisorTargetMode.Dual || !_client.Connected)
+        {
+            if (_compState != ScanState.NoRun || _compTargetNetId != 0)
+            {
+                ClearCompanionState();
+            }
+            else
+            {
+                _hud.SetCompanionVisible(false);
+            }
+            return;
+        }
+
+        ScanResult comp = _scanner.ScanCompanion();
+        if (comp.State == ScanState.NoRun || comp.TargetPlayer == null)
+        {
+            ClearCompanionState();
+            return;
+        }
+
+        ulong netId = comp.TargetPlayer.NetId;
+        bool switchedMate = netId != _compTargetNetId;
+        if (switchedMate)
+        {
+            _compTargetNetId = netId;
+            _compLastHash = 0;
+            _compReply = null;
+            _compPwin = null;
+            _compModelChar = "";
+            _compContextLine = "";
+            _compTotalMs = null;
+            _compLastValidMs = 0;
+            _compLabels.Clear();
+        }
+        _compTargetName = comp.TargetName;
+        _compTargetChar = Labels.NormalizeCharacterId(comp.TargetPlayer.Character?.Id.Entry);
+        _compLinked = comp.CoopVisionLinked;
+
+        if (comp.State == ScanState.Busy)
+        {
+            bool transientBusy = !switchedMate
+                && _compReply != null
+                && nowMs - _compLastValidMs < 700.0
+                && comp.Note is "busy" or "ExecutorRunning" or "QueueNotEmpty";
+            if (transientBusy)
+            {
+                return;
+            }
+            bool changed = _compState != ScanState.Busy || _compBusyNote != comp.Note || switchedMate;
+            _compState = ScanState.Busy;
+            _compBusyNote = comp.Note;
+            if (changed)
+            {
+                _compLastHash = 0;
+                RenderCompanion();
+            }
+            return;
+        }
+
+        Decision d = comp.Decision;
+        int episode = _scanner.Episode;
+        long ct0 = Stopwatch.GetTimestamp();
+        byte[] frame = _frames.Encode(d, episode, 0, 0, comp.TargetPlayer);
+        double compEncMs = (Stopwatch.GetTimestamp() - ct0) * 1000.0 / Stopwatch.Frequency;
+        ulong hash = FrameSource.ContentHash(frame);
+        bool sameComp = !switchedMate
+            && hash == _compLastHash
+            && _compState == comp.State
+            && _compKind == d.Kind;
+        if (sameComp)
+        {
+            return;
+        }
+
+        _compLastHash = hash;
+        _compState = comp.State;
+        _compKind = d.Kind;
+        _compBusyNote = "";
+        _compEncodeMs = compEncMs;
+        _compContextLine = CompanionContextLine(d, comp);
+        _compReply = null;
+        _compLabels.Clear();
+        for (int i = 0; i < d.Actions.Count; i++)
+        {
+            _compLabels.Add(Labels.Of(d, i));
+        }
+
+        Request req = new Request { Serial = ++_compSerial, Frame = frame };
+        req.Header["op"] = "infer";
+        req.Header["id"] = _compSerial;
+        req.Header["game"] = _session + "-" + episode + "-p" + netId;
+        req.Header["prev_action"] = -1;
+        req.Header["peek"] = true;
+        _client.PostCompanion(req);
+        RenderCompanion();
+    }
+
+    private void PollCompanionReply()
+    {
+        JsonObject? reply = _client.TakeCompanionReply(out long serial);
+        if (reply == null || serial != _compSerial)
+        {
+            return;
+        }
+        // Strictly isolated from local player's _liveModelCharacter / _topBarWinRate / _marks / mismatch banner.
+        _compShownSerial = serial;
+        if (reply["ok"]?.GetValue<bool>() != true)
+        {
+            _compReply = null;
+            _compBusyNote = (string?)reply["error"] ?? "error";
+            RenderCompanion();
+            return;
+        }
+        _compReply = reply;
+        if (reply["model_character"] is JsonValue mcv && mcv.TryGetValue(out string? mcs) && !string.IsNullOrEmpty(mcs))
+        {
+            _compModelChar = Labels.NormalizeCharacterId(mcs);
+        }
+        double? pwin = Num(reply["pwin"]);
+        if (pwin.HasValue)
+        {
+            _compPwin = pwin;
+        }
+        double? inferMs = Num(reply["infer_ms"]);
+        _compTotalMs = inferMs.HasValue ? inferMs.Value + _compEncodeMs : null;
+        _compLastValidMs = _clock.Elapsed.TotalMilliseconds;
+        RenderCompanion();
+    }
+
+    private static string CompanionContextLine(Decision d, ScanResult comp)
+    {
+        bool zh = Labels.Chinese;
+        string kind = Labels.Kind(d.Kind);
+        if (d.Context is CombatContext cc && cc.State != null)
+        {
+            Player? p = comp.TargetPlayer;
+            var pcs = p?.PlayerCombatState;
+            string hp = p?.Creature != null ? $" · HP {p.Creature.CurrentHp}/{p.Creature.MaxHp}" : "";
+            string en = pcs != null ? (zh ? $" · 能量 {pcs.Energy}" : $" · E {pcs.Energy}") : "";
+            return kind + (zh ? $" · 回合 {cc.State.RoundNumber}" : $" · T{cc.State.RoundNumber}") + en + hp;
+        }
+        if (d.Context is CardSelectContext sc)
+        {
+            string sub = sc.Kind == CardSelectKind.DeckUpgrade ? (zh ? " · 升级" : " · Upgrade") : "";
+            return kind + sub;
+        }
+        RunState? run = d.Episode?.Run;
+        string floor = run == null ? "" : (zh ? $" · 第{run.CurrentActIndex + 1}幕 {run.TotalFloor}层" : $" · A{run.CurrentActIndex + 1} F{run.TotalFloor}");
+        return kind + floor;
+    }
+
+    private void RenderCompanion()
+    {
+        if (_scanner.TargetMode != AdvisorTargetMode.Dual || !IsInMultiplayerRun() || _compTargetNetId == 0)
+        {
+            _hud.SetCompanionVisible(false);
+            return;
+        }
+        bool zh = Labels.Chinese;
+        string name = string.IsNullOrEmpty(_compTargetName) ? (zh ? "队友" : "Ally") : _compTargetName;
+        string title = _compLinked ? $"🔗 {name}" : (zh ? $"◆ 队友·{name}" : $"◆ Ally·{name}");
+
+        bool modelMismatch = !string.IsNullOrEmpty(_compTargetChar)
+            && !string.IsNullOrEmpty(_compModelChar)
+            && !string.Equals(_compTargetChar, _compModelChar, StringComparison.OrdinalIgnoreCase);
+        string msStr = _compTotalMs.HasValue ? $" · {_compTotalMs.Value:0}ms" : "";
+        string modelBadge = !string.IsNullOrEmpty(_compModelChar)
+            ? (modelMismatch
+                ? (zh ? $"⚠ {Labels.CharacterName(_compModelChar)}模型" : $"⚠ {Labels.CharacterName(_compModelChar)}")
+                : (zh ? $"{Labels.CharacterName(_compModelChar)}模型{msStr}" : $"{Labels.CharacterName(_compModelChar)}{msStr}"))
+            : (!string.IsNullOrEmpty(_compTargetChar) ? Labels.CharacterName(_compTargetChar) : "");
+
+        if (_compState == ScanState.Busy)
+        {
+            string busyMsg = zh ? "等待中 · " + BusyText(_compBusyNote) : "waiting · " + _compBusyNote;
+            _hud.SetCompanion(title, modelBadge, modelMismatch, "", _compPwin, busyMsg, null);
+            return;
+        }
+
+        string ctx = string.IsNullOrEmpty(_compContextLine) ? Labels.Kind(_compKind) : _compContextLine;
+        JsonObject? reply = _compShownSerial == _compSerial ? _compReply : null;
+        if (reply == null)
+        {
+            List<HudRow> pending = new List<HudRow>();
+            for (int i = 0; i < Math.Min(_compLabels.Count, 5); i++)
+            {
+                pending.Add(new HudRow { Text = _compLabels[i], Prob = 0, DeltaLogit = 0, Pending = true });
+            }
+            string waitStatus = string.IsNullOrEmpty(_compBusyNote)
+                ? (zh ? "推理中…" : "thinking…")
+                : _compBusyNote;
+            _hud.SetCompanion(title, modelBadge, modelMismatch, ctx, _compPwin, waitStatus, pending);
+            return;
+        }
+
+        JsonArray acts = (JsonArray)reply["actions"]!;
+        List<(HudRow row, int count, int firstOrder)> merged = new List<(HudRow, int, int)>();
+        for (int i = 0; i < acts.Count; i++)
+        {
+            JsonObject a = (JsonObject)acts[i]!;
+            int row = (int)a["row"]!;
+            string text = row < _compLabels.Count ? _compLabels[row] : "#" + row;
+            double prob = (double)a["prob"]!, delta = (double)a["delta_logit"]!;
+            bool banned = a["banned"]?.GetValue<bool>() == true;
+            int k = merged.FindIndex(m => m.row.Text == text && m.row.Banned == banned && Math.Abs(m.row.DeltaLogit - delta) < 1e-5);
+            if (k >= 0)
+            {
+                HudRow r0 = merged[k].row;
+                r0.Prob += prob;
+                merged[k] = (r0, merged[k].count + 1, merged[k].firstOrder);
+                continue;
+            }
+            merged.Add((new HudRow { Text = text, Prob = prob, DeltaLogit = delta, Banned = banned }, 1, i));
+        }
+        merged.Sort((x, y) =>
+            x.row.Banned != y.row.Banned ? x.row.Banned.CompareTo(y.row.Banned) :
+            x.firstOrder.CompareTo(y.firstOrder));
+        List<HudRow> rows = new List<HudRow>(5);
+        for (int i = 0; i < merged.Count && rows.Count < 5; i++)
+        {
+            HudRow h = merged[i].row;
+            if (merged[i].count > 1)
+            {
+                h.Text += zh ? $"（同牌{merged[i].count}张）" : $" ({merged[i].count} copies)";
+            }
+            h.Best = i == 0 && _compState == ScanState.Ask;
+            rows.Add(h);
+        }
+        string? autoStatus = _compState == ScanState.Auto
+            ? (zh ? "自动推进" : "auto-advance")
+            : null;
+        _hud.SetCompanion(title, modelBadge, modelMismatch, ctx, _compPwin, autoStatus, rows);
     }
 
     private void ResolvePrevious(ScanResult now)
@@ -1241,7 +1600,7 @@ public sealed class AdvisorLoop : IDisposable
         _serverError = "";
         _shownSerial = serial;
         _reply = reply;
-        if (_shownState == ScanState.Ask)
+        if (_shownState == ScanState.Ask && !_shownIsTeammateView)
         {
             _askedReply = reply;
         }
@@ -1249,11 +1608,126 @@ public sealed class AdvisorLoop : IDisposable
         Render();
     }
 
+    private void RefreshMultiplayerQuickActions()
+    {
+        if (!_client.Connected || !IsInMultiplayerRun())
+        {
+            _hud.SetQuickActions(null);
+            return;
+        }
+        RunState? run = RunManager.Instance?.DebugOnlyGetState();
+        if (run == null || run.Players.Count <= 1)
+        {
+            _hud.SetQuickActions(null);
+            return;
+        }
+        Player me = LocalContext.GetMe(run) ?? run.Players[0];
+        List<Player> mates = new List<Player>(run.Players.Count - 1);
+        for (int i = 0; i < run.Players.Count; i++)
+        {
+            Player p = run.Players[i];
+            if (!ReferenceEquals(p, me) && p.NetId != me.NetId)
+            {
+                mates.Add(p);
+            }
+        }
+        if (mates.Count == 0)
+        {
+            _hud.SetQuickActions(null);
+            return;
+        }
+
+        bool zh = Labels.Chinese;
+        AdvisorTargetMode mode = _scanner.TargetMode;
+        List<(string Label, Action OnClick)> actions = new List<(string, Action)>(3);
+
+        string dualLabel = mode == AdvisorTargetMode.Dual
+            ? (zh ? "✓ 双人同屏" : "✓ Dual")
+            : (zh ? "双人同屏" : "Dual");
+        actions.Add((dualLabel, () =>
+        {
+            _scanner.TargetMode = AdvisorTargetMode.Dual;
+            _lastHash = 0;
+            _compLastHash = 0;
+            RequestImmediateScan();
+            RefreshMultiplayerQuickActions();
+        }));
+
+        string selfLabel = mode == AdvisorTargetMode.SelfOnly
+            ? (zh ? "✓ 仅自己" : "✓ Self")
+            : (zh ? "仅自己" : "Self Only");
+        actions.Add((selfLabel, () =>
+        {
+            _scanner.TargetMode = AdvisorTargetMode.SelfOnly;
+            ClearCompanionState();
+            _lastHash = 0;
+            RequestImmediateScan();
+            RefreshMultiplayerQuickActions();
+        }));
+
+        int curIdx = mates.FindIndex(p => p.NetId == _scanner.PinnedTeammateNetId);
+        Player shownMate = curIdx >= 0 ? mates[curIdx] : mates[0];
+        string mateName = ShortName(CoopVisionBridge.GetPlayerDisplayName(run, shownMate));
+        if (mates.Count == 1)
+        {
+            string mateLabel = mode == AdvisorTargetMode.Teammate
+                ? (zh ? $"✓ 单看: {mateName}" : $"✓ Ally: {mateName}")
+                : (zh ? $"👁 单看: {mateName}" : $"👁 Ally: {mateName}");
+            actions.Add((mateLabel, () =>
+            {
+                _scanner.PinnedTeammateNetId = shownMate.NetId;
+                _scanner.TargetMode = _scanner.TargetMode == AdvisorTargetMode.Teammate
+                    ? AdvisorTargetMode.Dual
+                    : AdvisorTargetMode.Teammate;
+                if (_scanner.TargetMode == AdvisorTargetMode.Teammate)
+                {
+                    ClearCompanionState();
+                }
+                _lastHash = 0;
+                _compLastHash = 0;
+                RequestImmediateScan();
+                RefreshMultiplayerQuickActions();
+            }));
+        }
+        else
+        {
+            string cycleLabel = mode == AdvisorTargetMode.Teammate
+                ? (zh ? $"✓ 队友: {mateName}" : $"✓ Ally: {mateName}")
+                : (zh ? $"换队友: {mateName}" : $"Next: {mateName}");
+            actions.Add((cycleLabel, () =>
+            {
+                int idx = mates.FindIndex(p => p.NetId == _scanner.PinnedTeammateNetId);
+                Player next = idx >= 0 ? mates[(idx + 1) % mates.Count] : mates[0];
+                _scanner.PinnedTeammateNetId = next.NetId;
+                if (_scanner.TargetMode == AdvisorTargetMode.SelfOnly)
+                {
+                    _scanner.TargetMode = AdvisorTargetMode.Dual;
+                }
+                _lastHash = 0;
+                _compLastHash = 0;
+                RequestImmediateScan();
+                RefreshMultiplayerQuickActions();
+            }));
+        }
+
+        _hud.SetQuickActions(actions);
+    }
+
+    private static string ShortName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return "?";
+        }
+        string trimmed = name.Trim();
+        return trimmed.Length <= 8 ? trimmed : trimmed.Substring(0, 7) + "…";
+    }
+
     private void ConnectionStatus(string? busy)
     {
         if (_client.Connected)
         {
-            _hud.SetQuickActions(null);
+            RefreshMultiplayerQuickActions();
             string? status = busy;
             if (string.IsNullOrEmpty(status))
             {
@@ -1439,16 +1913,15 @@ public sealed class AdvisorLoop : IDisposable
             "reward_relic_order" or "relic_before_card" => Labels.Chinese ? " · [UXGuard 先领遗物再选牌]" : " · [UXGuard claim relic first]",
             _ => "",
         };
-        string mpPrefix = _shownIsMultiplayer
-            ? (Labels.Chinese ? $"[联机{_shownPlayerCount}P] " : $"[Co-op {_shownPlayerCount}P] ")
-            : "";
-        _hud.SetContext(mpPrefix + (_shownState == ScanState.Auto
+        _hud.SetContext(TargetPrefix() + (_shownState == ScanState.Auto
             ? kind + (Labels.Chinese ? " · 自动推进（训练时不询问模型）" : " · auto-advanced (not asked in training)")
             : kind + _contextLine) + uxNote);
+        bool compactDual = _shownIsMultiplayer && !_shownIsTeammateView && _scanner.TargetMode == AdvisorTargetMode.Dual && _hud.DualHorizontal && !_hud.Detailed;
+        int rowLimit = compactDual ? Math.Min(_cfg.TopN, 5) : _cfg.TopN;
         if (reply == null)
         {
             List<HudRow> pending = new List<HudRow>();
-            for (int i = 0; i < Math.Min(_shownLabels.Count, _cfg.TopN); i++)
+            for (int i = 0; i < Math.Min(_shownLabels.Count, rowLimit); i++)
             {
                 pending.Add(new HudRow { Text = _shownLabels[i], Prob = 0, DeltaLogit = 0, Pending = true });
             }
@@ -1456,7 +1929,7 @@ public sealed class AdvisorLoop : IDisposable
                 ? (Labels.Chinese ? "切换模型中…" : "switching model…")
                 : (Labels.Chinese ? "推理中…" : "thinking…");
             _hud.SetRows(pending, Array.Empty<HudRow>(), "", waitFooter);
-            if (_shownState == ScanState.Auto && !_settings.Visible && _shownAutoIndex >= 0 && _shownAutoIndex < _shownActions.Count)
+            if (_shownState == ScanState.Auto && !_shownIsTeammateView && !_settings.Visible && _shownAutoIndex >= 0 && _shownAutoIndex < _shownActions.Count)
             {
                 MarkOnGameUi(Array.Empty<(HudRow, int, int, int)>());
             }
@@ -1464,7 +1937,7 @@ public sealed class AdvisorLoop : IDisposable
         }
         bool inCombat = reply["hp_pred"] != null && reply["hp_pred"]!.GetValueKind() != System.Text.Json.JsonValueKind.Null;
         double? pwin = Num(reply["pwin"]);
-        if (pwin.HasValue)
+        if (pwin.HasValue && !_shownIsTeammateView)
         {
             _runPwin = pwin;
             _topBarWinRate.SetWinRate(_runPwin);
@@ -1507,7 +1980,7 @@ public sealed class AdvisorLoop : IDisposable
             }
             h.Best = i == 0 && _shownState == ScanState.Ask;
             int first = merged[i].first;
-            if (rows.Count < _cfg.TopN)
+            if (rows.Count < rowLimit)
             {
                 rows.Add(h);
             }
@@ -1530,6 +2003,15 @@ public sealed class AdvisorLoop : IDisposable
 
     private void RefreshMarks(double now)
     {
+        if (_shownIsTeammateView)
+        {
+            if (_lastMarked >= 0)
+            {
+                _marks.Clear();
+                _lastMarked = -1;
+            }
+            return;
+        }
         if (now < _nextResolve || _lastMarked < 0 || _lastMarked != _serial || _ranked.Count == 0)
         {
             return;
@@ -1540,6 +2022,15 @@ public sealed class AdvisorLoop : IDisposable
 
     private void MarkOnGameUi(IReadOnlyList<(HudRow row, int count, int first, int firstOrder)> merged)
     {
+        if (_shownIsTeammateView)
+        {
+            if (_lastMarked >= 0)
+            {
+                _marks.Clear();
+                _lastMarked = -1;
+            }
+            return;
+        }
         if (_settings.Visible || _lastMarked == _serial)
         {
             return;
@@ -1570,6 +2061,25 @@ public sealed class AdvisorLoop : IDisposable
 
     private static double? Num(JsonNode? n) => n == null || n.GetValueKind() == System.Text.Json.JsonValueKind.Null ? null : (double)n;
 
+    private string TargetPrefix()
+    {
+        if (!_shownIsMultiplayer)
+        {
+            return "";
+        }
+        bool zh = Labels.Chinese;
+        if (_shownIsTeammateView)
+        {
+            string name = string.IsNullOrEmpty(_shownTargetName) ? (zh ? "队友" : "Ally") : _shownTargetName;
+            if (_shownCoopVisionLinked)
+            {
+                return zh ? $"[CoopVision·{name}] " : $"[CoopVision·{name}] ";
+            }
+            return zh ? $"[队友·{name}] " : $"[Ally·{name}] ";
+        }
+        return zh ? $"[联机{_shownPlayerCount}P] " : $"[Co-op {_shownPlayerCount}P] ";
+    }
+
     private static string ContextLine(Decision d, ScanResult r)
     {
         bool zh = Labels.Chinese;
@@ -1599,6 +2109,9 @@ public sealed class AdvisorLoop : IDisposable
         "treasure voted" => "已选宝箱遗物，等待队友",
         "event voted" => "已投事件选项，等待队友",
         "rest done" => "火堆已操作，等待队友",
+        "teammate card select" => "队友选牌/升级中（候选未同步）",
+        "teammate rewards" => "队友查看奖励中",
+        "teammate idle" => "队友暂无待决策",
         "room change" => "切换房间",
         "popup" => "弹窗",
         "paused" => "已暂停",

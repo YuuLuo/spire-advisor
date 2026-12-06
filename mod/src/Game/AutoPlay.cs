@@ -359,7 +359,7 @@ public sealed class AutoPlay
         }
 
         ScanResult? scan = loop.LastScan;
-        if (scan == null || scan.State is ScanState.NoRun or ScanState.Multiplayer or ScanState.Busy || scan.IsMultiplayer)
+        if (scan == null || scan.State is ScanState.NoRun or ScanState.Multiplayer or ScanState.Busy || scan.IsMultiplayer || scan.IsTeammateView)
         {
             _pendingSig = 0;
             return;

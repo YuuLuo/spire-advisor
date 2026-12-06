@@ -29,22 +29,33 @@ public sealed class Hud
     public static readonly Color Good = new Color(0.47f, 0.84f, 0.52f);
     public static readonly Color Mid = new Color(0.96f, 0.77f, 0.33f);
     public static readonly Color Bad = new Color(0.92f, 0.43f, 0.35f);
+    public static readonly Color Cyan = new Color(0.42f, 0.82f, 0.90f);
     private static readonly Color BarBack = new Color(1f, 1f, 1f, 0.08f);
     private static readonly Color BarFill = new Color(0.36f, 0.70f, 0.78f, 0.95f);
     private static readonly Color BarBest = new Color(0.90f, 0.72f, 0.36f, 1f);
+    private static readonly Color CompFill = new Color(0.30f, 0.58f, 0.70f, 0.90f);
+    private static readonly Color CompBest = new Color(0.38f, 0.86f, 0.92f, 1f);
 
     /// <summary>The game's own fonts for the HUD (FontManager substitutes for zhs etc.); null = the project theme's default.</summary>
     public static Font? BodyFont, BoldFont;
 
     private const int MaxRows = 16;
-    private const float BarWidth = 120f;
+    private const int MaxCompanionRows = 5;
+    private const float SingleBarWidth = 120f;
+    private const float DualHorizBarWidth = 80f;
+    private const float DualVertBarWidth = 108f;
 
     private readonly CanvasLayer _layer;
     private readonly PanelContainer _panel;
     private readonly Label _title;
     private readonly Label _model;
     private readonly Label _keys;
+    private readonly Button _layoutBtn;
     private readonly Button _settingsBtn;
+    private readonly BoxContainer _bodyBox;
+    private readonly PanelContainer _selfCard;
+    private readonly StyleBoxFlat _selfSoloStyle;
+    private readonly StyleBoxFlat _selfDualStyle;
     private readonly Label _win;
     private readonly Label _value;
     private readonly Label _hp;
@@ -64,11 +75,22 @@ public sealed class Hud
     private readonly List<RowNodes> _rowNodes = new List<RowNodes>(MaxRows);
     private readonly Label _extraHeader;
     private readonly Label _footer;
+    private readonly PanelContainer _compCard;
+    private readonly Label _compTitle;
+    private readonly Label _compModel;
+    private readonly Label _compWin;
+    private readonly Label _compContext;
+    private readonly Label _compStatus;
+    private readonly List<RowNodes> _compRowNodes = new List<RowNodes>(MaxCompanionRows);
     private readonly float _scale;
+    private float _activeBarWidth = SingleBarWidth;
+    private bool _dualHorizontal = true;
     private bool _dragging;
     private Vector2 _dragOffset;
 
     public bool Detailed { get; private set; }
+
+    public bool DualHorizontal => _dualHorizontal;
 
     public bool Visible => _layer.Visible;
 
@@ -78,39 +100,45 @@ public sealed class Hud
     /// <summary>Called when the user clicks the HUD header's Settings button.</summary>
     public Action? OpenSettings;
 
+    /// <summary>Called when the user toggles horizontal/vertical dual-player layout.</summary>
+    public Action<bool>? LayoutToggled;
+
     private sealed class RowNodes
     {
         public PanelContainer Root = null!;
         public StyleBoxFlat Style = null!;
         public Label Rank = null!;
         public Label Text = null!;
+        public Control Bar = null!;
+        public ColorRect Back = null!;
         public ColorRect Fill = null!;
         public Label Pct = null!;
         public Label Delta = null!;
     }
 
-    public Hud(Node parent, float scale, Vector2 position, bool visible, bool detailed)
+    public Hud(Node parent, float scale, Vector2 position, bool visible, bool detailed, bool dualHorizontal = true)
     {
         _scale = scale;
         Detailed = detailed;
+        _dualHorizontal = dualHorizontal;
         _layer = new CanvasLayer { Layer = 90, Name = "SpireAdvisorHud" };
         parent.AddChild(_layer);
         _panel = new PanelContainer { Name = "Panel", MouseFilter = Control.MouseFilterEnum.Stop };
         StyleBoxFlat box = new StyleBoxFlat
         {
-            BgColor = new Color(0.055f, 0.067f, 0.086f, 0.86f),
+            BgColor = new Color(0.055f, 0.067f, 0.086f, 0.88f),
             BorderColor = new Color(Gold, 0.85f),
             ShadowColor = new Color(0f, 0f, 0f, 0.45f),
             ShadowSize = (int)(10 * scale),
         };
         box.SetBorderWidthAll(Math.Max(1, (int)(2 * scale)));
         box.SetCornerRadiusAll((int)(10 * scale));
-        box.SetContentMarginAll(12 * scale);
+        box.SetContentMarginAll(10 * scale);
         _panel.AddThemeStyleboxOverride("panel", box);
         _layer.AddChild(_panel);
 
         VBoxContainer v = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        v.AddThemeConstantOverride("separation", (int)(4 * scale));
+        v.AddThemeConstantOverride("separation", (int)(5 * scale));
         _panel.AddChild(v);
 
         HBoxContainer head = Row(v, 8);
@@ -120,19 +148,11 @@ public sealed class Hud
         _model.ClipText = true;
         _model.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
         _keys = MakeLabel(head, "", 12, GoldDim);
+        _layoutBtn = MakeHeaderButton(head, "");
+        _layoutBtn.Visible = false;
+        _layoutBtn.Pressed += ToggleDualLayout;
         _settingsBtn = MakeHeaderButton(head, "⚙");
         _settingsBtn.Pressed += () => OpenSettings?.Invoke();
-
-        HBoxContainer metrics = Row(v, 14);
-        _win = MakeLabel(metrics, "", 18, Cream, bold: true);
-        _value = MakeLabel(metrics, "", 15, Cream);
-        _hp = MakeLabel(metrics, "", 15, Cream);
-        _floors = MakeLabel(metrics, "", 15, Cream);
-        _latency = MakeLabel(metrics, "", 13, Muted);
-
-        _context = MakeLabel(v, "", 14, Gold);
-        _context.ClipText = true;
-        _context.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
 
         _warningPanel = new PanelContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
         _warningStyle = new StyleBoxFlat
@@ -151,10 +171,6 @@ public sealed class Hud
         _warning = MakeLabel(_warningPanel, "", 13, Mid, bold: true);
         _warning.AutowrapMode = TextServer.AutowrapMode.WordSmart;
 
-        _status = MakeLabel(v, "", 14, Mid);
-        _status.AutowrapMode = TextServer.AutowrapMode.WordSmart;
-        _status.Visible = false;
-
         _actionBar = Row(v, 8);
         _actionBar.Visible = false;
         for (int i = 0; i < _actionBtns.Length; i++)
@@ -166,25 +182,129 @@ public sealed class Hud
             _actionBtns[i] = b;
         }
 
+        // Body container switches smoothly between horizontal (side-by-side) and vertical (stacked) in Dual mode.
+        _bodyBox = new BoxContainer
+        {
+            Vertical = true,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+        };
+        _bodyBox.AddThemeConstantOverride("separation", (int)(8 * scale));
+        v.AddChild(_bodyBox);
+
+        // ---- Self (Primary) Card ----
+        _selfSoloStyle = new StyleBoxFlat { BgColor = new Color(0f, 0f, 0f, 0f) };
+        _selfSoloStyle.SetContentMarginAll(0);
+        _selfDualStyle = new StyleBoxFlat
+        {
+            BgColor = new Color(0.095f, 0.085f, 0.065f, 0.42f),
+            BorderColor = new Color(Gold, 0.38f),
+        };
+        _selfDualStyle.SetBorderWidthAll(Math.Max(1, (int)(1 * scale)));
+        _selfDualStyle.SetCornerRadiusAll((int)(7 * scale));
+        _selfDualStyle.SetContentMarginAll(8 * scale);
+
+        _selfCard = new PanelContainer
+        {
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            SizeFlagsVertical = Control.SizeFlags.ShrinkBegin,
+        };
+        _selfCard.AddThemeStyleboxOverride("panel", _selfSoloStyle);
+        _bodyBox.AddChild(_selfCard);
+
+        VBoxContainer selfV = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        selfV.AddThemeConstantOverride("separation", (int)(3 * scale));
+        _selfCard.AddChild(selfV);
+
+        HBoxContainer metrics = Row(selfV, 12);
+        _win = MakeLabel(metrics, "", 17, Cream, bold: true);
+        _value = MakeLabel(metrics, "", 14, Cream);
+        _hp = MakeLabel(metrics, "", 14, Cream);
+        _floors = MakeLabel(metrics, "", 14, Cream);
+        _latency = MakeLabel(metrics, "", 12, Muted);
+
+        _context = MakeLabel(selfV, "", 14, Gold);
+        _context.ClipText = true;
+        _context.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+
+        _status = MakeLabel(selfV, "", 13, Mid);
+        _status.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _status.Visible = false;
+
         HSeparator sep = new HSeparator { MouseFilter = Control.MouseFilterEnum.Ignore };
         StyleBoxLine line = new StyleBoxLine { Color = new Color(Gold, 0.35f), Thickness = Math.Max(1, (int)scale) };
         sep.AddThemeStyleboxOverride("separator", line);
-        v.AddChild(sep);
+        selfV.AddChild(sep);
 
         _rows = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         _rows.AddThemeConstantOverride("separation", (int)(2 * scale));
-        v.AddChild(_rows);
+        selfV.AddChild(_rows);
         for (int i = 0; i < MaxRows; i++)
         {
             _rowNodes.Add(MakeRow(_rows));
         }
-        _extraHeader = MakeLabel(v, "", 12, Muted);
-        _footer = MakeLabel(v, "", 12, Muted);
+        _extraHeader = MakeLabel(selfV, "", 12, Muted);
+        _footer = MakeLabel(selfV, "", 12, Muted);
         _footer.ClipText = true;
         _footer.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
 
+        // ---- Companion (Teammate) Card (hidden in solo / single mode) ----
+        StyleBoxFlat compDualStyle = new StyleBoxFlat
+        {
+            BgColor = new Color(0.050f, 0.090f, 0.115f, 0.48f),
+            BorderColor = new Color(Cyan, 0.45f),
+        };
+        compDualStyle.SetBorderWidthAll(Math.Max(1, (int)(1 * scale)));
+        compDualStyle.SetCornerRadiusAll((int)(7 * scale));
+        compDualStyle.SetContentMarginAll(8 * scale);
+
+        _compCard = new PanelContainer
+        {
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            Visible = false,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            SizeFlagsVertical = Control.SizeFlags.ShrinkBegin,
+        };
+        _compCard.AddThemeStyleboxOverride("panel", compDualStyle);
+        _bodyBox.AddChild(_compCard);
+
+        VBoxContainer compV = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        compV.AddThemeConstantOverride("separation", (int)(3 * scale));
+        _compCard.AddChild(compV);
+
+        HBoxContainer compHead = Row(compV, 8);
+        _compTitle = MakeLabel(compHead, "", 15, Cyan, bold: true);
+        _compModel = MakeLabel(compHead, "", 12, Muted);
+        _compModel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _compModel.ClipText = true;
+        _compModel.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+        _compWin = MakeLabel(compHead, "", 16, Cream, bold: true);
+
+        _compContext = MakeLabel(compV, "", 13, new Color(0.76f, 0.90f, 0.95f));
+        _compContext.ClipText = true;
+        _compContext.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+
+        _compStatus = MakeLabel(compV, "", 13, Mid);
+        _compStatus.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _compStatus.Visible = false;
+
+        HSeparator compSep = new HSeparator { MouseFilter = Control.MouseFilterEnum.Ignore };
+        StyleBoxLine compLine = new StyleBoxLine { Color = new Color(Cyan, 0.40f), Thickness = Math.Max(1, (int)scale) };
+        compSep.AddThemeStyleboxOverride("separator", compLine);
+        compV.AddChild(compSep);
+
+        VBoxContainer compRows = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        compRows.AddThemeConstantOverride("separation", (int)(2 * scale));
+        compV.AddChild(compRows);
+        for (int i = 0; i < MaxCompanionRows; i++)
+        {
+            _compRowNodes.Add(MakeRow(compRows));
+        }
+
         _panel.GuiInput += OnGuiInput;
         _layer.Visible = visible;
+        ApplyLayoutMode();
         _panel.ResetSize();
         Vector2 vp = parent.GetViewport()?.GetVisibleRect().Size ?? Vector2.Zero;
         if (vp.X <= 0 || vp.Y <= 0)
@@ -198,8 +318,70 @@ public sealed class Hud
         position.X = Math.Clamp(position.X, 0, Math.Max(0, vp.X - 180 * scale));
         position.Y = Math.Clamp(position.Y, 0, Math.Max(0, vp.Y - 80 * scale));
         _panel.Position = position;
-        _panel.CustomMinimumSize = new Vector2(520 * scale, 0);
         SetKeysHint("F7", "F8", "F11");
+    }
+
+    private void ToggleDualLayout()
+    {
+        _dualHorizontal = !_dualHorizontal;
+        ApplyLayoutMode();
+        ResetSize();
+        LayoutToggled?.Invoke(_dualHorizontal);
+    }
+
+    private void ApplyLayoutMode()
+    {
+        bool zh = SpireAdvisor.Decisions.Labels.Chinese;
+        bool dual = _compCard.Visible;
+        bool horiz = dual && _dualHorizontal;
+        _layoutBtn.Visible = dual;
+        if (dual)
+        {
+            _layoutBtn.Text = horiz ? (zh ? "⬓ 竖排" : "⬓ Stack") : (zh ? "◫ 横排" : "◫ Side");
+            _layoutBtn.TooltipText = zh ? "切换双人同屏横排 / 竖排布局" : "Toggle side-by-side / stacked dual layout";
+        }
+        _bodyBox.Vertical = !horiz;
+        _selfCard.AddThemeStyleboxOverride("panel", dual ? _selfDualStyle : _selfSoloStyle);
+
+        float textMin;
+        if (horiz)
+        {
+            _activeBarWidth = DualHorizBarWidth;
+            textMin = 142f;
+            _panel.CustomMinimumSize = new Vector2(820 * _scale, 0);
+            _selfCard.CustomMinimumSize = new Vector2(405 * _scale, 0);
+            _compCard.CustomMinimumSize = new Vector2(390 * _scale, 0);
+        }
+        else if (dual)
+        {
+            _activeBarWidth = DualVertBarWidth;
+            textMin = 185f;
+            _panel.CustomMinimumSize = new Vector2(520 * _scale, 0);
+            _selfCard.CustomMinimumSize = Vector2.Zero;
+            _compCard.CustomMinimumSize = Vector2.Zero;
+        }
+        else
+        {
+            _activeBarWidth = SingleBarWidth;
+            textMin = 200f;
+            _panel.CustomMinimumSize = new Vector2(520 * _scale, 0);
+            _selfCard.CustomMinimumSize = Vector2.Zero;
+            _compCard.CustomMinimumSize = Vector2.Zero;
+        }
+        ResizeRowList(_rowNodes, textMin, _activeBarWidth);
+        ResizeRowList(_compRowNodes, textMin, _activeBarWidth);
+    }
+
+    private void ResizeRowList(List<RowNodes> list, float textMin, float barW)
+    {
+        Vector2 barSz = new Vector2(barW * _scale, 10 * _scale);
+        for (int i = 0; i < list.Count; i++)
+        {
+            RowNodes r = list[i];
+            r.Text.CustomMinimumSize = new Vector2(textMin * _scale, 0);
+            r.Bar.CustomMinimumSize = barSz;
+            r.Back.Size = barSz;
+        }
     }
 
     public Vector2 Position => _panel.Position;
@@ -331,12 +513,12 @@ public sealed class Hud
         r.Text.ClipText = true;
         r.Text.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
         r.Text.CustomMinimumSize = new Vector2(200 * _scale, 0);
-        Control bar = new Control { CustomMinimumSize = new Vector2(BarWidth * _scale, 10 * _scale), MouseFilter = Control.MouseFilterEnum.Ignore, SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
-        ColorRect back = new ColorRect { Color = BarBack, MouseFilter = Control.MouseFilterEnum.Ignore, Size = new Vector2(BarWidth * _scale, 10 * _scale) };
+        r.Bar = new Control { CustomMinimumSize = new Vector2(SingleBarWidth * _scale, 10 * _scale), MouseFilter = Control.MouseFilterEnum.Ignore, SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+        r.Back = new ColorRect { Color = BarBack, MouseFilter = Control.MouseFilterEnum.Ignore, Size = new Vector2(SingleBarWidth * _scale, 10 * _scale) };
         r.Fill = new ColorRect { Color = BarFill, MouseFilter = Control.MouseFilterEnum.Ignore, Size = new Vector2(0, 10 * _scale) };
-        bar.AddChild(back);
-        bar.AddChild(r.Fill);
-        h.AddChild(bar);
+        r.Bar.AddChild(r.Back);
+        r.Bar.AddChild(r.Fill);
+        h.AddChild(r.Bar);
         r.Pct = MakeLabel(h, "", 15, Cream);
         r.Pct.CustomMinimumSize = new Vector2(62 * _scale, 0);
         r.Pct.HorizontalAlignment = HorizontalAlignment.Right;
@@ -477,19 +659,21 @@ public sealed class Hud
         ResetSize();
     }
 
-    private void Fill(RowNodes r, string rank, HudRow row)
+    private void Fill(RowNodes r, string rank, HudRow row, bool companion = false)
     {
+        Color accent = companion ? CompBest : Gold;
+        Color barNormal = companion ? CompFill : BarFill;
         r.Root.Visible = true;
         r.Rank.Text = row.Best ? "▶" : rank;
-        r.Rank.AddThemeColorOverride("font_color", row.Best ? Gold : GoldDim);
+        r.Rank.AddThemeColorOverride("font_color", row.Best ? accent : GoldDim);
         r.Text.Text = row.Text;
-        r.Text.AddThemeColorOverride("font_color", (row.Banned || row.Pending) ? Muted : row.Best ? Gold : Cream);
-        r.Style.BgColor = row.Best ? new Color(Gold, 0.13f) : new Color(0, 0, 0, 0);
-        float w = row.Pending ? 0f : (float)Math.Clamp(row.Prob, 0, 1) * BarWidth * _scale;
+        r.Text.AddThemeColorOverride("font_color", (row.Banned || row.Pending) ? Muted : row.Best ? accent : Cream);
+        r.Style.BgColor = row.Best ? new Color(accent, companion ? 0.14f : 0.13f) : new Color(0, 0, 0, 0);
+        float w = row.Pending ? 0f : (float)Math.Clamp(row.Prob, 0, 1) * _activeBarWidth * _scale;
         r.Fill.Size = new Vector2(Math.Max(w, (!row.Pending && row.Prob > 0) ? 2 * _scale : 0), 10 * _scale);
-        r.Fill.Color = row.Best ? BarBest : BarFill;
+        r.Fill.Color = row.Best ? accent : barNormal;
         r.Pct.Text = row.Pending ? "…" : row.Banned ? "—" : (row.Prob * 100).ToString(row.Prob >= 0.995 ? "0" : row.Prob >= 0.1 ? "0.0" : "0.00") + "%";
-        r.Pct.AddThemeColorOverride("font_color", row.Pending ? Muted : row.Best ? Gold : Cream);
+        r.Pct.AddThemeColorOverride("font_color", row.Pending ? Muted : row.Best ? accent : Cream);
         r.Delta.Visible = Detailed;
         r.Delta.Text = row.Pending ? "…" : row.Banned ? "ban" : "Δ" + row.DeltaLogit.ToString("0.00");
     }
@@ -502,6 +686,79 @@ public sealed class Hud
         }
         _extraHeader.Visible = false;
         _footer.Visible = false;
+        ResetSize();
+    }
+
+    public void SetCompanionVisible(bool visible)
+    {
+        if (_compCard.Visible != visible)
+        {
+            _compCard.Visible = visible;
+            if (!visible)
+            {
+                for (int i = 0; i < MaxCompanionRows; i++)
+                {
+                    _compRowNodes[i].Root.Visible = false;
+                }
+                _compStatus.Visible = false;
+            }
+            ApplyLayoutMode();
+            ResetSize();
+        }
+    }
+
+    public void SetCompanion(
+        string title,
+        string modelBadge,
+        bool modelMismatch,
+        string context,
+        double? pwin,
+        string? status,
+        IReadOnlyList<HudRow>? rows)
+    {
+        bool zh = SpireAdvisor.Decisions.Labels.Chinese;
+        bool wasVis = _compCard.Visible;
+        _compCard.Visible = true;
+        if (!wasVis)
+        {
+            ApplyLayoutMode();
+        }
+        _compTitle.Text = title;
+        _compModel.Text = modelBadge;
+        _compModel.Visible = !string.IsNullOrEmpty(modelBadge);
+        _compModel.AddThemeColorOverride("font_color", modelMismatch ? Mid : Muted);
+
+        if (pwin.HasValue && double.IsFinite(pwin.Value))
+        {
+            double clamped = Math.Clamp(pwin.Value, 0.0, 1.0);
+            _compWin.Text = (zh ? "胜率 " : "P(win) ") + (clamped * 100.0).ToString("0.0") + "%";
+            _compWin.AddThemeColorOverride("font_color", WinColor(clamped));
+            _compWin.Visible = true;
+        }
+        else
+        {
+            _compWin.Text = "";
+            _compWin.Visible = false;
+        }
+        _compContext.Text = context;
+        _compContext.Visible = !string.IsNullOrEmpty(context);
+
+        bool hasStatus = !string.IsNullOrEmpty(status);
+        _compStatus.Visible = hasStatus;
+        _compStatus.Text = status ?? "";
+
+        int n = 0;
+        if (rows != null)
+        {
+            for (int i = 0; i < rows.Count && n < MaxCompanionRows; i++, n++)
+            {
+                Fill(_compRowNodes[n], (i + 1).ToString(), rows[i], companion: true);
+            }
+        }
+        for (int i = n; i < MaxCompanionRows; i++)
+        {
+            _compRowNodes[i].Root.Visible = false;
+        }
         ResetSize();
     }
 }
