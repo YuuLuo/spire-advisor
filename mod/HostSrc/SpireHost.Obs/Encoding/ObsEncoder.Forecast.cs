@@ -4,6 +4,7 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Monsters;
@@ -400,8 +401,9 @@ public sealed partial class ObsEncoder
                                 {
                                     continue;
                                 }
-                                LocalContext.NetId = _run.Players[s].NetId;
-                                decimal mod = _hooks.ModifyDamage(_run, _cs, _run.Players[s].Creature, enemy, seAmt, ValueProp.Move, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
+                                Player p = SeatPlayer(s);
+                                LocalContext.NetId = p.NetId;
+                                decimal mod = _hooks.ModifyDamage(_run, _cs, p.Creature, enemy, seAmt, ValueProp.Move, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
                                 row[ForecastC.DmgSeat0 + s] = Math.Max(0, (int)mod);
                             }
                         }
@@ -432,8 +434,9 @@ public sealed partial class ObsEncoder
                                     {
                                         continue;
                                     }
-                                    LocalContext.NetId = _run.Players[s].NetId;
-                                    decimal mod = _hooks.ModifyDamage(_run, _cs, _run.Players[s].Creature, enemy, basePlusStr, ValueProp.Move, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
+                                    Player p = SeatPlayer(s);
+                                    LocalContext.NetId = p.NetId;
+                                    decimal mod = _hooks.ModifyDamage(_run, _cs, p.Creature, enemy, basePlusStr, ValueProp.Move, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
                                     row[ForecastC.DmgSeat0 + s] = Math.Max(0, (int)mod);
                                 }
                             }
@@ -449,12 +452,13 @@ public sealed partial class ObsEncoder
                                 {
                                     continue;
                                 }
-                                Creature target = _run.Players[s].Creature;
+                                Player p = SeatPlayer(s);
+                                Creature target = p.Creature;
                                 if (FindPowerFast<VulnerablePower>(target) != null || GetPowerAmtFast<ArtifactPower>(target) >= queenVulnArtNeeded)
                                 {
                                     continue;
                                 }
-                                LocalContext.NetId = _run.Players[s].NetId;
+                                LocalContext.NetId = p.NetId;
                                 decimal vulnMult = 1.5m;
                                 DebilitatePower? deb = FindPowerFast<DebilitatePower>(target);
                                 if (deb != null)

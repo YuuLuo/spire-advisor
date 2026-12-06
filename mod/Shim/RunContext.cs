@@ -40,7 +40,7 @@ public sealed class RunContext
     /// <summary>Single seat: the local potion popup's view (RunContext.IsPotionQueued without a multi-seat run).</summary>
     public bool IsPotionQueued(PotionModel potion) => potion.IsQueued;
 
-    public DecisionKind SeatScreen(int seat) => throw new NotSupportedException("SpireAdvisor encodes single-seat runs only");
+    public DecisionKind SeatScreen(int seat) => DecisionKind.None;
 
-    public int SeatStatusBits(int seat) => throw new NotSupportedException("SpireAdvisor encodes single-seat runs only");
+    public int SeatStatusBits(int seat) => 0;
 }

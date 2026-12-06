@@ -66,7 +66,6 @@ public sealed partial class ObsEncoder
     private void CountHistory()
     {
         CombatState cs = _cs!;
-        IReadOnlyList<Player> players = _run.Players;
         int n = _nSeats;
         if (n > 4)
         {
@@ -82,7 +81,7 @@ public sealed partial class ObsEncoder
                     int s = -1;
                     for (int k = 0; k < n; k++)
                     {
-                        if (f.CardPlay.Player == players[k])
+                        if (f.CardPlay.Player == SeatPlayer(k))
                         {
                             s = k;
                             break;
@@ -111,7 +110,7 @@ public sealed partial class ObsEncoder
                 }
                 case CardDrawnEntry dr:
                 {
-                    int s = SeatOfCreature(players, n, dr.Actor);
+                    int s = SeatOfCreature(n, dr.Actor);
                     if (s >= 0 && dr.HappenedThisTurn(cs))
                     {
                         _history[s * HCols + HDrawn]++;
@@ -120,7 +119,7 @@ public sealed partial class ObsEncoder
                 }
                 case EnergySpentEntry es:
                 {
-                    int s = SeatOfCreature(players, n, es.Actor);
+                    int s = SeatOfCreature(n, es.Actor);
                     if (s >= 0 && es.HappenedThisTurn(cs))
                     {
                         _history[s * HCols + HEnergy] += es.Amount;
@@ -129,7 +128,7 @@ public sealed partial class ObsEncoder
                 }
                 case StarsModifiedEntry sm:
                 {
-                    int s = SeatOfCreature(players, n, sm.Actor);
+                    int s = SeatOfCreature(n, sm.Actor);
                     if (s >= 0 && sm.Amount > 0 && sm.HappenedThisTurn(cs))
                     {
                         _history[s * HCols + HStars] += sm.Amount;
@@ -138,7 +137,7 @@ public sealed partial class ObsEncoder
                 }
                 case DamageReceivedEntry dmg:
                 {
-                    int s = SeatOfCreature(players, n, dmg.Receiver);
+                    int s = SeatOfCreature(n, dmg.Receiver);
                     if (s >= 0 && dmg.Result.UnblockedDamage > 0)
                     {
                         _history[s * HCols + HHpLoss]++;
@@ -150,11 +149,11 @@ public sealed partial class ObsEncoder
     }
 
     /// <summary>The seat whose Player.Creature == <paramref name="c"/> (a creature is one player's), or -1.</summary>
-    private static int SeatOfCreature(IReadOnlyList<Player> players, int n, Creature? c)
+    private int SeatOfCreature(int n, Creature? c)
     {
         for (int k = 0; k < n; k++)
         {
-            if (c == players[k].Creature)
+            if (c == SeatPlayer(k).Creature)
             {
                 return k;
             }
@@ -392,7 +391,7 @@ public sealed partial class ObsEncoder
             {
                 continue;
             }
-            LocalContext.NetId = _run.Players[s].NetId;
+            LocalContext.NetId = SeatPlayer(s).NetId;
             if (pw.IsVisible)
             {
                 mask |= 1 << s;
@@ -462,7 +461,7 @@ public sealed partial class ObsEncoder
                     continue;
                 }
                 // AttackIntent.GetSingleDamage computes against LocalContext.GetMe (MonsterMoves.Intents/AttackIntent.cs:84-93)
-                LocalContext.NetId = _run.Players[s].NetId;
+                LocalContext.NetId = SeatPlayer(s).NetId;
                 row[IntentC.DmgSeat0 + s] = _hooks.SingleDamage(attack, NoCreatures, enemy);
             }
         }

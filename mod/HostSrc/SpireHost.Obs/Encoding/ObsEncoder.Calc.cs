@@ -955,7 +955,7 @@ public sealed partial class ObsEncoder
     {
         int[] g = _w.Global;
         int p = _w.Get(T.Seats, s, SeatC.CreatureRow);
-        Player player = _run.Players[s];
+        Player player = SeatPlayer(s);
         PlayerCombatState? pcs = player.PlayerCombatState;
         if (pcs == null)
         {
@@ -3436,7 +3436,8 @@ public sealed partial class ObsEncoder
         tr[TurnC.Block] = block;
         tr[TurnC.Incoming] = CalcCheck(incoming, 0, "TURN.INCOMING");
         tr[TurnC.EndBlock] = endBlock;
-        if (_d != null && s == (_d.ActingSeat >= 0 ? _d.ActingSeat : 0))
+        int actSeat = EffectiveActingSeat();
+        if (_d != null && s == (actSeat >= 0 ? actSeat : 0))
         {
             _lastTurnEndBlock = endBlock;
         }
