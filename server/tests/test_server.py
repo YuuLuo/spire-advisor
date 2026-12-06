@@ -3175,6 +3175,63 @@ class TestAppleM1MpsCompatibilityV171(unittest.TestCase):
             self.assertEqual(eng.device.type, "cpu")
             self.assertEqual(eng.model.device.type, "cpu")
 
+    def test_model_lru_cache_and_tracker_preservation(self) -> None:
+        from unittest import mock
+
+        vocab = Vocab.load(_REPO_DIR / "vocab" / "vocab.json")
+        catalog = Catalog.load(_REPO_DIR / "vocab" / "catalog.json", vocab)
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "SILENT-S59-v100-ema.pt"
+            p2 = Path(td) / "DEFECT-S48-v101-ema.pt"
+            p3 = Path(td) / "IRONCLAD-S49-v102-ema.pt"
+            _save_synthetic_ckpt(p1, version=100, character="SILENT", vocab=vocab, catalog=catalog)
+            _save_synthetic_ckpt(p2, version=101, character="DEFECT", vocab=vocab, catalog=catalog)
+            _save_synthetic_ckpt(p3, version=102, character="IRONCLAD", vocab=vocab, catalog=catalog)
+
+            eng = AdvisorEngine(p1, device="cpu", weights="ema", rules_mode="mask", models_dir=Path(td))
+            eng._model_cache_maxsize = 2
+            orig_games = eng.games
+            orig_guard = eng.ux_guard
+
+            # Seed per-game tracker state for p1
+            f1 = _pack_obs_frame(vocab_hash=vocab.hash, catalog_hash=catalog.hash, map_nodes=2)
+            r1 = eng.infer(req_id=1, game="coop-p1", frame_bytes=f1)
+            self.assertTrue(r1["ok"])
+            self.assertIn("coop-p1", eng.games)
+
+            load_calls: list[str] = []
+            real_load = infer_mod.load_model
+
+            def _counting_load(ckpt, **kw):
+                load_calls.append(Path(ckpt).name)
+                return real_load(ckpt, **kw)
+
+            with mock.patch.object(infer_mod, "load_model", side_effect=_counting_load):
+                # Cold switch p1 -> p2 loads p2 once; compatible vocab/width preserves games & ux_guard
+                eng.reload_model(p2)
+                self.assertEqual(load_calls, [p2.name])
+                self.assertIs(eng.games, orig_games)
+                self.assertIs(eng.ux_guard, orig_guard)
+                self.assertIn("coop-p1", eng.games)
+
+                # Switch back p2 -> p1 hits LRU cache (zero disk load)
+                eng.reload_model(p1)
+                self.assertEqual(load_calls, [p2.name])
+                self.assertEqual(eng.model.ckpt_path.resolve(), p1.resolve())
+
+                # Switch p1 -> p3 evicts oldest (p2) when maxsize=2
+                eng.reload_model(p3)
+                self.assertEqual(load_calls, [p2.name, p3.name])
+                self.assertEqual(len(eng._model_cache), 2)
+
+                # Reloading evicted p2 must load from disk again
+                eng.reload_model(p2)
+                self.assertEqual(load_calls, [p2.name, p3.name, p2.name])
+
+                # Explicit use_cache=False bypasses cache
+                eng.reload_model(p2, use_cache=False)
+                self.assertEqual(load_calls, [p2.name, p3.name, p2.name, p2.name])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
