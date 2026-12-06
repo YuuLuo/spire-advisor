@@ -16,6 +16,7 @@ import time
 import types
 import typing
 import zipfile
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping, Sequence
@@ -123,6 +124,7 @@ _CKPT_CHAR_CACHE: dict[tuple[str, int, int], str | None] = {}
 _CKPT_PROBE_CACHE: dict[tuple[str, int, int], str | None] = {}
 _FAILED_CKPT_COOLDOWN_S = 30.0
 _MAX_PKL_PROBE_BYTES = 4 * 1024 * 1024
+_MODEL_CACHE_MAXSIZE = 4
 
 
 def _natural_sort_key(path: Path) -> tuple[Any, ...]:
@@ -1001,6 +1003,7 @@ class GameTrackers:
     pending_recommended: int | None = None
     last_key: tuple[int, int] | None = None
     last_response: dict[str, Any] | None = None
+    model_sig: tuple[Any, ...] | None = None
 
     def clear(self) -> None:
         if self.history is not None:
@@ -1057,9 +1060,12 @@ class AdvisorEngine:
         self._failed_ckpts: dict[Path, float] = {}
         self._failed_ckpt_sigs: dict[Path, tuple[int, int] | None] = {}
         self.last_auto_switch_error: str | None = None
+        self._model_cache_maxsize: int = _MODEL_CACHE_MAXSIZE
+        self._model_cache: OrderedDict[tuple[str, int, int, str, str, str], LoadedModel] = OrderedDict()
         self.model = self._load_model_with_auto_fallback(
             ckpt, weights=weights, rules_mode=rules_mode
         )
+        self._cache_put_model(self.model)
         self.selected_model: str = "auto" if self.selection_mode == "auto" else self.model.ckpt_path.name
         init_parent = self.model.ckpt_path.resolve().parent
         search_resolved = [d.resolve() for d in self._search_dirs()]
@@ -1106,7 +1112,10 @@ class AdvisorEngine:
         inst._failed_ckpts = {}
         inst._failed_ckpt_sigs = {}
         inst.last_auto_switch_error = None
+        inst._model_cache_maxsize = _MODEL_CACHE_MAXSIZE
+        inst._model_cache = OrderedDict()
         inst.model = model
+        inst._cache_put_model(model)
         inst.selected_model = "auto" if inst.selection_mode == "auto" else model.ckpt_path.name
         init_parent = model.ckpt_path.resolve().parent
         search_resolved = [d.resolve() for d in inst._search_dirs()]
@@ -1400,9 +1409,8 @@ class AdvisorEngine:
                     weights=self.model.weights,
                     rules_mode=self.model.requested_rules_mode,
                 )
-            else:
-                for st in self.games.values():
-                    st.last_response = None
+            for st in self.games.values():
+                st.last_response = None
 
             self.selection_mode = "manual"
             self.selected_model = matched_id
@@ -1419,6 +1427,21 @@ class AdvisorEngine:
         with self.lock:
             self.ux_guard_enabled = bool(enabled)
 
+    @staticmethod
+    def _tracker_sig(m: LoadedModel) -> tuple[Any, ...]:
+        tc = m.tok.config
+        return (
+            int(m.vocab.hash),
+            int(m.tok.width),
+            bool(tc.public_history),
+            bool(tc.cycle_ban),
+            bool(tc.commit_select),
+            bool(tc.removal_rule),
+            str(tc.rules_mode),
+            bool(getattr(tc, "mask_dominated_potion_discard", False)),
+            bool(getattr(tc, "mask_reward_relic_before_card", False)),
+        )
+
     def _new_trackers(self) -> GameTrackers:
         m = self.model
         tc = m.tok.config
@@ -1433,11 +1456,12 @@ class AdvisorEngine:
             if tc.cycle_ban
             else None
         )
-        return GameTrackers(history=hist, cycle=cyc)
+        return GameTrackers(history=hist, cycle=cyc, model_sig=self._tracker_sig(m))
 
     def _get_game(self, key: str) -> GameTrackers:
         st = self.games.get(key)
-        if st is None:
+        cur_sig = self._tracker_sig(self.model)
+        if st is None or (st.model_sig is not None and st.model_sig != cur_sig):
             st = self._new_trackers()
             self.games[key] = st
         return st
@@ -1515,24 +1539,103 @@ class AdvisorEngine:
                 return loaded
             raise
 
+    @staticmethod
+    def _model_cache_key(
+        ckpt_path: Path,
+        *,
+        weights: str,
+        rules_mode: str,
+        device: torch.device,
+    ) -> tuple[str, int, int, str, str, str] | None:
+        sig = _file_stat_sig(ckpt_path)
+        if sig is None:
+            return None
+        try:
+            rp = str(ckpt_path.resolve())
+        except OSError:
+            rp = str(ckpt_path)
+        return (rp, sig[0], sig[1], str(weights), str(rules_mode), str(device))
+
+    def _cache_get_model(
+        self,
+        ckpt_path: Path,
+        *,
+        weights: str,
+        rules_mode: str,
+        device: torch.device,
+    ) -> LoadedModel | None:
+        key = self._model_cache_key(ckpt_path, weights=weights, rules_mode=rules_mode, device=device)
+        if key is None:
+            return None
+        cached = self._model_cache.get(key)
+        if cached is None:
+            return None
+        if str(cached.device) != str(device):
+            self._model_cache.pop(key, None)
+            return None
+        self._model_cache.move_to_end(key)
+        return cached
+
+    def _cache_put_model(self, model: LoadedModel) -> None:
+        if self._model_cache_maxsize <= 0:
+            return
+        key = self._model_cache_key(
+            model.ckpt_path,
+            weights=model.weights,
+            rules_mode=model.requested_rules_mode,
+            device=model.device,
+        )
+        if key is None:
+            return
+        rp_str = key[0]
+        for old_k in list(self._model_cache.keys()):
+            if old_k != key and old_k[0] == rp_str and old_k[3:] == key[3:]:
+                self._model_cache.pop(old_k, None)
+        self._model_cache[key] = model
+        self._model_cache.move_to_end(key)
+        evicted_any = False
+        while len(self._model_cache) > self._model_cache_maxsize:
+            _, evicted = self._model_cache.popitem(last=False)
+            if evicted is not self.model and evicted is not model:
+                del evicted
+                evicted_any = True
+        if evicted_any:
+            _clear_accelerator_cache(self.device)
+
     def reload_model(
         self,
         ckpt: str | Path,
         *,
         weights: Literal["ema", "online"] = "ema",
         rules_mode: str | None = None,
+        use_cache: bool = True,
     ) -> dict[str, Any]:
         with self.lock:
             target_res, matched_id = self._resolve_allowed_ckpt(ckpt, allow_stem=False, refresh=False)
-            mode = self.model.requested_rules_mode if rules_mode is None else rules_mode
-            new_model = self._load_model_with_auto_fallback(
-                target_res, weights=weights, rules_mode=mode
-            )
+            prev_model = self.model
+            mode = prev_model.requested_rules_mode if rules_mode is None else rules_mode
+            new_model: LoadedModel | None = None
+            if use_cache:
+                new_model = self._cache_get_model(
+                    target_res, weights=weights, rules_mode=mode, device=self.device
+                )
+            if new_model is None:
+                new_model = self._load_model_with_auto_fallback(
+                    target_res, weights=weights, rules_mode=mode
+                )
+            else:
+                log.debug("model LRU cache hit: %s (%s)", target_res.name, new_model.device)
             self.model = new_model
+            self._cache_put_model(new_model)
             if self.selection_mode == "manual":
                 self.selected_model = matched_id
-            self.ux_guard = UXGuard(self.model.vocab, schema_mod)
-            self.games.clear()
+            same_vocab_and_width = (
+                prev_model.vocab.hash == new_model.vocab.hash
+                and prev_model.tok.width == new_model.tok.width
+            )
+            if not same_vocab_and_width:
+                self.ux_guard = UXGuard(self.model.vocab, schema_mod)
+                self.games.clear()
             return self.hello()
 
     @staticmethod
@@ -1583,7 +1686,16 @@ class AdvisorEngine:
         if now < fail_until and cur_sig == self._failed_ckpt_sigs.get(target_res):
             return m, char_name
 
-        log.info(
+        is_cached = (
+            self._model_cache_key(
+                target_res,
+                weights=m.weights,
+                rules_mode=m.requested_rules_mode,
+                device=self.device,
+            )
+            in self._model_cache
+        )
+        (log.debug if is_cached else log.info)(
             "auto-switching checkpoint for %s: %s -> %s",
             char_name,
             m.ckpt_path.name,
@@ -1684,7 +1796,12 @@ class AdvisorEngine:
             key = (frame.episode_id, frame.step_id)
 
             # Duplicate (episode_id, step_id) returns cached response without observing twice.
-            if not peek and state.last_key == key and state.last_response is not None:
+            if (
+                not peek
+                and state.last_key == key
+                and state.last_response is not None
+                and state.last_response.get("model_file") == m.ckpt_path.name
+            ):
                 return {
                     **state.last_response,
                     "id": req_id,
@@ -1788,6 +1905,7 @@ class AdvisorEngine:
                         m.net = m.net.to(cpu_dev).eval().requires_grad_(False)
                         m.device = cpu_dev
                         self.device = cpu_dev
+                        self._cache_put_model(m)
                         _clear_accelerator_cache(prev_dev)
                         with torch.inference_mode():
                             out = m.net(batch_to(batch, cpu_dev, non_blocking=False))
@@ -2011,6 +2129,7 @@ class AdvisorEngine:
                 header["ckpt"],
                 weights=header.get("weights", "ema"),
                 rules_mode=header.get("rules_mode"),
+                use_cache=False,
             )
         if op == "reset":
             if frame_bytes:
