@@ -36,6 +36,9 @@ public sealed class AdvisorClient : IDisposable
     private Request? _pending;
     private JsonObject? _reply;
     private long _replySerial;
+    private Request? _companionPending;
+    private JsonObject? _companionReply;
+    private long _companionReplySerial;
     private readonly Queue<Request> _controlQueue = new Queue<Request>();
     private readonly Queue<(long Serial, JsonObject Reply)> _controlReplies = new Queue<(long, JsonObject)>();
     private volatile JsonObject? _hello;
@@ -70,6 +73,28 @@ public sealed class AdvisorClient : IDisposable
         try { _wake.Set(); } catch (ObjectDisposedException) { }
     }
 
+    /// <summary>Posts a lower-priority companion inference request (e.g. simultaneous teammate advice in co-op).</summary>
+    public void PostCompanion(Request r)
+    {
+        if (_stop) return;
+        lock (_lock)
+        {
+            _companionPending = r;
+        }
+        try { _wake.Set(); } catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>Clears any pending/unread companion inference request and reply.</summary>
+    public void ClearCompanion()
+    {
+        lock (_lock)
+        {
+            _companionPending = null;
+            _companionReply = null;
+            _companionReplySerial = 0;
+        }
+    }
+
     /// <summary>Queues a control request (list_models / select_model) that is never superseded by inference frames.</summary>
     public void PostControl(Request r)
     {
@@ -99,6 +124,18 @@ public sealed class AdvisorClient : IDisposable
             JsonObject? r = _reply;
             serial = _replySerial;
             _reply = null;
+            return r;
+        }
+    }
+
+    /// <summary>The newest companion reply not taken yet, with the serial of its request.</summary>
+    public JsonObject? TakeCompanionReply(out long serial)
+    {
+        lock (_lock)
+        {
+            JsonObject? r = _companionReply;
+            serial = _companionReplySerial;
+            _companionReply = null;
             return r;
         }
     }
@@ -159,6 +196,9 @@ public sealed class AdvisorClient : IDisposable
                     {
                         _pending = null;
                         _reply = null;
+                        _companionPending = null;
+                        _companionReply = null;
+                        _companionReplySerial = 0;
                         _controlQueue.Clear();
                         _controlReplies.Clear();
                     }
@@ -174,6 +214,7 @@ public sealed class AdvisorClient : IDisposable
                     {
                         Request? r = null;
                         bool isControl = false;
+                        bool isCompanion = false;
                         lock (_lock)
                         {
                             if (_controlQueue.Count > 0)
@@ -185,6 +226,12 @@ public sealed class AdvisorClient : IDisposable
                             {
                                 r = _pending;
                                 _pending = null;
+                            }
+                            else if (_companionPending != null)
+                            {
+                                r = _companionPending;
+                                _companionPending = null;
+                                isCompanion = true;
                             }
                         }
                         if (r == null)
@@ -202,6 +249,11 @@ public sealed class AdvisorClient : IDisposable
                             if (isControl)
                             {
                                 _controlReplies.Enqueue((r.Serial, reply));
+                            }
+                            else if (isCompanion)
+                            {
+                                _companionReply = reply;
+                                _companionReplySerial = r.Serial;
                             }
                             else
                             {

@@ -150,6 +150,14 @@ public static class Entry
             Loop.Assist = Assist.Apply;
             tree.Root.TreeExiting += Shutdown;
             tree.Connect(SceneTree.SignalName.ProcessFrame, Callable.From(Loop.OnFrame));
+            if (CoopVisionBridge.IsInstalled)
+            {
+                Log.Info($"CoopVision detected (toggleHotkey={CoopVisionBridge.ToggleHotkey}); multiplayer linkage & hotkey coexistence enabled");
+            }
+            else
+            {
+                Log.Info("CoopVision not detected at startup (will re-check lazily in multiplayer)");
+            }
             Log.Info("advisor started");
         }
         catch (Exception e)

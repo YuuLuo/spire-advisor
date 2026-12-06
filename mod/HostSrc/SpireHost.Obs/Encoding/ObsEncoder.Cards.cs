@@ -42,18 +42,18 @@ public sealed partial class ObsEncoder
 
     private void EncodeCards(DecisionKind kind)
     {
-        IReadOnlyList<Player> players = _run.Players;
         if (_inCombat)
         {
             for (int s = 0; s < _nSeats; s++)
             {
-                PlayerCombatState? pcs = players[s].PlayerCombatState;
+                Player p = SeatPlayer(s);
+                PlayerCombatState? pcs = p.PlayerCombatState;
                 if (pcs == null || !Options.SeesPrivate(s))
                 {
                     continue;
                 }
                 IReadOnlyList<CardModel> hand = pcs.Hand.Cards;
-                _handKnown = KnownPlayability(s, players[s], hand.Count);
+                _handKnown = KnownPlayability(s, p, hand.Count);
                 for (int i = 0; i < hand.Count; i++)
                 {
                     _handIndex = i;
@@ -87,7 +87,7 @@ public sealed partial class ObsEncoder
             }
             for (int s = 0; s < _nSeats; s++)
             {
-                PlayerCombatState? pcs = players[s].PlayerCombatState;
+                PlayerCombatState? pcs = SeatPlayer(s).PlayerCombatState;
                 if (pcs == null || !Options.SeesPrivate(s))
                 {
                     continue;
@@ -113,7 +113,7 @@ public sealed partial class ObsEncoder
             // DECK is public for every seat (NMultiplayerPlayerExpandedState.cs:211-217)
             for (int s = 0; s < _nSeats; s++)
             {
-                EncodeMultiset(players[s].Deck.Cards, Zone.Deck, s);
+                EncodeMultiset(SeatPlayer(s).Deck.Cards, Zone.Deck, s);
             }
             if (HostProfile.On)
             {
@@ -153,7 +153,8 @@ public sealed partial class ObsEncoder
     {
         for (int s = 0; s < _nSeats; s++)
         {
-            PlayerCombatState? pcs = _run.Players[s].PlayerCombatState;
+            Player player = SeatPlayer(s);
+            PlayerCombatState? pcs = player.PlayerCombatState;
             if (pcs == null || !Options.SeesPrivate(s))
             {
                 continue;
@@ -183,7 +184,7 @@ public sealed partial class ObsEncoder
                         _drawAllSkill[s] = allSk;
                         if (Options.KnownDrawPositions)
                         {
-                            PlayerDrawKnowledge? dk = _ctx.DrawKnowledge.TryGet(_run.Players[s]);
+                            PlayerDrawKnowledge? dk = _ctx.DrawKnowledge.TryGet(player);
                             if (dk != null)
                             {
                                 if (dk.Top.Count > 0)
@@ -246,7 +247,7 @@ public sealed partial class ObsEncoder
             if (pile == PileType.Draw && Options.KnownDrawPositions)
             {
                 int startRow = _w.Count(T.Cards);
-                EncodeDrawPileKnown(p.Cards, _ctx.DrawKnowledge.TryGet(_run.Players[s]), s);
+                EncodeDrawPileKnown(p.Cards, _ctx.DrawKnowledge.TryGet(player), s);
                 if (s < _drawRangeStart.Length)
                 {
                     _drawRangeStart[s] = startRow;
@@ -536,7 +537,8 @@ public sealed partial class ObsEncoder
         int seat = SeatOf(sel.Player);
         if (seat < 0)
         {
-            seat = _d!.ActingSeat >= 0 ? _d.ActingSeat : 0;
+            int actSeat = EffectiveActingSeat();
+            seat = actSeat >= 0 ? actSeat : 0;
         }
         if (_choiceRow.Length < options.Count)
         {

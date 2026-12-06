@@ -85,7 +85,7 @@ public sealed partial class ObsEncoder
             {
                 f |= MapNodeFlag.Start;
             }
-            if (votes != null)
+            if (SoloPlayer == null && votes != null)
             {
                 // Erratum H5 / schema 5.10: every player's map vote is shown on the map (NMapScreen.OnPlayerVoteChanged).
                 for (int s = 0; s < votes.Count; s++)

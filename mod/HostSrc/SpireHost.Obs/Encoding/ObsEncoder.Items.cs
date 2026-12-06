@@ -20,10 +20,9 @@ public sealed partial class ObsEncoder
 
     private void EncodeOwnedRelicsAndPotions()
     {
-        IReadOnlyList<Player> players = _run.Players;
         for (int s = 0; s < _nSeats; s++)
         {
-            IReadOnlyList<RelicModel> relics = players[s].Relics;
+            IReadOnlyList<RelicModel> relics = SeatPlayer(s).Relics;
             for (int i = 0; i < relics.Count; i++)
             {
                 AddRelicRow(relics[i], s, ItemZone.Owned, i);
@@ -31,7 +30,7 @@ public sealed partial class ObsEncoder
         }
         for (int s = 0; s < _nSeats; s++)
         {
-            Player p = players[s];
+            Player p = SeatPlayer(s);
             IReadOnlyList<PotionModel?> slots = p.PotionSlots;
             for (int i = 0; i < slots.Count; i++)
             {
@@ -69,7 +68,7 @@ public sealed partial class ObsEncoder
         for (int i = 0; i < actions.Count; i++)
         {
             LegalAction a = actions[i];
-            if (a.Verb == verb && a.Seat == seat && a.Source.Kind == RefKind.PotionSlot && a.Source.Index == slot)
+            if (a.Verb == verb && EffectiveActionSeat(a.Seat) == seat && a.Source.Kind == RefKind.PotionSlot && a.Source.Index == slot)
             {
                 return true;
             }
@@ -187,10 +186,9 @@ public sealed partial class ObsEncoder
 
     private void EncodeOrbsAndArrows()
     {
-        IReadOnlyList<Player> players = _run.Players;
         for (int s = 0; s < _nSeats; s++)
         {
-            PlayerCombatState? pcs = players[s].PlayerCombatState;
+            PlayerCombatState? pcs = SeatPlayer(s).PlayerCombatState;
             if (pcs == null)
             {
                 continue;
@@ -209,7 +207,7 @@ public sealed partial class ObsEncoder
         }
         for (int s = 0; s < _nSeats; s++)
         {
-            PlayerCombatState? pcs = players[s].PlayerCombatState;
+            PlayerCombatState? pcs = SeatPlayer(s).PlayerCombatState;
             if (pcs == null)
             {
                 continue;

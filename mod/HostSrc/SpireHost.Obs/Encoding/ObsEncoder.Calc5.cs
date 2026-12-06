@@ -1057,8 +1057,9 @@ public sealed partial class ObsEncoder
 
     private void EncodeFoeCalc5()
     {
-        int seat = _d != null && _d.ActingSeat >= 0 && _d.ActingSeat < _nSeats ? _d.ActingSeat : 0;
-        Player player = _run.Players[seat];
+        int actSeat = EffectiveActingSeat();
+        int seat = actSeat >= 0 && actSeat < _nSeats ? actSeat : 0;
+        Player player = SeatPlayer(seat);
         Creature pCre = player.Creature;
 
         int hp = _calc5HasCombat ? _calc5Hp : Math.Max(1, pCre.CurrentHp);
@@ -1271,7 +1272,7 @@ public sealed partial class ObsEncoder
             {
                 continue;
             }
-            Player player = _run.Players[seat];
+            Player player = SeatPlayer(seat);
             PlayerCombatState? pcs = player.PlayerCombatState;
             if (pcs == null)
             {
@@ -1818,7 +1819,7 @@ public sealed partial class ObsEncoder
             {
                 continue;
             }
-            Player player = _run.Players[seat];
+            Player player = SeatPlayer(seat);
             PlayerCombatState? pcs = player.PlayerCombatState;
             IReadOnlyList<PotionModel?> pSlots = player.PotionSlots;
             if (pcs == null || slot < 0 || slot >= pSlots.Count)

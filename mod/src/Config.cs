@@ -65,6 +65,7 @@ public sealed class Config
     [JsonPropertyName("start_visible")] public bool StartVisible { get; set; } = true;
     [JsonPropertyName("start_detailed")] public bool StartDetailed { get; set; } = false;
     [JsonPropertyName("show_topbar_winrate")] public bool ShowTopbarWinrate { get; set; } = true;
+    [JsonPropertyName("dual_layout_horizontal")] public bool DualLayoutHorizontal { get; set; } = true;
 
     private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
 
