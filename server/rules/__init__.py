@@ -79,8 +79,8 @@ class CharacterRulePack:
         cur_r = r[clamped]
         assert cur_r is not None
         pct = self.top_percentile("card_reward", clamped, card_name)
-        pct_zh = f"本幕抓牌前{pct}%" if pct is not None and pct <= 50 else (f"本幕抓牌后{100 - pct}%" if pct is not None else "")
-        pct_en = f"top {pct}% this act" if pct is not None and pct <= 50 else (f"bottom {100 - pct}% this act" if pct is not None else "")
+        pct_zh = f"第{act_num}幕排前{pct}%" if pct is not None and pct <= 50 else (f"第{act_num}幕排后{100 - pct}%" if pct is not None else "")
+        pct_en = f"top {pct}% in Act {act_num}" if pct is not None and pct <= 50 else (f"bottom {100 - pct}% in Act {act_num}" if pct is not None else "")
 
         r0, r1, r2 = r
         b0, b2 = b[0], b[2]
@@ -89,12 +89,12 @@ class CharacterRulePack:
         if r0 is not None and r1 is not None and r2 is not None and r0 >= 3 and r1 >= 3 and r2 >= 3:
             if cur_r == 4 and (pct is None or pct <= 15):
                 return (
-                    ("全期核心（三幕皆顶尖）", "全期核心", f"第1→3幕均排最顶尖（{pct_zh}）")
+                    ("前中后期都是核心强牌", "前中后期核心", f"从第1幕到第3幕一直是最顶尖核心牌（{pct_zh}）")
                     if zh
                     else ("All-act core", "All-act core", f"Top priority across all 3 acts ({pct_en})")
                 )
             return (
-                ("全期强卡（三幕都好用）", "全期强卡", f"第1→3幕一直好用（{pct_zh}）")
+                ("前中后期一直好用", "三幕都好用", f"第1到第3幕表现都很稳（{pct_zh}）")
                 if zh
                 else ("Strong all run", "Strong all run", f"Consistently strong Acts 1–3 ({pct_en})")
             )
@@ -108,24 +108,24 @@ class CharacterRulePack:
         if falls_off:
             if clamped == 0:
                 return (
-                    ("前期强势（第3幕走弱）", "前期强势", f"第1幕抢节奏很强（{pct_zh}），但第3幕身价会明显下跌")
+                    ("前期很强，但到第3幕会变弱", "前期强势", f"第1幕过渡很强（{pct_zh}），到第3幕会明显变弱")
                     if zh
                     else ("Strong early (falls off Act 3)", "Early carry", f"Great Act 1 tempo ({pct_en}), falls off in Act 3")
                 )
             if clamped == 1:
                 if cur_r >= 3:
                     return (
-                        ("前中期强卡（第3幕走弱）", "前中期强", f"第1–2幕依然好用（{pct_zh}），到第3幕开始乏力")
+                        ("前中期好用，第3幕会变弱", "前中期强牌", f"第1到第2幕依然好用（{pct_zh}），到第3幕开始乏力")
                         if zh
                         else ("Strong early-mid (fades Act 3)", "Early-mid", f"Still strong in Act 2 ({pct_en}), fades in Act 3")
                     )
                 return (
-                    ("前期过渡卡（中后期转弱）", "前期过渡", "主要靠第1幕发力，第2幕起已逐渐走弱")
+                    ("前期过渡牌，中后期已经偏弱", "前期过渡", "主要在第1幕好用，第2幕以后已经逐渐乏力")
                     if zh
                     else ("Act 1 tempo card (fading)", "Fading early", "Mainly an Act 1 bridge card; weaker from Act 2 onward")
                 )
             return (
-                ("前期卡（第3幕已明显走弱）", "后期走弱", "这张牌主要用来过前期，第3幕抓牌价值已大幅下降")
+                ("前期过渡牌，到第3幕已经偏弱", "后期偏弱", "这张牌主要用来过前期，第3幕拿牌价值已经很低")
                 if zh
                 else ("Early-only card (weak in Act 3)", "Weak late", "Mainly an early-game card; value drops sharply in Act 3")
             )
@@ -136,17 +136,17 @@ class CharacterRulePack:
             if clamped == 0:
                 if cur_r <= 1:
                     return (
-                        ("后期成长卡（第1幕偏慢，第3幕发力）", "后期成长", "第1幕容易卡节奏，但到第3幕身价大幅上涨")
+                        ("后期成长牌，第1幕拿着偏慢", "后期成长牌", "第1幕容易卡节奏，但到第3幕会强很多")
                         if zh
                         else ("Late scaler (slow in Act 1)", "Late scaler", "Slow in Act 1, scales into a top Act 3 pick")
                     )
                 return (
-                    ("越往后越强（中后期成核心）", "后期核心", f"第1幕可用（{pct_zh}），第2–3幕会涨成核心强卡")
+                    ("越往后越强，中后期能当核心", "后期核心", f"第1幕就能用（{pct_zh}），第2到第3幕会涨成核心强牌")
                     if zh
                     else ("Scales into late core", "Scales late", f"Solid now ({pct_en}) and becomes core in Acts 2–3")
                 )
             return (
-                ("中后期发力核心（越往后越强）", "中后期核心", f"现阶段已进入强势期（{pct_zh}），越往后越强")
+                ("中后期核心强牌，越往后越强", "中后期核心", f"现在正好进入强势期（{pct_zh}），越往后越强")
                 if zh
                 else ("Mid-late powerhouse", "Late core", f"Now in its power spike ({pct_en}) and keeps scaling")
             )
@@ -155,12 +155,12 @@ class CharacterRulePack:
         if r0 is not None and r2 is not None and r0 >= 3 and r2 == 2:
             if clamped == 0:
                 return (
-                    ("第1幕好用（中后期偏平庸）", "前期好用", f"第1幕表现扎实（{pct_zh}），中后期只是普通过渡卡")
+                    ("第1幕很好用，中后期偏普通", "第1幕好用", f"第1幕表现扎实（{pct_zh}），中后期只是普通过渡牌")
                     if zh
                     else ("Good Act 1 (average later)", "Good early", f"Reliable in Act 1 ({pct_en}), average later")
                 )
             return (
-                ("本幕中规中矩（前期更亮眼）", "本幕可用", "第1幕表现更好，当前幕属于普通过渡卡")
+                (f"第{act_num}幕表现一般，主要前期好用", f"第{act_num}幕一般", f"第1幕表现更好，在第{act_num}幕只是普通过渡牌")
                 if zh
                 else ("Average now (better early)", "Average", "Stronger in Act 1; modest bridge pick now")
             )
@@ -169,12 +169,12 @@ class CharacterRulePack:
         if r0 is not None and r1 is not None and r2 is not None and r0 <= 1 and r1 <= 1 and r2 <= 1:
             if cur_r == 0:
                 return (
-                    ("常规球系打法很少拿", "常规少拿", f"在 91% 胜率球系思路下全期偏弱（{pct_zh}）")
+                    ("主流高胜率打法里很少拿", "平时很少拿", f"从第1幕到第3幕拿牌优先级都很低（{pct_zh}）")
                     if zh
-                    else ("Rarely picked in orb builds", "Low priority", f"Weak across all acts in the orb-focused build ({pct_en})")
+                    else ("Rarely picked in standard builds", "Low priority", f"Weak across all acts in standard builds ({pct_en})")
                 )
             return (
-                ("常规打法性价比一般", "性价比一般", f"在当前主流构筑下收益一般（{pct_zh}）")
+                ("平时性价比一般", "性价比一般", f"在当前主流构筑下收益一般（{pct_zh}）")
                 if zh
                 else ("Below bar in standard builds", "Below bar", f"Modest value in standard builds ({pct_en})")
             )
@@ -182,30 +182,30 @@ class CharacterRulePack:
         # 6. Fallback by current act strength
         if cur_r == 4:
             return (
-                ("本幕顶尖核心", "本幕核心", f"第{act_num}幕抓牌优先级顶尖（{pct_zh}）")
+                (f"第{act_num}幕顶尖强牌", f"第{act_num}幕核心", f"第{act_num}幕选牌优先级顶尖（{pct_zh}）")
                 if zh
                 else (f"Act {act_num} top core", "Act core", f"Top-tier Act {act_num} pick ({pct_en})")
             )
         if cur_r == 3:
             return (
-                ("本幕高优先级好卡", "本幕好卡", f"第{act_num}幕表现扎实（{pct_zh}）")
+                (f"第{act_num}幕很强的好牌", f"第{act_num}幕好牌", f"第{act_num}幕表现扎实（{pct_zh}）")
                 if zh
                 else (f"Strong Act {act_num} pick", "Strong pick", f"Strong Act {act_num} card ({pct_en})")
             )
         if cur_r == 2:
             return (
-                ("本幕可用过渡牌", "本幕可用", f"第{act_num}幕属于中规中矩的可用牌（{pct_zh}）")
+                (f"第{act_num}幕能用的过渡牌", f"第{act_num}幕可用", f"第{act_num}幕属于中规中矩的过渡牌（{pct_zh}）")
                 if zh
                 else (f"Playable Act {act_num} card", "Playable", f"Mid-tier Act {act_num} pick ({pct_en})")
             )
         if cur_r == 1:
             return (
-                ("本幕性价比偏低", "本幕偏弱", f"第{act_num}幕抓牌价值偏低（{pct_zh}）")
+                (f"第{act_num}幕性价比偏低", f"第{act_num}幕偏弱", f"第{act_num}幕选牌价值偏低（{pct_zh}）")
                 if zh
                 else (f"Weak Act {act_num} pick", "Weak pick", f"Low Act {act_num} priority ({pct_en})")
             )
         return (
-            ("本幕很少抓", "本幕少抓", f"第{act_num}幕抓牌优先级垫底（{pct_zh}）")
+            (f"第{act_num}幕很少拿", f"第{act_num}幕少拿", f"第{act_num}幕选牌优先级垫底（{pct_zh}）")
             if zh
             else (f"Rarely picked Act {act_num}", "Skip-tier", f"Bottom Act {act_num} priority ({pct_en})")
         )

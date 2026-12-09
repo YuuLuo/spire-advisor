@@ -783,7 +783,7 @@ public sealed class Hud
         _detailPremiseLabel.Visible = hasPremise;
         if (hasPremise)
         {
-            _detailPremiseHeader.Text = zh ? "【当前局势与底层前提】" : "[Current State & Strategy Premise]";
+            _detailPremiseHeader.Text = zh ? "【你这一局的当前情况】" : "[Your Current Run State]";
             _detailPremiseLabel.Text = d.Premise;
         }
 
@@ -982,7 +982,7 @@ public sealed class Hud
         bool vis = hasSummary || hasPremise;
         bool zh = SpireAdvisor.Decisions.Labels.Chinese;
         string t = text ?? "";
-        string p = hasPremise ? (zh ? "前提 · " : "State · ") + premise! : "";
+        string p = hasPremise ? premise! : "";
         int tone = ruleAgrees == true ? 1 : ruleAgrees == false ? 2 : 0;
         if (_explainPanel.Visible != vis || _explainLabel.Text != t || _premiseLabel.Text != p || _explainTone != tone)
         {

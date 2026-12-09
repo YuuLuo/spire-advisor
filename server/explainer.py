@@ -781,37 +781,38 @@ def _relic_strength_text(
     if not grade:
         return ("", "", "")
     pct = pack.top_percentile(domain_key, act_index, relic_name)
-    pct_zh = f"本幕前{pct}%" if pct is not None and pct <= 50 else (f"本幕后{100 - pct}%" if pct is not None else "")
-    pct_en = f"top {pct}%" if pct is not None and pct <= 50 else (f"bottom {100 - pct}%" if pct is not None else "")
+    act_num = min(2, max(0, int(act_index))) + 1
+    pct_zh = f"第{act_num}幕排前{pct}%" if pct is not None and pct <= 50 else (f"第{act_num}幕排后{100 - pct}%" if pct is not None else "")
+    pct_en = f"top {pct}% in Act {act_num}" if pct is not None and pct <= 50 else (f"bottom {100 - pct}% in Act {act_num}" if pct is not None else "")
     is_shop = domain_key == "shop_relic"
-    kind_zh = "商店遗物" if is_shop else "先古赠礼"
+    kind_zh = "商店遗物" if is_shop else "先古遗物"
     kind_en = "shop relic" if is_shop else "ancient gift"
     if grade == "S":
         return (
-            (f"本幕顶尖{kind_zh}", "顶尖遗物" if is_shop else "顶尖赠礼", f"本幕最顶尖的{kind_zh}（{pct_zh}）")
+            (f"第{act_num}幕顶尖{kind_zh}", "顶尖遗物" if is_shop else "顶尖先古礼", f"第{act_num}幕最顶尖的{kind_zh}（{pct_zh}）")
             if zh
             else (f"Top-tier {kind_en}", "Top relic", f"Top-priority {kind_en} ({pct_en})")
         )
     if grade == "A":
         return (
-            (f"本幕高价值{kind_zh}", "优质遗物" if is_shop else "优质赠礼", f"本幕表现很稳的高价值{kind_zh}（{pct_zh}）")
+            (f"第{act_num}幕强力{kind_zh}", "强力遗物" if is_shop else "强力先古礼", f"第{act_num}幕表现很稳的强力{kind_zh}（{pct_zh}）")
             if zh
             else (f"Strong {kind_en}", "Strong", f"High-value {kind_en} ({pct_en})")
         )
     if grade == "B":
         return (
-            (f"本幕中规中矩{kind_zh}", "常规可用", f"本幕表现中等的{kind_zh}（{pct_zh}）")
+            (f"第{act_num}幕中规中矩的{kind_zh}", "常规可用", f"第{act_num}幕表现中等的{kind_zh}（{pct_zh}）")
             if zh
             else (f"Solid {kind_en}", "Playable", f"Mid-tier {kind_en} ({pct_en})")
         )
     if grade == "C":
         return (
-            (f"本幕偏弱{kind_zh}", "性价比偏低", f"本幕表现偏弱的{kind_zh}")
+            (f"第{act_num}幕偏弱的{kind_zh}", "性价比偏低", f"第{act_num}幕表现偏弱的{kind_zh}")
             if zh
             else (f"Below-average {kind_en}", "Weak", f"Below-bar {kind_en}")
         )
     return (
-        (f"本幕极少选{kind_zh}", "很少选", f"在 91% 胜率打法里极少选的{kind_zh}")
+        (f"第{act_num}幕很少选的{kind_zh}", "很少选", f"在高胜率打法里很少选的{kind_zh}")
         if zh
         else (f"Low-priority {kind_en}", "Low prio", f"Rarely taken {kind_en}")
     )
@@ -943,40 +944,36 @@ class DecisionExplainer:
                 frost_cnt = defect_policy.count_group(obs, defect_policy.FROST)
                 focus_cnt = defect_policy.count_group(obs, defect_policy.FOCUS)
                 if zh:
-                    deck_txt = f"牌厚 {deck_size}/{deck_line}(控厚)" if deck_size >= deck_line else f"牌厚 {deck_size}/{deck_line}"
+                    cap_txt = f"已到精简线，超{deck_line}张多跳过" if deck_size >= deck_line else f"超{deck_line}张后开始少拿"
                     if act_idx == 0:
                         return (
-                            f"产冰 {_dots(frost_cnt, 4)} {frost_cnt}/4 · "
-                            f"集中 {_dots(focus_cnt, 3)} {focus_cnt}/3 · "
-                            f"前期输出 {_dots(tempo_cnt, 4)} {tempo_cnt}/4 · {deck_txt}"
+                            f"当前牌组：产冰牌 {frost_cnt}张 · 集中牌 {focus_cnt}张 · "
+                            f"前期输出 {tempo_cnt}张 · 共 {deck_size} 张牌（{cap_txt}）"
                         )
                     return (
-                        f"产冰 {_dots(frost_cnt, 4)} {frost_cnt}/4 · "
-                        f"集中 {_dots(focus_cnt, 3)} {focus_cnt}/3 · "
-                        f"过牌 {draw_cnt}张 · {deck_txt}"
+                        f"当前牌组：产冰牌 {frost_cnt}张 · 集中牌 {focus_cnt}张 · "
+                        f"过牌 {draw_cnt}张 · 共 {deck_size} 张牌（{cap_txt}）"
                     )
-                deck_txt = f"Deck {deck_size}/{deck_line}"
+                deck_txt = f"Deck {deck_size} (skip past {deck_line})"
                 if act_idx == 0:
-                    return f"Frost {_dots(frost_cnt, 4)} {frost_cnt}/4 · Focus {_dots(focus_cnt, 3)} {focus_cnt}/3 · Tempo {tempo_cnt}/4 · {deck_txt}"
-                return f"Frost {_dots(frost_cnt, 4)} {frost_cnt}/4 · Focus {_dots(focus_cnt, 3)} {focus_cnt}/3 · Draw {draw_cnt} · {deck_txt}"
+                    return f"Deck now: Frost {frost_cnt} · Focus {focus_cnt} · Early dmg {tempo_cnt} · {deck_txt}"
+                return f"Deck now: Frost {frost_cnt} · Focus {focus_cnt} · Draw {draw_cnt} · {deck_txt}"
 
             meta = character_policies.CHARACTER_META.get(pack.character, {})
             parts = []
-            for g_zh, g_en, g_key, g_tgt in meta.get("gauges", ()):
+            for g_zh, g_en, g_key, _ in meta.get("gauges", ()):
                 cnt = defect_policy.count_group(obs, groups.get(g_key, frozenset()))
-                lbl = g_zh if zh else g_en
-                parts.append(f"{lbl} {_dots(cnt, g_tgt)} {cnt}/{g_tgt}")
+                parts.append(f"{g_zh}牌 {cnt}张" if zh else f"{g_en} {cnt}")
             if act_idx == 0:
-                parts.append(f"前期输出 {_dots(tempo_cnt, 4)} {tempo_cnt}/4" if zh else f"Tempo {tempo_cnt}/4")
+                parts.append(f"前期输出 {tempo_cnt}张" if zh else f"Early dmg {tempo_cnt}")
             else:
                 parts.append(f"过牌 {draw_cnt}张" if zh else f"Draw {draw_cnt}")
-            deck_txt = (
-                (f"牌厚 {deck_size}/{deck_line}(控厚)" if deck_size >= deck_line else f"牌厚 {deck_size}/{deck_line}")
-                if zh
-                else f"Deck {deck_size}/{deck_line}"
-            )
-            parts.append(deck_txt)
-            return " · ".join(parts)
+            if zh:
+                cap_txt = f"已到精简线，超{deck_line}张多跳过" if deck_size >= deck_line else f"超{deck_line}张后开始少拿"
+                parts.append(f"共 {deck_size} 张牌（{cap_txt}）")
+                return "当前牌组：" + " · ".join(parts)
+            parts.append(f"{deck_size} cards (skip past {deck_line})")
+            return "Deck now: " + " · ".join(parts)
 
         if domain == "map":
             pots = min(2, int(obs.get("potion_count", 0)))
@@ -989,43 +986,47 @@ class DecisionExplainer:
                 for c in obs.get("candidates", ())
             )
             if zh:
-                pot_txt = f"，含{pots}药" if pots > 0 else ""
-                hp_state = f"够打精英，红线{eff_pct}%{pot_txt}" if hp_frac >= eff_line else f"偏低，先找火堆，红线{eff_pct}%{pot_txt}"
-                gold_txt = f" · 金币 {gold}(前方近店)" if (near_shop and gold >= shop_gold) else f" · 金币 {gold}"
-                return f"血量 {hp_pct}%（{hp_state}）{gold_txt}"
+                pot_txt = f"，有{pots}瓶药水托底" if pots > 0 else ""
+                hp_state = (
+                    f"够打精英，建议血线 {eff_pct}% 以上{pot_txt}"
+                    if hp_frac >= eff_line
+                    else f"偏低，建议先找火堆，打精英需 {eff_pct}% 以上{pot_txt}"
+                )
+                gold_txt = f" · 金币 {gold}（前面有商店够消费）" if (near_shop and gold >= shop_gold) else f" · 金币 {gold}"
+                return f"当前状态：血量 {hp_pct}%（{hp_state}）{gold_txt}"
             pot_txt = f", {pots} pot" if pots > 0 else ""
             hp_state = f"safe for elites ≥{eff_pct}%{pot_txt}" if hp_frac >= eff_line else f"low HP <{eff_pct}%{pot_txt}"
             gold_txt = f" · Gold {gold} (shop ahead)" if (near_shop and gold >= shop_gold) else f" · Gold {gold}"
-            return f"HP {hp_pct}% ({hp_state}){gold_txt}"
+            return f"State now: HP {hp_pct}% ({hp_state}){gold_txt}"
 
         if sub == "shop_relic":
             curses = int(obs.get("curse_status_count", 0))
             basics = int(obs.get("basic_strike_count", 0)) + int(obs.get("basic_defend_count", 0))
             if is_defect:
                 frost_cnt = defect_policy.count_group(obs, defect_policy.FROST)
-                g_txt = f"产冰 {frost_cnt}/4 · " if zh else f"Frost {frost_cnt}/4 · "
+                g_txt = f"产冰牌 {frost_cnt}张 · " if zh else f"Frost {frost_cnt} · "
             else:
                 meta = character_policies.CHARACTER_META.get(pack.character, {})
                 gauges = meta.get("gauges", ())
                 if gauges:
-                    g_zh, g_en, g_key, g_tgt = gauges[0]
+                    g_zh, g_en, g_key, _ = gauges[0]
                     cnt = defect_policy.count_group(obs, groups.get(g_key, frozenset()))
-                    g_txt = f"{g_zh} {cnt}/{g_tgt} · " if zh else f"{g_en} {cnt}/{g_tgt} · "
+                    g_txt = f"{g_zh}牌 {cnt}张 · " if zh else f"{g_en} {cnt} · "
                 else:
                     g_txt = ""
             if zh:
-                c_part = f"诅咒 {curses}张 · " if curses > 0 else ""
-                return f"金币 {gold} · {c_part}基础牌 {basics}张 · {g_txt}牌厚 {deck_size}"
+                c_part = f"诅咒牌 {curses}张 · " if curses > 0 else ""
+                return f"当前资源：金币 {gold} · {c_part}基础打击/防御 {basics}张 · {g_txt}共 {deck_size} 张牌"
             c_part = f"Curses {curses} · " if curses > 0 else ""
-            return f"Gold {gold} · {c_part}Basics {basics} · {g_txt}Deck {deck_size}"
+            return f"Shop state: Gold {gold} · {c_part}Basics {basics} · {g_txt}{deck_size} cards"
 
         # Ancient event / Treasure
         boss = _boss_display(obs, lang)
         if zh:
-            boss_part = f" · 关底「{boss}」" if boss else ""
-            return f"第{act_idx + 1}幕 · 血量 {hp_pct}% · 牌厚 {deck_size}张 · 金币 {gold}{boss_part}"
+            boss_part = f" · 关底 Boss「{boss}」" if boss else ""
+            return f"当前状态：第 {act_idx + 1} 幕 · 血量 {hp_pct}% · 共 {deck_size} 张牌 · 金币 {gold}{boss_part}"
         boss_part = f" · Boss {boss}" if boss else ""
-        return f"Act {act_idx + 1} · HP {hp_pct}% · Deck {deck_size} · Gold {gold}{boss_part}"
+        return f"State now: Act {act_idx + 1} · HP {hp_pct}% · {deck_size} cards · Gold {gold}{boss_part}"
 
     # ------------------------------------------------------------------
     # Two-layer explanations: Top-level principle + Situational adjustments
@@ -1130,12 +1131,13 @@ class DecisionExplainer:
         pack: CharacterRulePack,
         lang: str,
     ) -> str:
-        """Layer 1: Concise top-level principle (顶层规律) shown in the HUD banner."""
+        """Layer 1: Clear, plain-spoken top-level principle shown in the HUD banner."""
         zh = lang == "zh"
         domain = obs["domain"]
         sub = obs.get("sub_domain") or domain
         cand = top_ev["candidate"]
         act_idx = int(obs.get("act_index", 0))
+        act_num = act_idx + 1
         hp_frac = float(obs.get("hp_frac") or 0.0)
         gold = int(obs.get("gold", 0))
 
@@ -1145,14 +1147,14 @@ class DecisionExplainer:
             eff_line = float(pack.tiers.get("map", {}).get("thresholds", {}).get("elite_health", 0.56)) - 0.07 * pots
             shop_gold = max(180, int(pack.tiers.get("map", {}).get("thresholds", {}).get("shop_gold", 155)))
             if pt == "Elite" and hp_frac >= eff_line:
-                return "顶层规律：血够优先打精英吃遗物滚雪球" if zh else "Top rule: fight Elites when healthy to snowball relics"
+                return "走图思路：血量够的时候优先打精英，多拿遗物滚雪球" if zh else "Route plan: fight Elites while healthy to snowball relics"
             if hp_frac < eff_line:
-                return "顶层规律：血量偏紧，优先近火堆、少打战保血" if zh else "Top rule: prioritize nearby Rest & fewer fights at low HP"
+                return "走图思路：血量偏低，优先找最近的火堆回血、少打架保命" if zh else "Route plan: prioritize nearby Rest & fewer fights at low HP"
             if pt == "Shop" and gold >= shop_gold:
-                return "顶层规律：金币充裕，顺路进店转化战力" if zh else "Top rule: visit Shop when gold is ample"
+                return "走图思路：手里金币很宽裕，顺路进商店把钱花成战力" if zh else "Route plan: visit Shop when gold is ample"
             if pt == "RestSite":
-                return "顶层规律：优先进火堆回血或升级核心牌" if zh else "Top rule: take Rest for healing or key upgrades"
-            return "顶层规律：血够优先多精英高发育路线，避低收益房间" if zh else "Top rule: favor higher-elite routes while healthy"
+                return "走图思路：先去火堆回血或者升级核心牌" if zh else "Route plan: take Rest for healing or key upgrades"
+            return "走图思路：血量健康，优先走精英多、收益高的路线" if zh else "Route plan: favor higher-elite routes while healthy"
 
         if domain == "card_reward":
             if cand.get("alt") == "SKIP":
@@ -1162,59 +1164,58 @@ class DecisionExplainer:
                     pack.tiers.get("card_reward", {}).get("thresholds", {}).get("deck_line", 18)
                 )
                 return (
-                    f"顶层规律：牌厚到 {deck_line} 张控厚线，不够强直接跳过"
+                    f"选牌思路：牌组超过 {deck_line} 张后要控制张数，不够强的牌直接跳过"
                     if zh
-                    else f"Top rule: past {deck_line} cards, skip mediocre offers"
+                    else f"Draft plan: past {deck_line} cards, skip mediocre offers"
                 )
             cname = cand.get("card_name")
             cdisp = _cand_short_label(domain, cand, lang)
             pct = pack.top_percentile("card_reward", act_idx, cname)
-            _, life_short, _ = pack.card_lifecycle(cname, act_idx, lang)
+            life_full, _, _ = pack.card_lifecycle(cname, act_idx, lang)
             base_diff = (top_ev["beta"] + top_ev["offset"]) - ((ref_ev["beta"] + ref_ev["offset"]) if ref_ev else 0.0)
             if pct is not None and pct <= 35:
-                tag = f"（{life_short}）" if life_short else ""
+                tail = f"，{life_full}" if life_full else ""
                 return (
-                    f"顶层规律：{_q(cdisp, zh)}本幕单卡排前 {pct}%{tag}"
+                    f"整体强度：{_q(cdisp, zh)}在第 {act_num} 幕选牌排前 {pct}%{tail}"
                     if zh
-                    else f"Top rule: {_q(cdisp, zh)} is top {pct}% this act"
+                    else f"Card strength: {_q(cdisp, zh)} is top {pct}% in Act {act_num}"
                 )
             if base_diff < 0.25:
                 return (
-                    f"顶层规律：{_q(cdisp, zh)}裸卡接近，靠当前构筑配合反超"
+                    f"整体强度：{_q(cdisp, zh)}单牌和另外两张差不多，但更贴合你现在的牌组"
                     if zh
-                    else f"Top rule: {_q(cdisp, zh)} wins via current deck synergy"
+                    else f"Card strength: {_q(cdisp, zh)} wins via current deck synergy"
                 )
             return (
-                f"顶层规律：{_q(cdisp, zh)}本幕单卡强度领先其他选项"
+                f"整体强度：{_q(cdisp, zh)}在第 {act_num} 幕单牌质量领先其他选项"
                 if zh
-                else f"Top rule: {_q(cdisp, zh)} has stronger act base value"
+                else f"Card strength: {_q(cdisp, zh)} leads in Act {act_num} base value"
             )
 
         if sub != "shop_relic":
             rname = cand.get("relic_name")
             rdisp = _cand_short_label(domain, cand, lang)
             pct = pack.top_percentile("ancient_event", act_idx, rname)
-            _, r_short, _ = _relic_strength_text(pack, "ancient_event", act_idx, rname, lang)
             if pct is not None and pct <= 35:
                 return (
-                    f"顶层规律：{_q(rdisp, zh)}是本幕{r_short or '强力赠礼'}（前 {pct}%）"
+                    f"整体强度：{_q(rdisp, zh)}在第 {act_num} 幕所有先古遗物里排前 {pct}%"
                     if zh
-                    else f"Top rule: {_q(rdisp, zh)} is top {pct}% ancient gift"
+                    else f"Relic strength: {_q(rdisp, zh)} is top {pct}% in Act {act_num}"
                 )
             return (
-                f"顶层规律：{_q(rdisp, zh)}本幕综合强度领先另外两项"
+                f"整体强度：{_q(rdisp, zh)}在第 {act_num} 幕综合表现明显强于另外两个"
                 if zh
-                else f"Top rule: {_q(rdisp, zh)} leads in act relic value"
+                else f"Relic strength: {_q(rdisp, zh)} leads in Act {act_num} relic value"
             )
 
         kind = cand.get("kind", "")
         if kind == "shop_removal":
-            return "顶层规律：商店优先低价删诅咒/基础牌提纯牌库" if zh else "Top rule: purge curses/basics when cheap"
+            return "商店思路：有便宜删牌机会时，优先删掉诅咒或基础打击/防御" if zh else "Shop plan: purge curses or basic strikes/defends when cheap"
         if kind == "proceed":
-            return "顶层规律：货架性价比不够，留钱等下个商店更赚" if zh else "Top rule: save gold when shop offers are weak"
+            return "商店思路：这轮货架性价比不够高，留着金币等下个商店更划算" if zh else "Shop plan: save gold when shop offers are weak"
         if kind == "shop_potion":
-            return "顶层规律：血量偏紧时优先买药水托底过精英" if zh else "Top rule: buy safety potions at low HP"
-        return "顶层规律：优先把金币花在核心遗物或高价值强卡上" if zh else "Top rule: spend gold on core relics or top cards"
+            return "商店思路：血量偏低时优先买瓶药水，关键战用来保命" if zh else "Shop plan: buy a safety potion at low HP"
+        return "商店思路：优先把金币花在强力核心遗物或高质量单牌上" if zh else "Shop plan: spend gold on core relics or top cards"
 
     def _build_top1_situational_reason(
         self,
@@ -1224,7 +1225,7 @@ class DecisionExplainer:
         pack: CharacterRulePack,
         lang: str,
     ) -> tuple[str, str]:
-        """Layer 2 for AI #1: strictly POSITIVE situational adjustments over #2 (never negative tags)."""
+        """Layer 2 for AI #1: natural, easy-to-read positive reasons explaining WHY AI picks #1."""
         zh = lang == "zh"
         domain = obs["domain"]
         sub = obs.get("sub_domain") or domain
@@ -1236,6 +1237,8 @@ class DecisionExplainer:
         hp_pct = int(round(hp_frac * 100))
         gold = int(obs.get("gold", 0))
         deck_size = int(obs.get("deck_size", 0))
+
+        base_diff = (ev["beta"] + ev["offset"]) - ((ref_ev["beta"] + ref_ev["offset"]) if ref_ev else 0.0)
 
         # Collect strictly positive situational diffs (ev > ref_ev)
         pos_notes: list[tuple[float, str, str]] = []
@@ -1253,11 +1256,11 @@ class DecisionExplainer:
             if pos_notes:
                 parts = [n for _, n, _ in pos_notes[:2]]
                 short = pos_notes[0][2]
-                return ("情境加分：" + " · ".join(parts) if zh else "Why here: " + " · ".join(parts)), short
+                return ("具体原因：" + "；".join(parts) if zh else "Why here: " + "; ".join(parts)), short
             pe, pr = _path_counts(cand)
             if pe is not None:
                 return (
-                    f"情境：本线最多可打{pe}精英/{pr}火堆" if zh else f"Path max: {pe} elites / {pr} rests",
+                    f"具体原因：走这条路最多能打 {pe} 个精英、进 {pr} 个火堆" if zh else f"Path max: {pe} elites / {pr} rests",
                     f"最多{pe}精英" if (zh and pe > 0) else (f"{pe}E/{pr}R" if not zh else ""),
                 )
             return "", ""
@@ -1269,32 +1272,45 @@ class DecisionExplainer:
                 if best_ev is not None:
                     b_grade = pack.grade("card_reward", act_idx, best_ev["candidate"].get("card_name"))
                     if b_grade in ("C", "D"):
-                        weak_note = "，且候选偏弱" if zh else " & offers weak"
+                        weak_note = "，而且这三张牌都不够强" if zh else " & offers are weak"
                 return (
-                    f"情境加分：牌库已{deck_size}张偏厚{weak_note}，跳过防稀释抽牌"
+                    f"具体原因：现在牌组已有 {deck_size} 张牌{weak_note}，再拿只会让你更难抽到核心牌"
                     if zh
-                    else f"Deck {deck_size} is thick{weak_note}; skip protects draw",
-                    "牌厚宜跳过" if zh else "Skip bloat",
+                    else f"Deck already has {deck_size} cards{weak_note}; skipping keeps draws clean",
+                    "牌多宜跳过" if zh else "Skip bloat",
                 )
+            _, life_short, _ = pack.card_lifecycle(cand.get("card_name"), act_idx, lang)
+            top_sit_diff = pos_notes[0][0] if pos_notes else 0.0
+            # Choose screen capsule by whichever driver actually dominates (base quality vs situational bonus)
             if pos_notes:
                 parts = [n for _, n, _ in pos_notes[:2]]
-                short = pos_notes[0][2]
-                return ("情境加分：" + " · ".join(parts) if zh else "Synergy: " + " · ".join(parts)), short
-            # Pure top-level base-tier winner (no major situational bonus)
-            _, life_short, _ = pack.card_lifecycle(cand.get("card_name"), act_idx, lang)
+                if base_diff >= max(1.6, top_sit_diff * 1.4):
+                    reason_zh = "具体原因：单牌质量明显压过另外两张；另外" + "，".join(parts)
+                    short = life_short or pos_notes[0][2]
+                else:
+                    reason_zh = "具体原因：" + "；".join(parts)
+                    short = pos_notes[0][2]
+                return (reason_zh if zh else "Why here: " + "; ".join(parts)), short
             return (
-                "裸卡强度明显领先另外两张（无特殊情境加减）" if zh else "Pure base card strength leads clearly",
-                life_short or ("本幕强卡" if zh else "Top card"),
+                "具体原因：单牌质量明显压过另外两张，不需要特殊配合也很强" if zh else "Base card quality clearly leads the pack",
+                life_short or ("强力好牌" if zh else "Top card"),
             )
 
         if sub != "shop_relic":
+            _, r_short, _ = _relic_strength_text(pack, "ancient_event", act_idx, cand.get("relic_name"), lang)
+            top_sit_diff = pos_notes[0][0] if pos_notes else 0.0
             if pos_notes:
                 parts = [n for _, n, _ in pos_notes[:2]]
-                return ("情境加分：" + " · ".join(parts) if zh else "Why here: " + " · ".join(parts)), pos_notes[0][2]
-            _, r_short, _ = _relic_strength_text(pack, "ancient_event", act_idx, cand.get("relic_name"), lang)
+                if base_diff >= max(1.6, top_sit_diff * 1.4):
+                    reason_zh = "具体原因：这件遗物本身明显更强；另外" + "，".join(parts)
+                    short = r_short or pos_notes[0][2]
+                else:
+                    reason_zh = "具体原因：" + "；".join(parts)
+                    short = pos_notes[0][2]
+                return (reason_zh if zh else "Why here: " + "; ".join(parts)), short
             return (
-                "单件强度明显领先另外两项（无特殊情境加减）" if zh else "Base relic strength leads clearly",
-                r_short or ("强先古礼" if zh else "Top gift"),
+                "具体原因：单看遗物本身强度就明显领先另外两个" if zh else "Base relic strength leads clearly",
+                r_short or ("最强遗物" if zh else "Top gift"),
             )
 
         # Shop #1
@@ -1305,28 +1321,28 @@ class DecisionExplainer:
             c_names, _ = _format_card_counter(obs.get("curse_status_cards") or {}, lang)
             if curses > 0:
                 return (
-                    f"情境加分：{price}金删掉{c_names or f'{curses}张诅咒'}，收益最高" if zh else f"Purge curses for {price}g",
+                    f"具体原因：花 {price} 金删掉{c_names or f'{curses}张诅咒牌'}，比买其他货更赚" if zh else f"Purge curses for {price}g",
                     f"{price}金删诅咒" if zh else f"Purge {price}g",
                 )
             return (
-                f"情境加分：{price}金精简基础牌，提纯抽牌质量" if zh else f"Trim basics for {price}g",
+                f"具体原因：花 {price} 金删掉一张基础打击/防御，以后更容易抽到核心牌" if zh else f"Trim a basic card for {price}g",
                 f"{price}金删牌" if zh else f"Trim {price}g",
             )
         if kind == "proceed":
             return (
-                f"情境加分：货架性价比偏低，留{gold}金等下个商店" if zh else f"Save {gold}g for next shop",
+                f"具体原因：这轮货架性价比都不够高，留着 {gold} 金去下个商店再花" if zh else f"Save {gold}g for next shop",
                 f"留{gold}金" if zh else f"Save {gold}g",
             )
         if pos_notes:
             parts = [n for _, n, _ in pos_notes[:2]]
-            p_tag = f"（{price}金）" if (zh and price > 0 and f"{price}" not in parts[0]) else ""
-            return ("情境加分：" + " · ".join(parts) + p_tag if zh else "Why here: " + " · ".join(parts)), pos_notes[0][2]
+            p_tag = f"（只要 {price} 金）" if (zh and price > 0 and f"{price}" not in parts[0]) else ""
+            return ("具体原因：" + "；".join(parts) + p_tag if zh else "Why here: " + "; ".join(parts)), pos_notes[0][2]
         if price > 0:
             return (
-                f"单件性价比领先其他货架（{price}金）" if zh else f"Best gold value in shop ({price}g)",
+                f"具体原因：花 {price} 金买这件性价比最高" if zh else f"Best gold value in shop ({price}g)",
                 f"{price}金最值" if zh else f"Best {price}g",
             )
-        return ("当前货架最优选择" if zh else "Best shop option"), ("最值" if zh else "Best")
+        return ("具体原因：当前货架里最划算的选择" if zh else "Best shop option"), ("最划算" if zh else "Best")
 
     def _positive_term_phrase(
         self,
@@ -1338,9 +1354,11 @@ class DecisionExplainer:
         pack: CharacterRulePack,
         lang: str,
     ) -> tuple[str, str]:
-        """Short, positive-polarity situational phrase for #1 (used only when diff > 0)."""
+        """Plain-spoken, positive-polarity situational reason for #1 (used only when diff > 0)."""
         zh = lang == "zh"
         hp_pct = int(round(float(obs.get("hp_frac") or 0.0) * 100))
+        hp, max_hp = int(obs.get("hp", 0)), int(obs.get("max_hp", 0))
+        hp_detail = f"{hp_pct}%（{hp}/{max_hp}）" if max_hp > 0 else f"{hp_pct}%"
         gold = int(obs.get("gold", 0))
         deck_size = int(obs.get("deck_size", 0))
 
@@ -1354,64 +1372,64 @@ class DecisionExplainer:
             if tname == "elite":
                 if cand.get("point_type") == "Elite":
                     return (
-                        f"血量{hp_pct}%够打精英" if zh else f"HP {hp_pct}% ≥ {eff_pct}% elite line",
+                        f"你现在血量 {hp_detail} 够打精英，趁血多先吃精英遗物" if zh else f"HP {hp_pct}% ≥ {eff_pct}% elite line",
                         "血够打精英" if zh else "Fight Elite",
                     )
                 return (
-                    f"血量{hp_pct}%偏低，避开直接硬打精英" if zh else f"HP {hp_pct}% low: skip Elite",
+                    f"你现在血量只有 {hp_detail}，先避开直接硬打精英更安全" if zh else f"HP {hp_pct}% low: skip Elite",
                     "低血避精英" if zh else "Avoid Elite",
                 )
             if tname == "route_elites":
                 if pe is not None and rpe is not None and pe > rpe:
                     d = pe - rpe
                     return (
-                        f"本线最多打{pe}精英（多{d}个）" if zh else f"Up to {pe} elites (+{d})",
-                        f"多{d}个精英" if zh else f"+{d} Elites",
+                        f"走这条路最多能打 {pe} 个精英，比另一条多 {d} 个" if zh else f"Up to {pe} elites (+{d})",
+                        f"多打{d}精英" if zh else f"+{d} Elites",
                     )
                 if pe is not None and pe > 0:
                     return (
-                        f"本线最多可打{pe}个精英" if zh else f"Up to {pe} elites on path",
+                        f"走这条路最多能打 {pe} 个精英，拿遗物机会更多" if zh else f"Up to {pe} elites on path",
                         f"最多{pe}精英" if zh else f"{pe} Elites",
                     )
-                return ("后续精英机会更多" if zh else "More elite opportunities", "精英更多" if zh else "More elites")
+                return ("这条路后续打精英的机会更多" if zh else "More elite opportunities", "精英更多" if zh else "More elites")
             if tname == "rest_distance":
                 rd = int(rt.get("rest_dist", -1))
                 if rd == 0:
-                    return ("直接进火堆回复/升级" if zh else "Immediate Rest site", "进火堆稳血" if zh else "Rest now")
+                    return ("直接进火堆，能立刻回血或升级核心牌" if zh else "Immediate Rest site", "进火堆回复" if zh else "Rest now")
                 if rd > 0:
                     return (
-                        f"{rd}步内就到火堆稳血" if zh else f"Rest in {rd} steps",
+                        f"只走 {rd} 步就能到火堆回血，血线更安全" if zh else f"Rest in {rd} steps",
                         f"{rd}步到火堆" if zh else f"Rest in {rd}",
                     )
-                return ("离火堆更近" if zh else "Closer to Rest", "近火堆" if zh else "Near Rest")
+                return ("这条路离火堆更近，方便回血" if zh else "Closer to Rest", "离火堆更近" if zh else "Near Rest")
             if tname == "route_rests":
                 if pr is not None and rpr is not None and pr > rpr:
                     return (
-                        f"本线最多{pr}个火堆（多{pr - rpr}个）" if zh else f"Up to {pr} rests (+{pr - rpr})",
-                        f"多{pr - rpr}火堆" if zh else f"+{pr - rpr} Rest",
+                        f"这条路最多有 {pr} 个火堆（比另一条多 {pr - rpr} 个），回血升级更宽松" if zh else f"Up to {pr} rests (+{pr - rpr})",
+                        f"多{pr - rpr}个火堆" if zh else f"+{pr - rpr} Rest",
                     )
                 if pr is not None and pr > 0:
-                    return (f"本线最多{pr}个火堆容错" if zh else f"Up to {pr} rests ahead", f"{pr}火堆" if zh else f"{pr} Rests")
-                return ("后续火堆更多" if zh else "More rests ahead", "火堆更多" if zh else "More rests")
+                    return (f"这条路最多能进 {pr} 个火堆，容错更高" if zh else f"Up to {pr} rests ahead", f"最多{pr}火堆" if zh else f"{pr} Rests")
+                return ("这条路后续火堆更多" if zh else "More rests ahead", "火堆更多" if zh else "More rests")
             if tname == "funded_shop":
                 sd = int(rt.get("shop_dist", -1))
                 if cand.get("point_type") == "Shop":
-                    return (f"手握{gold}金进店买货/删牌" if zh else f"{gold}g Shop visit", f"{gold}金进店" if zh else "Shop now")
-                return (f"手握{gold}金，{sd}步内进店" if zh else f"{gold}g, Shop in {sd}", "顺路进商店" if zh else "Near Shop")
+                    return (f"手里有 {gold} 金，正好进商店买强力遗物或删牌" if zh else f"{gold}g Shop visit", f"{gold}金进店" if zh else "Shop now")
+                return (f"手里有 {gold} 金，走 {sd} 步就能顺路进商店" if zh else f"{gold}g, Shop in {sd}", "顺路进商店" if zh else "Near Shop")
             if tname == "early_fight":
-                return ("避开前5层高战损小怪战" if zh else "Avoids early combat HP drain", "避前期小怪" if zh else "Skip fight")
+                return ("前 5 层打普通怪容易白掉血，走这边更省血" if zh else "Avoids early combat HP drain", "避前期小怪" if zh else "Skip fight")
             if tname == "unknown_room":
-                return ("避开高波动问号房" if zh else "Avoids volatile ? room", "避问号波动" if zh else "Skip ?")
+                return ("问号房间不确定性太大，走这边收益更稳定" if zh else "Avoids volatile ? room", "避问号赌博" if zh else "Skip ?")
             if tname == "elite_safety":
-                return ("到火堆前不用硬顶精英" if zh else "Safer path before Rest", "稳血进火堆" if zh else "Safe path")
+                return ("到火堆前不用硬顶精英，不容易暴毙" if zh else "Safer path before Rest", "稳妥进火堆" if zh else "Safe path")
             if tname == "boss_pressure":
                 fb, rfb = int(rt.get("fights_to_boss", -1)), int(ref_rt.get("fights_to_boss", -1))
                 if fb >= 0 and rfb > fb:
                     return (
-                        f"见Boss前少打{rfb - fb}战省血" if zh else f"{rfb - fb} fewer fights to Boss",
-                        f"少打{rfb - fb}战" if zh else f"-{rfb - fb} fights",
+                        f"打 Boss 前能少打 {rfb - fb} 场战斗，省下更多血量" if zh else f"{rfb - fb} fewer fights to Boss",
+                        f"少打{rfb - fb}场战" if zh else f"-{rfb - fb} fights",
                     )
-                return ("见Boss前战斗更少更省血" if zh else "Fewer fights to Boss", "少战省血" if zh else "Less fights")
+                return ("打 Boss 前要打的架更少，更省血" if zh else "Fewer fights to Boss", "少打架省血" if zh else "Less fights")
             return "", ""
 
         if domain == "card_reward":
@@ -1420,55 +1438,65 @@ class DecisionExplainer:
             cmeta = character_policies.CHARACTER_META.get(pack.character, {})
             syn_terms = cmeta.get("synergy_terms", {})
             if tname == "upgraded":
-                return ("自带升级省1次火堆" if zh else "Pre-upgraded (saves Smith)", "自带升级" if zh else "Upgraded")
+                return ("这张牌自带升级，省下 1 次火堆升级机会" if zh else "Pre-upgraded (saves Smith)", "自带升级" if zh else "Upgraded")
             if tname == "duplicates":
-                return ("牌库尚未重复，不卡抽牌" if zh else "Fresh copy (no duplicate)", "无重复" if zh else "No dup")
+                return ("牌组里还没有这张牌，不会因为重复而卡手" if zh else "Fresh copy (no duplicate)", "无重复" if zh else "No dup")
             if tname == "frost_gap":
                 _, fc = _deck_group_names(obs, defect_policy.FROST, lang)
-                return (f"补产冰防线（目前{fc}张）" if zh else f"Builds Frost block ({fc}/4)", "补产冰防线" if zh else "Need Frost")
+                if fc == 0:
+                    return ("牌组里现在还没有产冰牌，先拿它把冰球防御搭起来" if zh else "0 Frost cards yet: start defense", "补产冰防御" if zh else "Need Frost")
+                return (f"牌组里目前只有 {fc} 张产冰牌，再补一张防御更稳" if zh else f"Builds Frost block ({fc}/4)", "补产冰防御" if zh else "Need Frost")
             if tname == "focus_engine":
                 fnm, _ = _deck_group_names(obs, defect_policy.FROST, lang)
                 return (
-                    f"配手里{fnm or '产冰牌'}放大格挡" if zh else f"Boosts your {fnm or 'Frost'}",
+                    f"你牌组里已有{fnm or '产冰牌'}，拿它加集中能直接放大冰球格挡" if zh else f"Boosts your {fnm or 'Frost'}",
                     "配冰补集中" if zh else "Focus+Frost",
                 )
             if tname in ("orb_engine", "frost_payoff"):
                 onm, _ = _deck_group_names(obs, defect_policy.FROST | defect_policy.FOCUS, lang)
                 return (
-                    f"配手里{onm or '球系牌'}触发联动" if zh else f"Synergy with {onm or 'orb cards'}",
-                    "球系联动" if zh else "Orb syn",
+                    f"你牌组里已有{onm or '充能球牌'}，拿它能直接打出配合" if zh else f"Synergy with {onm or 'orb cards'}",
+                    "配充能球" if zh else "Orb syn",
                 )
             if tname == "damage_gap":
                 tgrp = defect_policy.EARLY_TEMPO if is_defect else groups.get("EARLY_TEMPO", frozenset())
                 _, tc = _deck_group_names(obs, tgrp, lang)
-                return (f"第1幕缺前期输出（仅{tc}张）" if zh else f"Needs Act 1 tempo ({tc}/4)", "补前期输出" if zh else "A1 tempo")
-            if tname == "block_gap":
                 return (
-                    f"血量{hp_pct}%偏低，补即时格挡" if (zh and hp_pct < 65) else ("附带即时格挡稳血" if zh else "Adds immediate Block"),
-                    "补即时格挡" if zh else "Adds Block",
+                    f"第 1 幕前期伤害还不够（目前只有 {tc} 张），先拿它方便打精英" if zh else f"Needs Act 1 tempo ({tc}/4)",
+                    "补前期伤害" if zh else "A1 damage",
+                )
+            if tname == "block_gap":
+                if hp_pct < 65:
+                    return (
+                        f"你现在血量偏低（{hp_detail}），这张牌能直接加格挡帮你少掉血" if zh else f"Low HP ({hp_pct}%): adds Block",
+                        "加格挡保血" if zh else "Adds Block",
+                    )
+                return (
+                    f"你现在血量 {hp_detail}，这张牌自带格挡能帮你少掉血" if zh else f"Adds Block to save HP ({hp_pct}%)",
+                    "带格挡省血" if zh else "Adds Block",
                 )
             if tname == "draw_gap":
-                return ("牌库缺过牌，补运转防鬼抽" if zh else "Fills draw gap", "补过牌" if zh else "Adds Draw")
+                return ("牌组里过牌手段偏少，拿它能防手牌卡死" if zh else "Fills draw gap", "补过牌" if zh else "Adds Draw")
             if tname == "costly_curve":
-                return ("牌库高费偏多，这张更顺手/补费" if zh else "Smooths high-cost curve", "润滑费用" if zh else "Smooth cost")
+                return ("牌组里高费牌偏多，拿它能让费用运转更顺手" if zh else "Smooths high-cost curve", "润滑费用" if zh else "Smooth cost")
             if tname == "status_engine":
                 aeon = "AEONGLASS_BOSS" in (obs.get("boss_name"), obs.get("second_boss_name"))
                 mnm, _ = _deck_group_names(obs, defect_policy.STATUS_MAKERS, lang)
                 if aeon:
                     bzh = display_name("encounter", "AEONGLASS_BOSS", lang)
-                    return (f"克制本幕关底{_q(bzh, zh)}" if zh else f"Counters {bzh}", f"克{bzh}" if zh else "Boss counter")
-                return (f"配手里{mnm or '状态牌'}打联动" if zh else f"Synergy with {mnm or 'statuses'}", "状态联动" if zh else "Status syn")
+                    return (f"这幕关底 Boss 是{_q(bzh, zh)}会塞状态牌，这张牌正好克它" if zh else f"Counters {bzh}", f"克{bzh}" if zh else "Boss counter")
+                return (f"你手里已有{mnm or '会塞状态牌的卡'}，拿它正好能打配合" if zh else f"Synergy with {mnm or 'statuses'}", "状态牌配合" if zh else "Status syn")
             if tname in ("skip_thick", "early_skip"):
                 if cand.get("alt") == "SKIP":
-                    return (f"牌库已{deck_size}张偏厚，跳过防卡手" if zh else f"Thick deck ({deck_size}): skip", "牌厚宜跳过" if zh else "Skip bloat")
+                    return (f"现在牌组已有 {deck_size} 张牌，跳过避免以后抽不到核心牌" if zh else f"Deck {deck_size}: skip", "牌多宜跳过" if zh else "Skip bloat")
                 return "", ""
             if tname in syn_terms:
                 m_key, m_zh, m_en, s_zh, s_en, _ = syn_terms[tname]
                 m_names, m_cnt = _deck_group_names(obs, groups.get(m_key, frozenset()), lang)
                 if tname.endswith("_gap"):
-                    return (f"补{m_zh}组件（目前{m_cnt}张）" if zh else f"Fills {m_en} gap ({m_cnt})", s_zh if zh else s_en)
+                    return (f"牌组里{m_zh}牌还不够（目前 {m_cnt} 张），先补一张把体系搭起来" if zh else f"Fills {m_en} gap ({m_cnt})", s_zh if zh else s_en)
                 return (
-                    f"配手里{m_names or f'{m_cnt}张{m_zh}'}联动放大" if zh else f"Synergy with {m_names or m_en}",
+                    f"你牌组里已有{m_names or f'{m_cnt}张{m_zh}牌'}，拿它能打出很强配合" if zh else f"Synergy with {m_names or m_en}",
                     s_zh if zh else s_en,
                 )
             return "", ""
@@ -1476,26 +1504,26 @@ class DecisionExplainer:
         # Relic / Shop
         price = int(cand.get("price", 0))
         if tname == "ancient_health":
-            return (f"血量{hp_pct}%偏低，选回复/上限礼稳血" if zh else f"Low HP ({hp_pct}%): recovery gift", "低血回复礼" if zh else "Recovery")
+            return (f"你现在血量偏低（{hp_detail}），选回血或加血上限的遗物更稳" if zh else f"Low HP ({hp_pct}%): recovery gift", "低血选回复" if zh else "Recovery")
         if tname == "ancient_tempo":
-            return (f"牌库仅{deck_size}张，即战力礼前期很赚" if zh else f"Thin deck ({deck_size}): tempo gift", "薄牌即战力" if zh else "Tempo gift")
+            return (f"现在只有 {deck_size} 张牌，直接加前期战力的遗物收益很大" if zh else f"Thin deck ({deck_size}): tempo gift", "前期加战力" if zh else "Tempo gift")
         if tname == "shop_orb":
             onm, _ = _deck_group_names(obs, defect_policy.FROST | defect_policy.FOCUS, lang)
-            return (f"强化手里{onm or '球系引擎'}" if zh else f"Boosts your {onm or 'orb engine'}", "球系核心" if zh else "Orb core")
+            return (f"能直接强化你牌组里的{onm or '充能球体系'}" if zh else f"Boosts your {onm or 'orb engine'}", "充能球核心" if zh else "Orb core")
         if tname == "shop_synergy":
             cmeta = character_policies.CHARACTER_META.get(pack.character, {})
             return (
-                cmeta.get("relic_synergy_zh" if zh else "relic_synergy_en", "职业核心联动遗物" if zh else "Core class relic"),
+                cmeta.get("relic_synergy_zh" if zh else "relic_synergy_en", "非常适合你这个职业的核心遗物" if zh else "Core class relic"),
                 cmeta.get("relic_short_zh" if zh else "relic_short_en", "职业核心" if zh else "Class core"),
             )
         if tname == "shop_defense":
-            return (f"血量{hp_pct}%偏低，保命遗物很值" if zh else f"Low HP ({hp_pct}%): defense relic", "保命遗物" if zh else "Defense")
+            return (f"你现在血量偏低（{hp_detail}），买保命减伤遗物很值" if zh else f"Low HP ({hp_pct}%): defense relic", "保命遗物" if zh else "Defense")
         if tname == "shop_potion":
-            return (f"血量{hp_pct}%有空槽，{price}金买药救急" if zh else f"Low HP: safety potion ({price}g)", "买药救急" if zh else "Potion")
+            return (f"血量偏低（{hp_detail}）且有空药水格，花 {price} 金买瓶药水救急" if zh else f"Low HP: safety potion ({price}g)", "买药水保命" if zh else "Potion")
         if tname == "shop_card_bargain":
-            return (f"{price}金买强卡性价比高" if zh else f"Strong card bargain ({price}g)", f"{price}金强卡" if zh else "Bargain")
+            return (f"花 {price} 金买这张强牌性价比很高" if zh else f"Strong card bargain ({price}g)", f"{price}金强牌" if zh else "Bargain")
         if tname == "shop_price" and price > 0:
-            return (f"售价{price}金更划算" if zh else f"Better price ({price}g)", f"{price}金划算" if zh else f"{price}g")
+            return (f"售价 {price} 金比较划算" if zh else f"Better price ({price}g)", f"{price}金划算" if zh else f"{price}g")
         return "", ""
 
     def _build_runnerup_drawback(
@@ -1506,7 +1534,7 @@ class DecisionExplainer:
         pack: CharacterRulePack,
         lang: str,
     ) -> str:
-        """Ultra-short drawback for #2/#3 vs #1 (≤16 chars), or empty if no sharp drawback."""
+        """Clear plain-spoken reason why #2/#3 loses to #1, or empty if close."""
         if ref_ev is None:
             return ""
         zh = lang == "zh"
@@ -1516,7 +1544,6 @@ class DecisionExplainer:
         ref_lbl = _cand_short_label(domain, ref_cand, lang)
         ref_contribs = ref_ev["contribs"]
 
-        # Check biggest negative situational diff first
         neg_terms: list[tuple[float, str]] = []
         for fn, _ in pack.policy.TERMS[domain]:
             tname = fn.__name__
@@ -1536,56 +1563,56 @@ class DecisionExplainer:
                 pe, pr = _path_counts(cand)
                 rpe, rpr = _path_counts(ref_cand)
                 if tname == "route_elites" and pe is not None and rpe is not None and pe < rpe:
-                    return f"本线最多仅{pe}精英（少{rpe - pe}个）" if zh else f"Only {pe} elites max (-{rpe - pe})"
+                    return f"走这条路最多只能打 {pe} 个精英（少 {rpe - pe} 个）" if zh else f"Only {pe} elites max (-{rpe - pe})"
                 if tname == "elite":
                     return (
-                        "血量偏低，硬打精英风险大" if cand.get("point_type") == "Elite" else "血够却错失精英机会"
+                        "现在血量偏低，直接硬打精英风险太大" if cand.get("point_type") == "Elite" else "现在血够打精英，走这边错失遗物机会"
                     ) if zh else ("Too risky at low HP" if cand.get("point_type") == "Elite" else "Misses immediate Elite")
                 if tname == "rest_distance":
                     rd = int(rt.get("rest_dist", -1))
-                    return f"离火堆更远（{rd}步）" if (zh and rd >= 0) else ("离火堆更远" if zh else "Further from Rest")
+                    return f"离最近火堆更远（还要走 {rd} 步）" if (zh and rd >= 0) else ("离火堆更远" if zh else "Further from Rest")
                 if tname == "boss_pressure":
                     fb, rfb = int(rt.get("fights_to_boss", -1)), int(ref_rt.get("fights_to_boss", -1))
                     if fb > rfb >= 0:
-                        return f"见Boss前多打{fb - rfb}战" if zh else f"+{fb - rfb} fights to Boss"
+                        return f"见 Boss 前要多打 {fb - rfb} 场战斗，更费血" if zh else f"+{fb - rfb} fights to Boss"
                 if tname == "early_fight":
-                    return "前5层打小怪易白耗血" if zh else "Early combat HP drain"
+                    return "前 5 层打普通怪容易白掉血" if zh else "Early combat HP drain"
                 if tname == "unknown_room":
-                    return "问号房收益不稳定" if zh else "High-variance ? room"
+                    return "问号房间不确定性大，不如另一条稳" if zh else "High-variance ? room"
                 if tname == "elite_safety":
-                    return "到火堆前精英压力更大" if zh else "Riskier path to Rest"
+                    return "到火堆前还要硬顶精英，风险更大" if zh else "Riskier path to Rest"
                 if tname == "funded_shop":
-                    return "有钱但离商店更远" if zh else "Further from Shop"
+                    return "手里有钱但这条路离商店更远" if zh else "Further from Shop"
                 if tname == "route_rests" and pr is not None and rpr is not None and pr < rpr:
-                    return f"本线最多仅{pr}火堆" if zh else f"Only {pr} rests max"
+                    return f"这条路最多只有 {pr} 个火堆" if zh else f"Only {pr} rests max"
             return ""
 
         if domain == "card_reward":
             if cand.get("alt") == "SKIP":
                 return (
-                    f"候选有强卡{_q(ref_lbl, zh)}，不宜跳过" if zh else f"Strong offer {_q(ref_lbl, zh)} up"
+                    f"这轮有强牌{_q(ref_lbl, zh)}，直接拿比跳过划算" if zh else f"Strong offer {_q(ref_lbl, zh)} up"
                 ) if ref_cand.get("kind") == "pick" else ""
             if neg_terms and neg_terms[0][0] <= base_diff:
                 tname = neg_terms[0][1]
                 copies = int(cand.get("copies_in_deck", 0))
                 if tname == "duplicates" and copies > 0:
-                    return f"已有{copies}张重复，再拿易卡手" if zh else f"Already {copies}x in deck"
+                    return f"牌组里已有 {copies} 张同名牌，再拿容易卡手" if zh else f"Already {copies}x in deck"
                 if tname == "costly_curve":
-                    return "高费牌偏多，再拿易卡手" if zh else "Clunky high-cost curve"
+                    return "牌组里高费牌已经不少，再拿容易卡费用" if zh else "Clunky high-cost curve"
                 if tname in ("skip_thick", "early_skip"):
-                    return f"牌库已{int(obs.get('deck_size', 0))}张，拿它易稀释抽牌" if zh else "Dilutes thick deck"
+                    return f"现在已有 {int(obs.get('deck_size', 0))} 张牌，拿它会稀释核心抽牌" if zh else "Dilutes thick deck"
                 if tname == "upgraded":
-                    return f"未升级，不如{_q(ref_lbl, zh)}" if zh else "Unupgraded vs #1"
+                    return f"没升级，不如自带升级的{_q(ref_lbl, zh)}" if zh else "Unupgraded vs #1"
             if base_diff <= -0.45:
-                return f"本幕单卡弱于{_q(ref_lbl, zh)}" if zh else f"Weaker base than {_q(ref_lbl, zh)}"
+                return f"单牌质量明显不如{_q(ref_lbl, zh)}" if zh else f"Weaker base than {_q(ref_lbl, zh)}"
             return ""
 
         # Relic / Shop
         price = int(cand.get("price", 0))
         if neg_terms and neg_terms[0][1] == "shop_price" and price >= 180:
-            return f"售价{price}金偏贵" if zh else f"Expensive ({price}g)"
+            return f"要花 {price} 金，性价比偏低" if zh else f"Expensive ({price}g)"
         if base_diff <= -0.5:
-            return f"基础强度弱于{_q(ref_lbl, zh)}" if zh else f"Weaker than {_q(ref_lbl, zh)}"
+            return f"整体强度不如{_q(ref_lbl, zh)}" if zh else f"Weaker than {_q(ref_lbl, zh)}"
         return ""
 
     def _build_uncertain_detail(
@@ -1640,27 +1667,28 @@ class DecisionExplainer:
                 })
         elif domain == "card_reward":
             act_idx = int(obs.get("act_index", 0))
+            act_num = act_idx + 1
             if cand.get("kind") == "pick":
                 pct = pack.top_percentile("card_reward", act_idx, cand.get("card_name"))
                 if pct is not None:
                     factors.append({
-                        "label": (f"{_q(self_lbl, zh)} 本幕单卡排前 {pct}%" if zh else f"{_q(self_lbl, zh)} top {pct}% this act"),
+                        "label": (f"{_q(self_lbl, zh)} 在第 {act_num} 幕选牌排前 {pct}%" if zh else f"{_q(self_lbl, zh)} top {pct}% in Act {act_num}"),
                         "impact": max(0.25, 1.0 - pct / 100.0),
                         "strength": f"前{pct}%" if zh else f"Top {pct}%",
                         "positive": pct <= 50,
                     })
                 copies = int(cand.get("copies_in_deck", 0))
                 factors.append({
-                    "label": (f"牌库当前已有 {copies} 张同名卡 · 总牌厚 {obs.get('deck_size', 0)} 张" if zh else f"{copies}x in deck · {obs.get('deck_size', 0)} cards"),
+                    "label": (f"牌组里已有 {copies} 张同名牌 · 牌组共 {obs.get('deck_size', 0)} 张牌" if zh else f"{copies}x in deck · {obs.get('deck_size', 0)} cards"),
                     "impact": 0.4,
-                    "strength": f"{obs.get('deck_size', 0)}张" if zh else f"{obs.get('deck_size', 0)}",
+                    "strength": f"共{obs.get('deck_size', 0)}张" if zh else f"{obs.get('deck_size', 0)}",
                     "positive": copies == 0,
                 })
             if ref_cand and ref_cand.get("kind") == "pick":
                 rpct = pack.top_percentile("card_reward", act_idx, ref_cand.get("card_name"))
                 if rpct is not None:
                     factors.append({
-                        "label": (f"次选 {_q(ref_lbl, zh)} 本幕单卡排前 {rpct}%" if zh else f"#2 {_q(ref_lbl, zh)} top {rpct}%"),
+                        "label": (f"次选 {_q(ref_lbl, zh)} 在第 {act_num} 幕选牌排前 {rpct}%" if zh else f"#2 {_q(ref_lbl, zh)} top {rpct}%"),
                         "impact": 0.45,
                         "strength": f"前{rpct}%" if zh else f"Top {rpct}%",
                         "positive": False,
@@ -2255,7 +2283,7 @@ class DecisionExplainer:
         deck_line = int(pack.tiers.get("card_reward", {}).get("thresholds", {}).get("deck_line", 18))
 
         if domain == "card_reward":
-            boss_desc = f"，本幕关底{_q(boss, zh)}" if boss else ""
+            boss_desc = f"，第 {act_idx + 1} 幕关底 Boss 是{_q(boss, zh)}" if boss else ""
             if is_defect:
                 frost_names, frost_cnt = _deck_group_names(obs, defect_policy.FROST, lang)
                 focus_names, focus_cnt = _deck_group_names(obs, defect_policy.FOCUS, lang)
@@ -2334,8 +2362,8 @@ class DecisionExplainer:
             if zh:
                 c_txt = f"诅咒 {curse_names}" if curse_names else f"诅咒 {curses} 张"
                 return (
-                    f"商店核心是金币机会成本：优先抢{focus_zh}或低价删诅咒/基础牌；牌厚超 22 张慎买普通牌，性价比不够直接留钱。\n"
-                    f"你当前状态：手握 {gold} 金 · {c_txt} · 基础牌 {basics} 张 · {stat_zh}牌厚 {deck_size} 张。"
+                    f"商店的核心是金币花得值不值：优先买{focus_zh}或低价删诅咒/基础牌；牌组超过 22 张慎买普通牌，不划算就留钱。\n"
+                    f"你当前状态：手握 {gold} 金 · {c_txt} · 基础牌 {basics} 张 · {stat_zh}共 {deck_size} 张牌。"
                 )
             return (
                 f"Shop value is all about gold opportunity cost: prioritize {focus_en} and cheap curse/basic removals; leave with gold if offers are weak.\n"
@@ -2347,7 +2375,7 @@ class DecisionExplainer:
         if zh:
             return (
                 "先古/宝箱遗物 93% 取决于遗物本身在当前幕的全期强度；低血时回复/血上限礼大幅加分，牌库薄时即战力礼更吃香。\n"
-                f"你当前状态：第 {act_idx + 1} 幕 · 血量 {hp}/{max_hp}({hp_pct}%) · 牌厚 {deck_size} 张{boss_desc}。"
+                f"你当前状态：第 {act_idx + 1} 幕 · 血量 {hp}/{max_hp}({hp_pct}%) · 共 {deck_size} 张牌{boss_desc}。"
             )
         return (
             "Ancient/treasure picks follow act-specific relic strength, with bonuses for recovery at low HP and tempo in thin decks.\n"
@@ -2384,7 +2412,7 @@ class DecisionExplainer:
                     if base_diff < 0:
                         lbl = f"跳过会错失高价值卡{_q(rnm, zh)}" if zh else f"Skipping gives up strong card {_q(rnm, zh)}"
                     else:
-                        lbl = f"对比卡{_q(rnm, zh)}本幕偏弱，跳过反而更好" if zh else f"{_q(rnm, zh)} is below bar; skipping wins"
+                        lbl = f"对比牌{_q(rnm, zh)}在第 {act_idx + 1} 幕偏弱，跳过反而更好" if zh else f"{_q(rnm, zh)} is below bar; skipping wins"
                 elif cand.get("kind") == "pick" and ref_cand and ref_cand.get("kind") == "pick":
                     rnm = _cand_short_label(domain, ref_cand, lang)
                     _, _, detail_life = pack.card_lifecycle(cand.get("card_name"), act_idx, lang)
@@ -2507,7 +2535,7 @@ class DecisionExplainer:
             if tname == "rest_distance":
                 rd, rrd = int(rt.get("rest_dist", -1)), int(ref_rt.get("rest_dist", -1))
                 return (
-                    f"离火堆更近（{rd} 步可达），低血稳血更快" if pos else f"离火堆更远（{rd} 步 vs {rrd} 步）"
+                    f"离火堆更近（{rd} 步就能到），血量偏低时回血更快" if pos else f"离火堆更远（要走 {rd} 步 vs {rrd} 步）"
                 ) if zh else (f"Closer to Rest ({rd} steps)" if pos else f"Further from Rest ({rd} vs {rrd})")
             if tname == "route_rests":
                 _, pr = _path_counts(cand)
@@ -2528,7 +2556,7 @@ class DecisionExplainer:
                 ) if zh else (f"Better shop timing with {gold}g (dist {sd})" if pos else f"Worse shop timing with {gold}g")
             if tname == "early_fight":
                 return (
-                    "避开第1幕前5层高战损小怪战" if pos else "第1幕前5层打普通怪战损偏高"
+                    "避开第 1 幕前 5 层容易白掉血的普通怪" if pos else "第 1 幕前 5 层打普通怪容易白掉血"
                 ) if zh else ("Avoids early Act 1 combat drain" if pos else "Early Act 1 combat drain")
             if tname == "unknown_room":
                 return (
@@ -2630,12 +2658,12 @@ class DecisionExplainer:
             if tname in ("skip_thick", "early_skip"):
                 if cand.get("alt") == "SKIP":
                     return (
-                        f"牌厚已 {deck_size} 张，跳过避免稀释关键牌抽率"
+                        f"牌组已有 {deck_size} 张牌，跳过能让你更容易抽到核心牌"
                         if pos
-                        else f"牌库仅 {deck_size} 张还不厚，此时跳过太保守"
+                        else f"牌组只有 {deck_size} 张牌还不算多，现在跳过太保守"
                     ) if zh else (f"Deck {deck_size}: skipping protects draw quality" if pos else f"Deck only {deck_size}: too early to skip")
                 return (
-                    f"牌库仅 {deck_size} 张，拿强牌优于跳过" if pos else f"牌厚已 {deck_size} 张，拿牌会稀释抽牌（跳过加分）"
+                    f"牌组只有 {deck_size} 张牌，拿强牌比跳过更赚" if pos else f"牌组已有 {deck_size} 张牌，拿牌会稀释核心抽牌"
                 ) if zh else (f"Deck {deck_size}: taking card beats skipping" if pos else f"Deck {deck_size}: bloating penalty vs Skip")
             cmeta = character_policies.CHARACTER_META.get(pack.character, {})
             syn_terms = cmeta.get("synergy_terms", {})
@@ -2671,7 +2699,7 @@ class DecisionExplainer:
             ) if zh else ("High-value deck thinning/curse purge" if pos else "Card removal offers better value")
         if tname == "shop_card_bargain":
             return (
-                "商店卡牌单价与当前幕强度性价比高" if pos else "商店买牌性价比偏低（价格/重复/牌厚扣分）"
+                "商店里这张牌结合价格和当前强度性价比高" if pos else "商店买这张牌性价比偏低（偏贵、重复或牌太多）"
             ) if zh else ("Strong shop card bargain" if pos else "Poor shop card value for gold")
         if tname == "shop_orb":
             return (
@@ -2864,13 +2892,13 @@ class DecisionExplainer:
         boss = _boss_display(obs, lang)
 
         if domain == "map":
-            premise = f"血量 {hp_pct}%({pots}药) · 金币 {gold}" + (f" · 关底「{boss}」" if (zh and boss) else "") if zh else f"HP {hp_pct}% ({pots} pot) · Gold {gold}"
+            premise = f"当前状态：血量 {hp_pct}%（{pots}瓶药）· 金币 {gold}" + (f" · 关底 Boss「{boss}」" if (zh and boss) else "") if zh else f"State: HP {hp_pct}% ({pots} pot) · Gold {gold}"
         elif domain == "card_reward":
-            premise = f"当前牌厚 {deck_size}张 · 高费牌(2+) {cost2}张 · 血量 {hp_pct}%" if zh else f"Deck {deck_size} · 2+ cost: {cost2} · HP {hp_pct}%"
+            premise = f"当前牌组：共 {deck_size} 张牌 · 高费牌(2费以上) {cost2}张 · 血量 {hp_pct}%" if zh else f"Deck: {deck_size} cards · 2+ cost: {cost2} · HP {hp_pct}%"
         elif sub == "shop_relic":
-            premise = f"金币 {gold} · 基础牌 {basics}张 · 牌厚 {deck_size}张" if zh else f"Gold {gold} · Basics {basics} · Deck {deck_size}"
+            premise = f"当前资源：金币 {gold} · 基础打击/防御 {basics}张 · 共 {deck_size} 张牌" if zh else f"Shop: Gold {gold} · Basics {basics} · {deck_size} cards"
         else:
-            premise = f"血量 {hp_pct}% · 牌厚 {deck_size}张 · 金币 {gold}" if zh else f"HP {hp_pct}% · Deck {deck_size} · Gold {gold}"
+            premise = f"当前状态：血量 {hp_pct}% · 共 {deck_size} 张牌 · 金币 {gold}" if zh else f"State: HP {hp_pct}% · {deck_size} cards · Gold {gold}"
 
         for cand in obs.get("candidates", ()):
             row = int(cand["action_idx"])
@@ -2905,12 +2933,12 @@ class DecisionExplainer:
                         cnm = display_name("card", cand.get("card_name"), lang)
                         parts.append(f"牌库已有{copies}张{_q(cnm, zh)}" if zh else f"{copies}x already in deck")
                         factors.append({"label": (f"牌库已有 {copies} 张{_q(cnm, zh)}" if zh else f"Already {copies}x in deck"), "impact": 0.45, "strength": (f"已有{copies}张" if zh else f"{copies}x"), "positive": False})
-                    parts.append(f"当前牌厚{deck_size}张" if zh else f"Deck {deck_size}")
+                    parts.append(f"牌组共 {deck_size} 张牌" if zh else f"Deck {deck_size}")
                     short = "自带升级" if int(cand.get("upgrade_level", 0)) > 0 else (f"已有{copies}张" if copies > 0 else "")
                 elif cand.get("alt") == "SKIP":
-                    parts.append(f"当前牌厚{deck_size}张，跳过保抽牌质量" if zh else f"Deck {deck_size}, keep deck lean")
-                    factors.append({"label": (f"牌厚 {deck_size} 张，跳过不稀释核心抽牌" if zh else f"Deck {deck_size}: keeps draw quality"), "impact": 0.5, "strength": (f"{deck_size}张" if zh else f"{deck_size}"), "positive": True})
-                    short = f"牌厚{deck_size}张" if zh else f"Deck {deck_size}"
+                    parts.append(f"牌组已有 {deck_size} 张牌，跳过防抽不到核心牌" if zh else f"Deck {deck_size}, keep deck lean")
+                    factors.append({"label": (f"牌组已有 {deck_size} 张牌，跳过不稀释核心抽牌" if zh else f"Deck {deck_size}: keeps draw quality"), "impact": 0.5, "strength": (f"共{deck_size}张" if zh else f"{deck_size}"), "positive": True})
+                    short = f"已有{deck_size}张" if zh else f"Deck {deck_size}"
             elif sub == "shop_relic":
                 price = int(cand.get("price", 0))
                 if cand.get("kind") == "proceed":

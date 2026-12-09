@@ -115,10 +115,12 @@ class ExplainerTests(unittest.TestCase):
             meta = self.explainer.explain(frame, acts, frame_char=ch, lang="zh")
             self.assertEqual(meta["source"], f"{ch.lower()}_rules")
             self.assertIn(expected_gauge, meta["premise"])
-            self.assertIn("牌厚", meta["premise"])
+            self.assertIn("当前牌组", meta["premise"])
+            self.assertNotIn("牌厚", meta["premise"])
             self.assertTrue(acts[0]["reason"], f"{ch} empty reason")
-            for bad in ("logit", "beta", "ablation", "A级", "S级", "B级", "C级", "D级"):
+            for bad in ("logit", "beta", "ablation", "A级", "S级", "B级", "C级", "D级", "规则", "牌厚", "本幕"):
                 self.assertNotIn(bad.lower(), acts[0]["reason"].lower())
+                self.assertNotIn(bad.lower(), meta["summary"].lower())
             det = acts[0]["detail"]
             self.assertIsNotNone(det, f"{ch} missing detail")
             self.assertGreaterEqual(len(det["factors"]), 1)
@@ -157,23 +159,25 @@ class ExplainerTests(unittest.TestCase):
         meta = self.explainer.explain(frame, acts_agree, frame_char="DEFECT", lang="zh")
         self.assertEqual(meta["source"], "defect_rules")
         self.assertTrue(meta["rule_agrees"])
-        # Layer 1 (Top-level principle) in summary, zero "规则" jargon
-        self.assertIn("顶层规律", meta["summary"])
+        # Layer 1 (Top-level strength/plan) in summary, zero jargon
+        self.assertIn("整体强度", meta["summary"])
         self.assertNotIn("规则", meta["summary"])
-        # Plan 1: Premise dashboard present & readable
+        self.assertNotIn("本幕", meta["summary"])
+        # Plan 1: Plain-spoken deck status bar (no "牌厚" or "前提")
+        self.assertIn("当前牌组", meta["premise"])
         self.assertIn("产冰", meta["premise"])
         self.assertIn("集中", meta["premise"])
-        self.assertIn("牌厚", meta["premise"])
-        # Layer 2 (Positive situational adjustments on #1; #2 has no screen capsule)
+        self.assertNotIn("牌厚", meta["premise"])
+        # Layer 2 (Natural positive reasons on #1; #2 has no screen capsule)
         self.assertTrue(acts_agree[0]["rule_top"])
-        self.assertIn("情境加分", acts_agree[0]["reason"])
+        self.assertIn("具体原因", acts_agree[0]["reason"])
         self.assertIn("升级", acts_agree[0]["reason"])
         self.assertIn("产冰", acts_agree[0]["reason"])
         self.assertTrue(0 < len(acts_agree[0]["reason_short"]) <= 10)
         self.assertEqual(acts_agree[1]["reason_short"], "")
         self.assertEqual(acts_agree[2]["reason_short"], "")
-        # De-jargoned: no abstract letter tiers, ML terms, or internal "规则"
-        for bad in ("logit", "beta", "ablation", "A级", "S级", "B级", "C级", "D级", "规则"):
+        # De-jargoned: no abstract letter tiers, ML terms, internal "规则", "牌厚", or "本幕"
+        for bad in ("logit", "beta", "ablation", "A级", "S级", "B级", "C级", "D级", "规则", "牌厚", "本幕"):
             self.assertNotIn(bad.lower(), acts_agree[0]["reason"].lower())
         # Plan 2: Thinking card detail present & structured
         det = acts_agree[0]["detail"]
@@ -207,7 +211,7 @@ class ExplainerTests(unittest.TestCase):
         # English mode
         acts_en = self._make_actions([(0, 0.85, 3.0), (2, 0.10, 0.9), (1, 0.05, 0.2)])
         meta_en = self.explainer.explain(frame, acts_en, frame_char="DEFECT", lang="en")
-        self.assertIn("top rule", meta_en["summary"].lower())
+        self.assertIn("card strength", meta_en["summary"].lower())
         self.assertIn("Frost", meta_en["premise"])
         self.assertIn("Frost", acts_en[0]["reason"])
         self.assertIsNotNone(acts_en[0]["detail"])
@@ -252,8 +256,8 @@ class ExplainerTests(unittest.TestCase):
         # Defragment (#1) should explicitly reference the player's Frost cards in deck ("冰川")
         self.assertIn("冰川", acts[0]["reason"])
         self.assertIn("冰川", acts[0]["detail"]["premise"])
-        # Premise dashboard should show 3/4 Frost progress
-        self.assertIn("3/4", meta["premise"])
+        # Premise dashboard should show 3 Frost cards in plain Chinese
+        self.assertIn("产冰牌 3张", meta["premise"])
         # #2 should NOT clutter the screen with a badge
         self.assertEqual(acts[1]["reason_short"], "")
 
@@ -324,8 +328,9 @@ class ExplainerTests(unittest.TestCase):
         self.assertEqual(meta["source"], "defect_rules")
         self.assertTrue(meta["rule_agrees"])
         self.assertIn("87%", meta["premise"])
+        self.assertIn("当前状态", meta["premise"])
         self.assertIn("够打精英", meta["premise"])
-        self.assertIn("顶层规律", meta["summary"])
+        self.assertIn("走图思路", meta["summary"])
         self.assertNotIn("规则", meta["summary"])
         self.assertIn("87%", acts[0]["reason"])
         self.assertIn("精英", acts[0]["reason"])
@@ -393,7 +398,8 @@ class ExplainerTests(unittest.TestCase):
         meta = self.explainer.explain(frame, acts, frame_char="UNKNOWN", lang="zh")
         self.assertEqual(meta["source"], "generic")
         self.assertIsNone(meta["rule_agrees"])
-        self.assertIn("牌厚", meta["premise"])
+        self.assertIn("当前牌组", meta["premise"])
+        self.assertNotIn("牌厚", meta["premise"])
         self.assertIn("升级", acts[0]["reason"])
         self.assertIsNotNone(acts[0]["detail"])
         self.assertEqual(acts[0]["detail"]["verdict_tone"], "neutral")
