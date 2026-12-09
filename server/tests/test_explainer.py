@@ -1,0 +1,229 @@
+"""Automated tests for SpireAdvisor DecisionExplainer and DEFECT PPL-TSC rule pack."""
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+_SERVER_DIR = Path(__file__).resolve().parents[1]
+_REPO_DIR = _SERVER_DIR.parent
+_TESTS_DIR = Path(__file__).resolve().parent
+for p in (str(_SERVER_DIR), str(_TESTS_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from explainer import DecisionExplainer
+from rules import defect_policy, load_character_pack
+from spire import schema as S
+from spire.proto import parse_frame
+from spire.vocab import Catalog, Vocab
+from test_server import _pack_obs_frame
+
+
+class ExplainerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        vocab_dir = _REPO_DIR / "vocab"
+        cls.vocab = Vocab.load(vocab_dir / "vocab.json")
+        cls.catalog = Catalog.load(vocab_dir / "catalog.json", cls.vocab)
+        cls.explainer = DecisionExplainer(cls.vocab, cls.catalog)
+        cls.defect_cid = cls.vocab.id("character", "DEFECT")
+        cls.silent_cid = cls.vocab.id("character", "SILENT")
+
+    def _make_actions(self, rows_probs: list[tuple[int, float, float]]) -> list[dict]:
+        z_max = max(z for _, _, z in rows_probs)
+        return [
+            {"row": r, "prob": p, "logit": z, "delta_logit": z - z_max, "banned": False}
+            for r, p, z in rows_probs
+        ]
+
+    def test_defect_rule_pack_score_parity_against_blind300_cases(self) -> None:
+        """Exact numeric parity between bundled defect_policy.py and locked Blind300 cases."""
+        report_path = _REPO_DIR.parent / "experiments/ooc-rules/defect/phase3_blind_report.json"
+        if not report_path.is_file():
+            self.skipTest("Blind300 report not present in workspace")
+        pack = load_character_pack("DEFECT")
+        self.assertIsNotNone(pack)
+        assert pack is not None
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        checked = 0
+        for gname, gdata in report["part_b"]["groups"].items():
+            for case in gdata.get("high_gap_disagreements", ()):
+                obs = case["observation"]
+                domain = obs["domain"]
+                evals = pack.policy.evaluate(domain, obs, pack.tiers)
+                for idx_s, expected in case["rule_scores"].items():
+                    idx = int(idx_s)
+                    self.assertIn(idx, evals)
+                    self.assertAlmostEqual(evals[idx]["total"], float(expected), places=6)
+                    checked += 1
+        self.assertGreaterEqual(checked, 100)
+
+    def test_defect_card_reward_agreement_and_disagreement(self) -> None:
+        glacier_id = self.vocab.id("card", "GLACIER")
+        strike_id = self.vocab.id("card", "STRIKE_DEFECT")
+        alt_skip = self.vocab.id("card_reward_alt", "SKIP")
+        # Cards table: 10 deck cards + 2 offer cards
+        cards = [(int(S.Zone.DECK), i, 1, strike_id, 0) for i in range(10)]
+        cards.append((int(S.Zone.OFFER), 0, 1, glacier_id, 1))  # row 10: Glacier+
+        cards.append((int(S.Zone.OFFER), 1, 1, strike_id, 0))   # row 11: Strike
+        options = [(int(S.OptionKind.CARD_REWARD_ALT), 0, alt_skip)]
+        raw = _pack_obs_frame(
+            vocab_hash=self.vocab.hash,
+            catalog_hash=self.catalog.hash,
+            kind=int(S.Kind.CARD_REWARD),
+            in_combat=False,
+            floor=3,
+            seats=[(0, self.defect_cid, 10)],
+            cards=cards,
+            options=options,
+            actions=[
+                (int(S.Verb.PICK_OFFER_CARD), 10, int(S.Table.CARDS)),
+                (int(S.Verb.PICK_OFFER_CARD), 11, int(S.Table.CARDS)),
+                (int(S.Verb.CHOOSE_OPTION), 0, int(S.Table.OPTIONS)),
+            ],
+        )
+        # Patch seat HP/MaxHP/DeckCount
+        frame = parse_frame(raw)
+        buf = bytearray(raw)
+        # Verify with mutable rebuild via numpy view copy
+        # Easier: test agreement (AI picks Glacier+ = row 0)
+        acts_agree = self._make_actions([(0, 0.85, 3.0), (2, 0.10, 0.9), (1, 0.05, 0.2)])
+        meta = self.explainer.explain(frame, acts_agree, frame_char="DEFECT", lang="zh")
+        self.assertEqual(meta["source"], "defect_rules")
+        self.assertTrue(meta["rule_agrees"])
+        self.assertIn("一致", meta["summary"])
+        self.assertTrue(acts_agree[0]["rule_top"])
+        self.assertIn("升级", acts_agree[0]["reason"])
+        self.assertIn("冰球", acts_agree[0]["reason"])
+        self.assertTrue(0 < len(acts_agree[0]["reason_short"]) <= 18)
+        for bad in ("logit", "beta", "ablation"):
+            self.assertNotIn(bad, acts_agree[0]["reason"].lower())
+
+        # Test honest disagreement (AI picks Skip = row 2 while rules prefer Glacier+ = row 0)
+        acts_dis = self._make_actions([(2, 0.72, 2.0), (0, 0.25, 0.9), (1, 0.03, -1.0)])
+        meta_dis = self.explainer.explain(frame, acts_dis, frame_char="DEFECT", lang="zh")
+        self.assertFalse(meta_dis["rule_agrees"])
+        self.assertEqual(meta_dis["rule_top_row"], 0)
+        self.assertIn("分歧", meta_dis["summary"])
+        self.assertIn("冰川", meta_dis["summary"])
+        self.assertIn("分歧", acts_dis[0]["reason"])
+        self.assertIn("规则首选", acts_dis[1]["reason"])
+
+        # English mode
+        acts_en = self._make_actions([(0, 0.85, 3.0), (2, 0.10, 0.9), (1, 0.05, 0.2)])
+        meta_en = self.explainer.explain(frame, acts_en, frame_char="DEFECT", lang="en")
+        self.assertIn("agree", meta_en["summary"].lower())
+        self.assertIn("Frost", acts_en[0]["reason"])
+
+    def test_defect_map_bfs_fallback_and_hp_thresholds(self) -> None:
+        """Map explanation works even without Table.ROUTE via BFS fallback."""
+        pt_elite = self.vocab.id("enum:MapPointType", "Elite")
+        pt_rest = self.vocab.id("enum:MapPointType", "RestSite")
+        pt_unknown = self.vocab.id("enum:MapPointType", "Unknown")
+
+        # Build a minimal frame with 3 map nodes (0=Elite, 1=Unknown, 2=RestSite) and edges 0->2, 1->2
+        raw = _pack_obs_frame(
+            vocab_hash=self.vocab.hash,
+            catalog_hash=self.catalog.hash,
+            kind=int(S.Kind.MAP),
+            in_combat=False,
+            floor=6,
+            seats=[(0, self.defect_cid, 12)],
+            map_nodes=3,
+            actions=[(int(S.Verb.TRAVEL), 0), (int(S.Verb.TRAVEL), 1)],
+        )
+        # Patch map nodes & seat HP cleanly in writable buffer
+        buf = bytearray(raw)
+        f_view = parse_frame(raw)
+        import struct
+
+        def table_slice(tid: int):
+            # directory columns: (table_id, offset_bytes, rows, cols, fnv_hash) -> check proto.py
+            d = f_view.directory[tid]
+            return int(d[2]), int(d[0]), int(d[1])
+
+        # Wait: let's inspect exact offset from numpy array base pointer!
+        base_ptr = memoryview(raw)
+        s_tab = f_view.table(S.Table.SEATS)
+        m_tab = f_view.table(S.Table.MAP_NODES)
+        s_off = s_tab.__array_interface__["data"][0] - np.frombuffer(raw, dtype=np.uint8).__array_interface__["data"][0]
+        m_off = m_tab.__array_interface__["data"][0] - np.frombuffer(raw, dtype=np.uint8).__array_interface__["data"][0]
+        s_cols = s_tab.shape[1]
+        m_cols = m_tab.shape[1]
+
+        # Set HP=65, MAX_HP=75 (87% HP -> above 56% elite line!)
+        struct.pack_into("<i", buf, s_off + int(S.SeatCol.HP) * 4, 65)
+        struct.pack_into("<i", buf, s_off + int(S.SeatCol.MAX_HP) * 4, 75)
+        struct.pack_into("<i", buf, s_off + int(S.SeatCol.GOLD) * 4, 210)
+
+        for idx, (row_i, col_i, pt) in enumerate([(1, 0, pt_elite), (1, 1, pt_unknown), (2, 0, pt_rest)]):
+            base = m_off + idx * m_cols * 4
+            struct.pack_into("<i", buf, base + int(S.MapNodeCol.ROW) * 4, row_i)
+            struct.pack_into("<i", buf, base + int(S.MapNodeCol.COL) * 4, col_i)
+            struct.pack_into("<i", buf, base + int(S.MapNodeCol.POINT_TYPE) * 4, pt)
+
+        # Recompute FNV hash in directory for patched tables so parse_frame validates cleanly
+        from spire.proto import fnv1a32
+        for tid, off_b, rows_n, cols_n in (
+            (int(S.Table.SEATS), s_off, s_tab.shape[0], s_cols),
+            (int(S.Table.MAP_NODES), m_off, m_tab.shape[0], m_cols),
+        ):
+            nbytes = rows_n * cols_n * 4
+            h = fnv1a32(bytes(buf[off_b : off_b + nbytes]))
+            if h >= 0x80000000:
+                h -= 0x100000000
+            dir_entry = S.DIR_OFFSET + tid * S.DIR_STRIDE * S.WORD
+            struct.pack_into("<i", buf, dir_entry + 4 * 4, h)
+
+        frame = parse_frame(bytes(buf))
+        self.assertIsNone(frame.route)
+        acts = self._make_actions([(0, 0.88, 2.5), (1, 0.12, 0.5)])
+        meta = self.explainer.explain(frame, acts, frame_char="DEFECT", lang="zh")
+        self.assertEqual(meta["source"], "defect_rules")
+        self.assertTrue(meta["rule_agrees"])
+        self.assertIn("87%", acts[0]["reason"])
+        self.assertIn("精英", acts[0]["reason"])
+
+    def test_non_defect_generic_and_ux_guard(self) -> None:
+        glacier_id = self.vocab.id("card", "GLACIER")
+        alt_skip = self.vocab.id("card_reward_alt", "SKIP")
+        raw = _pack_obs_frame(
+            vocab_hash=self.vocab.hash,
+            catalog_hash=self.catalog.hash,
+            kind=int(S.Kind.CARD_REWARD),
+            in_combat=False,
+            floor=4,
+            seats=[(0, self.silent_cid, 12)],
+            cards=[(int(S.Zone.OFFER), 0, 1, glacier_id, 1)],
+            options=[(int(S.OptionKind.CARD_REWARD_ALT), 0, alt_skip)],
+            actions=[(int(S.Verb.PICK_OFFER_CARD), 0, int(S.Table.CARDS)), (int(S.Verb.CHOOSE_OPTION), 0, int(S.Table.OPTIONS))],
+        )
+        frame = parse_frame(raw)
+        acts = self._make_actions([(0, 0.92, 3.0), (1, 0.08, 0.5)])
+        meta = self.explainer.explain(frame, acts, frame_char="SILENT", lang="zh")
+        self.assertEqual(meta["source"], "generic")
+        self.assertIsNone(meta["rule_agrees"])
+        self.assertIn("已升级", acts[0]["reason"])
+
+        # UXGuard poison lethal overrides cleanly
+        c_raw = _pack_obs_frame(
+            vocab_hash=self.vocab.hash,
+            catalog_hash=self.catalog.hash,
+            kind=int(S.Kind.COMBAT),
+            in_combat=True,
+            seats=[(0, self.silent_cid, 10)],
+        )
+        c_frame = parse_frame(c_raw)
+        c_acts = self._make_actions([(1, 1.0, 2.0), (0, 0.0, 1.0)])
+        c_meta = self.explainer.explain(c_frame, c_acts, frame_char="SILENT", lang="zh", ux_guard_event="poison_lethal")
+        self.assertEqual(c_meta["source"], "ux_guard")
+        self.assertIn("中毒", c_acts[0]["reason"])
+        self.assertEqual(c_acts[0]["reason_short"], "毒杀必死")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -65,7 +65,8 @@ if (-not $NoBuild -and -not $Uninstall) {
     New-Item -ItemType Directory -Force -Path `
         (Join-Path $dist 'vocab'), `
         (Join-Path $dist 'vocab\v01131'), `
-        (Join-Path $dist 'server\spire') | Out-Null
+        (Join-Path $dist 'server\spire'), `
+        (Join-Path $dist 'server\rules') | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoDir 'mod\bin\Release\net9.0\SpireAdvisor.dll') -Destination $dist
     Copy-Item -LiteralPath $manifest -Destination $dist
 
@@ -79,11 +80,14 @@ if (-not $NoBuild -and -not $Uninstall) {
 
     # Bundle clean local Python inference sidecar (auto-started on game launch, auto-stopped on exit)
     $serverSrc = Join-Path $repoDir 'server'
-    foreach ($sf in @('advisor_server.py', 'infer.py', 'mirror_probe.py', 'protocol.py', 'ux_guard.py', 'requirements.txt', 'start_server.ps1', 'start_server.sh')) {
+    foreach ($sf in @('advisor_server.py', 'explainer.py', 'infer.py', 'mirror_probe.py', 'protocol.py', 'ux_guard.py', 'requirements.txt', 'start_server.ps1', 'start_server.sh')) {
         Copy-Item -LiteralPath (Join-Path $serverSrc $sf) -Destination (Join-Path $dist "server\$sf")
     }
     Get-ChildItem -LiteralPath (Join-Path $serverSrc 'spire') -Filter '*.py' -File | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dist "server\spire\$($_.Name)")
+    }
+    Get-ChildItem -LiteralPath (Join-Path $serverSrc 'rules') -File | Where-Object { $_.Extension -in '.py', '.json' } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dist "server\rules\$($_.Name)")
     }
 
     Write-Host "Packaged mod output -> $dist"

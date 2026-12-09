@@ -128,7 +128,11 @@ public sealed class AdvisorLoop : IDisposable
         _hud = new Hud(root, cfg.HudScale, new Vector2(cfg.HudX, cfg.HudY), cfg.StartVisible, cfg.StartDetailed);
         _hud.SetKeysHint(cfg.DetailKey, cfg.ToggleKey, cfg.SettingsKey);
         _topBarWinRate = new TopBarWinRate(cfg.ShowTopbarWinrate);
-        _marks = new Highlighter(root, cfg.HudScale) { Enabled = cfg.HighlightEnabled };
+        _marks = new Highlighter(root, cfg.HudScale)
+        {
+            Enabled = cfg.HighlightEnabled,
+            ShowReasons = cfg.ShowHighlightReasons,
+        };
         _settings = new SettingsPanel(
             root,
             cfg,
@@ -163,6 +167,7 @@ public sealed class AdvisorLoop : IDisposable
         {
             _autoPlay.ApplyConfig(_cfg);
             _marks.Enabled = _cfg.HighlightEnabled;
+            _marks.ShowReasons = _cfg.ShowHighlightReasons;
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
             _topBarWinRate.Sync(IsInSoloRun());
             _lastMarked = -1;
@@ -916,6 +921,7 @@ public sealed class AdvisorLoop : IDisposable
         req.Header["op"] = "infer";
         req.Header["id"] = _serial;
         req.Header["game"] = _session + "-" + episode;
+        req.Header["lang"] = Labels.Chinese ? "zh" : "en";
         int loggedPrev = r.State == ScanState.Ask ? _prevAction : -1;
         if (r.State == ScanState.Ask)
         {
@@ -1388,10 +1394,11 @@ public sealed class AdvisorLoop : IDisposable
             string waitFooter = _modelSwitching
                 ? (Labels.Chinese ? "切换模型中…" : "switching model…")
                 : (Labels.Chinese ? "推理中…" : "thinking…");
+            _hud.SetExplainBanner(null, null);
             _hud.SetRows(pending, Array.Empty<HudRow>(), "", waitFooter);
             if (_shownState == ScanState.Auto && !_settings.Visible && _shownAutoIndex >= 0 && _shownAutoIndex < _shownActions.Count)
             {
-                MarkOnGameUi(Array.Empty<(HudRow, int, int, int)>());
+                MarkOnGameUi(Array.Empty<(HudRow, int, int, int, string)>());
             }
             return;
         }
@@ -1404,11 +1411,21 @@ public sealed class AdvisorLoop : IDisposable
         }
         _hud.SetMetrics(pwin, Num(reply["value"]), inCombat ? Num(reply["hp_pred"]) : null, Num(reply["floors_pred"]),
             Num(reply["infer_ms"]) + _encodeMs);
+        if (_cfg.ShowExplanations && reply["explain"] is JsonObject expObj)
+        {
+            string? summary = (string?)expObj["summary"];
+            bool? agrees = expObj["rule_agrees"] is JsonValue av && av.TryGetValue(out bool ab) ? ab : null;
+            _hud.SetExplainBanner(summary, agrees);
+        }
+        else
+        {
+            _hud.SetExplainBanner(null, null);
+        }
         JsonArray acts = (JsonArray)reply["actions"]!;
         // Collapse identical actions (e.g. duplicate cards in hand) while STRICTLY preserving the server's
         // single-action policy order (firstOrder) so HUD Top-1, gold highlight, F9 AssistTop, and F10 AutoPlay
         // ALWAYS agree on the exact same action.
-        List<(HudRow row, int count, int first, int firstOrder)> merged = new List<(HudRow, int, int, int)>();
+        List<(HudRow row, int count, int first, int firstOrder, string reasonShort)> merged = new List<(HudRow, int, int, int, string)>();
         for (int i = 0; i < acts.Count; i++)
         {
             JsonObject a = (JsonObject)acts[i]!;
@@ -1416,21 +1433,28 @@ public sealed class AdvisorLoop : IDisposable
             string text = row < _shownLabels.Count ? _shownLabels[row] : "#" + row;
             double prob = (double)a["prob"]!, delta = (double)a["delta_logit"]!;
             bool banned = a["banned"]?.GetValue<bool>() == true;
+            string reason = (string?)a["reason"] ?? "";
+            string reasonShort = (string?)a["reason_short"] ?? "";
+            bool ruleTop = a["rule_top"]?.GetValue<bool>() == true;
             int k = merged.FindIndex(m => m.row.Text == text && m.row.Banned == banned && Math.Abs(m.row.DeltaLogit - delta) < 1e-5);
             if (k >= 0)
             {
                 HudRow r0 = merged[k].row;
                 r0.Prob += prob;
-                merged[k] = (r0, merged[k].count + 1, merged[k].first, merged[k].firstOrder);
+                if (string.IsNullOrEmpty(r0.Reason) && !string.IsNullOrEmpty(reason)) r0.Reason = reason;
+                r0.RuleTop |= ruleTop;
+                string rs0 = string.IsNullOrEmpty(merged[k].reasonShort) ? reasonShort : merged[k].reasonShort;
+                merged[k] = (r0, merged[k].count + 1, merged[k].first, merged[k].firstOrder, rs0);
                 continue;
             }
-            merged.Add((new HudRow { Text = text, Prob = prob, DeltaLogit = delta, Banned = banned }, 1, row, i));
+            merged.Add((new HudRow { Text = text, Prob = prob, DeltaLogit = delta, Banned = banned, Reason = reason, RuleTop = ruleTop }, 1, row, i, reasonShort));
         }
         merged.Sort((x, y) =>
             x.row.Banned != y.row.Banned ? x.row.Banned.CompareTo(y.row.Banned) :
             x.firstOrder.CompareTo(y.firstOrder));
         List<HudRow> rows = new List<HudRow>();
         List<HudRow> extra = new List<HudRow>();
+        int maxReasonRows = _hud.Detailed ? _cfg.TopN : 4;
         for (int i = 0; i < merged.Count; i++)
         {
             HudRow h = merged[i].row;
@@ -1439,6 +1463,10 @@ public sealed class AdvisorLoop : IDisposable
                 h.Text += Labels.Chinese ? $"（同牌{merged[i].count}张）" : $" ({merged[i].count} copies)";
             }
             h.Best = i == 0 && _shownState == ScanState.Ask;
+            if (!_cfg.ShowExplanations || (!h.RuleTop && rows.Count >= maxReasonRows))
+            {
+                h.Reason = null;
+            }
             int first = merged[i].first;
             if (rows.Count < _cfg.TopN)
             {
@@ -1447,6 +1475,7 @@ public sealed class AdvisorLoop : IDisposable
             else if (_shownKind == DecisionKind.Combat && first < _shownActions.Count
                      && _shownActions[first].Verb is Verb.EndTurn or Verb.UsePotion)
             {
+                h.Reason = null;
                 extra.Add(h);
             }
         }
@@ -1458,7 +1487,7 @@ public sealed class AdvisorLoop : IDisposable
     }
 
     private long _lastMarked = -1;
-    private readonly List<(int row, double prob)> _ranked = new List<(int, double)>();
+    private readonly List<(int row, double prob, string reasonShort)> _ranked = new List<(int, double, string)>();
     private double _nextResolve;
 
     private void RefreshMarks(double now)
@@ -1471,20 +1500,20 @@ public sealed class AdvisorLoop : IDisposable
         _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, _ranked, _shownState == ScanState.Auto);
     }
 
-    private void MarkOnGameUi(IReadOnlyList<(HudRow row, int count, int first, int firstOrder)> merged)
+    private void MarkOnGameUi(IReadOnlyList<(HudRow row, int count, int first, int firstOrder, string reasonShort)> merged)
     {
         if (_settings.Visible || _lastMarked == _serial)
         {
             return;
         }
         _lastMarked = _serial;
-        List<(int row, double prob)> ranked = _ranked;
+        List<(int row, double prob, string reasonShort)> ranked = _ranked;
         ranked.Clear();
         if (_shownState == ScanState.Auto)
         {
             if (_shownAutoIndex >= 0 && _shownAutoIndex < _shownActions.Count)
             {
-                ranked.Add((_shownAutoIndex, 1.0));
+                ranked.Add((_shownAutoIndex, 1.0, ""));
             }
         }
         else
@@ -1494,7 +1523,7 @@ public sealed class AdvisorLoop : IDisposable
             {
                 if (!merged[i].row.Banned)
                 {
-                    ranked.Add((merged[i].first, merged[i].row.Prob));
+                    ranked.Add((merged[i].first, merged[i].row.Prob, _cfg.ShowHighlightReasons ? merged[i].reasonShort : ""));
                 }
             }
         }

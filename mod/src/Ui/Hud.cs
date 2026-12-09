@@ -13,6 +13,8 @@ public struct HudRow
     public bool Banned;
     public bool Best;
     public bool Pending;
+    public string? Reason;
+    public bool RuleTop;
 }
 
 /// <summary>
@@ -56,6 +58,10 @@ public sealed class Hud
     private readonly Label _warning;
     private bool _warningSevere;
     private readonly Label _status;
+    private readonly PanelContainer _explainPanel;
+    private readonly StyleBoxFlat _explainStyle;
+    private readonly Label _explainLabel;
+    private int _explainTone;
     private readonly HBoxContainer _actionBar;
     private readonly Button[] _actionBtns = new Button[3];
     private readonly Action?[] _actionHandlers = new Action?[3];
@@ -87,6 +93,7 @@ public sealed class Hud
         public ColorRect Fill = null!;
         public Label Pct = null!;
         public Label Delta = null!;
+        public Label Reason = null!;
     }
 
     public Hud(Node parent, float scale, Vector2 position, bool visible, bool detailed)
@@ -170,6 +177,23 @@ public sealed class Hud
         StyleBoxLine line = new StyleBoxLine { Color = new Color(Gold, 0.35f), Thickness = Math.Max(1, (int)scale) };
         sep.AddThemeStyleboxOverride("separator", line);
         v.AddChild(sep);
+
+        _explainPanel = new PanelContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+        _explainStyle = new StyleBoxFlat
+        {
+            BgColor = new Color(0.08f, 0.16f, 0.12f, 0.72f),
+            BorderColor = new Color(Good, 0.55f),
+        };
+        _explainStyle.SetBorderWidthAll(Math.Max(1, (int)(1 * scale)));
+        _explainStyle.SetCornerRadiusAll(Math.Max(3, (int)(5 * scale)));
+        _explainStyle.ContentMarginLeft = 8 * scale;
+        _explainStyle.ContentMarginRight = 8 * scale;
+        _explainStyle.ContentMarginTop = 3 * scale;
+        _explainStyle.ContentMarginBottom = 3 * scale;
+        _explainPanel.AddThemeStyleboxOverride("panel", _explainStyle);
+        v.AddChild(_explainPanel);
+        _explainLabel = MakeLabel(_explainPanel, "", 12, Good, bold: true);
+        _explainLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
 
         _rows = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         _rows.AddThemeConstantOverride("separation", (int)(2 * scale));
@@ -321,9 +345,12 @@ public sealed class Hud
         r.Style.ContentMarginBottom = 1 * _scale;
         r.Root.AddThemeStyleboxOverride("panel", r.Style);
         parent.AddChild(r.Root);
+        VBoxContainer rv = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        rv.AddThemeConstantOverride("separation", Math.Max(1, (int)(1 * _scale)));
+        r.Root.AddChild(rv);
         HBoxContainer h = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         h.AddThemeConstantOverride("separation", (int)(8 * _scale));
-        r.Root.AddChild(h);
+        rv.AddChild(h);
         r.Rank = MakeLabel(h, "", 14, GoldDim);
         r.Rank.CustomMinimumSize = new Vector2(22 * _scale, 0);
         r.Text = MakeLabel(h, "", 15, Cream);
@@ -343,6 +370,9 @@ public sealed class Hud
         r.Delta = MakeLabel(h, "", 12, Muted);
         r.Delta.CustomMinimumSize = new Vector2(52 * _scale, 0);
         r.Delta.HorizontalAlignment = HorizontalAlignment.Right;
+        r.Reason = MakeLabel(rv, "", 12, new Color(0.76f, 0.84f, 0.90f));
+        r.Reason.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        r.Reason.Visible = false;
         r.Root.Visible = false;
         return r;
     }
@@ -440,6 +470,38 @@ public sealed class Hud
 
     public void SetContext(string text) => _context.Text = text;
 
+    public void SetExplainBanner(string? text, bool? ruleAgrees)
+    {
+        bool vis = !string.IsNullOrEmpty(text);
+        string t = text ?? "";
+        int tone = ruleAgrees == true ? 1 : ruleAgrees == false ? 2 : 0;
+        if (_explainPanel.Visible != vis || _explainLabel.Text != t || _explainTone != tone)
+        {
+            _explainPanel.Visible = vis;
+            _explainLabel.Text = t;
+            _explainTone = tone;
+            if (tone == 1)
+            {
+                _explainStyle.BgColor = new Color(0.08f, 0.17f, 0.12f, 0.78f);
+                _explainStyle.BorderColor = new Color(Good, 0.62f);
+                _explainLabel.AddThemeColorOverride("font_color", Good);
+            }
+            else if (tone == 2)
+            {
+                _explainStyle.BgColor = new Color(0.24f, 0.15f, 0.04f, 0.84f);
+                _explainStyle.BorderColor = new Color(Mid, 0.78f);
+                _explainLabel.AddThemeColorOverride("font_color", Mid);
+            }
+            else
+            {
+                _explainStyle.BgColor = new Color(0.09f, 0.12f, 0.16f, 0.72f);
+                _explainStyle.BorderColor = new Color(GoldDim, 0.45f);
+                _explainLabel.AddThemeColorOverride("font_color", new Color(0.76f, 0.83f, 0.90f));
+            }
+            ResetSize();
+        }
+    }
+
     public static Color WinColor(double p) => p >= 0.6 ? Good : p >= 0.3 ? Mid : Bad;
 
     public void SetMetrics(double? pwin, double? value, double? hp, double? floors, double? ms)
@@ -492,6 +554,18 @@ public sealed class Hud
         r.Pct.AddThemeColorOverride("font_color", row.Pending ? Muted : row.Best ? Gold : Cream);
         r.Delta.Visible = Detailed;
         r.Delta.Text = row.Pending ? "…" : row.Banned ? "ban" : "Δ" + row.DeltaLogit.ToString("0.00");
+        bool hasReason = !row.Pending && !row.Banned && !string.IsNullOrEmpty(row.Reason);
+        r.Reason.Visible = hasReason;
+        if (hasReason)
+        {
+            r.Reason.Text = "  ↳ " + row.Reason;
+            Color rc = row.Best
+                ? new Color(0.95f, 0.88f, 0.68f)
+                : row.RuleTop
+                    ? Mid
+                    : new Color(0.70f, 0.78f, 0.85f);
+            r.Reason.AddThemeColorOverride("font_color", rc);
+        }
     }
 
     public void ClearRows()
@@ -499,7 +573,10 @@ public sealed class Hud
         for (int i = 0; i < MaxRows; i++)
         {
             _rowNodes[i].Root.Visible = false;
+            _rowNodes[i].Reason.Visible = false;
         }
+        _explainPanel.Visible = false;
+        _explainLabel.Text = "";
         _extraHeader.Visible = false;
         _footer.Visible = false;
         ResetSize();
