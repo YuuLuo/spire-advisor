@@ -96,12 +96,26 @@ class ExplainerTests(unittest.TestCase):
         self.assertEqual(meta["source"], "defect_rules")
         self.assertTrue(meta["rule_agrees"])
         self.assertIn("一致", meta["summary"])
+        # Plan 1: Premise dashboard present & readable
+        self.assertIn("产冰", meta["premise"])
+        self.assertIn("集中", meta["premise"])
+        self.assertIn("牌厚", meta["premise"])
         self.assertTrue(acts_agree[0]["rule_top"])
         self.assertIn("升级", acts_agree[0]["reason"])
-        self.assertIn("冰球", acts_agree[0]["reason"])
+        self.assertIn("产冰", acts_agree[0]["reason"])
         self.assertTrue(0 < len(acts_agree[0]["reason_short"]) <= 18)
-        for bad in ("logit", "beta", "ablation"):
-            self.assertNotIn(bad, acts_agree[0]["reason"].lower())
+        # De-jargoned: no abstract letter tiers or ML terms
+        for bad in ("logit", "beta", "ablation", "A级", "S级", "B级", "C级", "D级"):
+            self.assertNotIn(bad.lower(), acts_agree[0]["reason"].lower())
+        # Plan 2: Thinking card detail present & structured
+        det = acts_agree[0]["detail"]
+        self.assertIsNotNone(det)
+        self.assertEqual(det["verdict_tone"], "agree")
+        self.assertIn("冰川", det["title"])
+        self.assertIn("产冰", det["premise"])
+        self.assertGreaterEqual(len(det["factors"]), 2)
+        self.assertTrue(all(0.0 < f["impact"] <= 1.0 for f in det["factors"]))
+        self.assertTrue(len(det["counter"]) > 10)
 
         # Test honest disagreement (AI picks Skip = row 2 while rules prefer Glacier+ = row 0)
         acts_dis = self._make_actions([(2, 0.72, 2.0), (0, 0.25, 0.9), (1, 0.03, -1.0)])
@@ -112,12 +126,62 @@ class ExplainerTests(unittest.TestCase):
         self.assertIn("冰川", meta_dis["summary"])
         self.assertIn("分歧", acts_dis[0]["reason"])
         self.assertIn("规则首选", acts_dis[1]["reason"])
+        self.assertEqual(acts_dis[0]["detail"]["verdict_tone"], "disagree")
+        self.assertEqual(acts_dis[1]["detail"]["verdict_tone"], "disagree")
+        self.assertIn("冰川", acts_dis[0]["detail"]["counter"])
 
         # English mode
         acts_en = self._make_actions([(0, 0.85, 3.0), (2, 0.10, 0.9), (1, 0.05, 0.2)])
         meta_en = self.explainer.explain(frame, acts_en, frame_char="DEFECT", lang="en")
         self.assertIn("agree", meta_en["summary"].lower())
+        self.assertIn("Frost", meta_en["premise"])
         self.assertIn("Frost", acts_en[0]["reason"])
+        self.assertIsNotNone(acts_en[0]["detail"])
+
+    def test_defect_entity_anchored_synergy_and_boss(self) -> None:
+        """Plan 4: Explanations explicitly name actual deck cards & Act boss."""
+        glacier_id = self.vocab.id("card", "GLACIER")
+        cold_snap_id = self.vocab.id("card", "COLD_SNAP")
+        defrag_id = self.vocab.id("card", "DEFRAGMENT")
+        turbo_id = self.vocab.id("card", "TURBO")
+        flak_id = self.vocab.id("card", "FLAK_CANNON")
+        strike_id = self.vocab.id("card", "STRIKE_DEFECT")
+        alt_skip = self.vocab.id("card_reward_alt", "SKIP")
+
+        cards = [
+            (int(S.Zone.DECK), 0, 2, glacier_id, 0),
+            (int(S.Zone.DECK), 1, 1, cold_snap_id, 0),
+            (int(S.Zone.DECK), 2, 1, turbo_id, 0),
+            (int(S.Zone.DECK), 3, 6, strike_id, 0),
+            (int(S.Zone.OFFER), 0, 1, defrag_id, 0),  # row 4
+            (int(S.Zone.OFFER), 1, 1, flak_id, 0),    # row 5
+        ]
+        options = [(int(S.OptionKind.CARD_REWARD_ALT), 0, alt_skip)]
+        raw = _pack_obs_frame(
+            vocab_hash=self.vocab.hash,
+            catalog_hash=self.catalog.hash,
+            kind=int(S.Kind.CARD_REWARD),
+            in_combat=False,
+            floor=6,
+            seats=[(0, self.defect_cid, 10)],
+            cards=cards,
+            options=options,
+            actions=[
+                (int(S.Verb.PICK_OFFER_CARD), 4, int(S.Table.CARDS)),
+                (int(S.Verb.PICK_OFFER_CARD), 5, int(S.Table.CARDS)),
+                (int(S.Verb.CHOOSE_OPTION), 0, int(S.Table.OPTIONS)),
+            ],
+        )
+        frame = parse_frame(raw)
+        acts = self._make_actions([(0, 0.70, 2.5), (1, 0.25, 1.4), (2, 0.05, 0.0)])
+        meta = self.explainer.explain(frame, acts, frame_char="DEFECT", lang="zh")
+        # Defragment should explicitly reference the player's Frost cards in deck ("冰川" / "寒流")
+        self.assertIn("冰川", acts[0]["reason"])
+        self.assertIn("冰川", acts[0]["detail"]["premise"])
+        # Flak Cannon should explicitly reference status maker "内核加速" in deck
+        self.assertIn("内核加速", acts[1]["reason"])
+        # Premise dashboard should show 3/4 Frost progress
+        self.assertIn("3/4", meta["premise"])
 
     def test_defect_map_bfs_fallback_and_hp_thresholds(self) -> None:
         """Map explanation works even without Table.ROUTE via BFS fallback."""
@@ -185,8 +249,13 @@ class ExplainerTests(unittest.TestCase):
         meta = self.explainer.explain(frame, acts, frame_char="DEFECT", lang="zh")
         self.assertEqual(meta["source"], "defect_rules")
         self.assertTrue(meta["rule_agrees"])
+        self.assertIn("87%", meta["premise"])
+        self.assertIn("精英安全线", meta["premise"])
         self.assertIn("87%", acts[0]["reason"])
         self.assertIn("精英", acts[0]["reason"])
+        self.assertIsNotNone(acts[0]["detail"])
+        self.assertGreaterEqual(len(acts[0]["detail"]["factors"]), 1)
+        self.assertIn("精英", acts[0]["detail"]["counter"])
 
     def test_non_defect_generic_and_ux_guard(self) -> None:
         glacier_id = self.vocab.id("card", "GLACIER")
@@ -207,7 +276,10 @@ class ExplainerTests(unittest.TestCase):
         meta = self.explainer.explain(frame, acts, frame_char="SILENT", lang="zh")
         self.assertEqual(meta["source"], "generic")
         self.assertIsNone(meta["rule_agrees"])
-        self.assertIn("已升级", acts[0]["reason"])
+        self.assertIn("牌厚", meta["premise"])
+        self.assertIn("升级", acts[0]["reason"])
+        self.assertIsNotNone(acts[0]["detail"])
+        self.assertEqual(acts[0]["detail"]["verdict_tone"], "neutral")
 
         # UXGuard poison lethal overrides cleanly
         c_raw = _pack_obs_frame(

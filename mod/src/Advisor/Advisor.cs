@@ -1414,12 +1414,13 @@ public sealed class AdvisorLoop : IDisposable
         if (_cfg.ShowExplanations && reply["explain"] is JsonObject expObj)
         {
             string? summary = (string?)expObj["summary"];
+            string? premise = (string?)expObj["premise"];
             bool? agrees = expObj["rule_agrees"] is JsonValue av && av.TryGetValue(out bool ab) ? ab : null;
-            _hud.SetExplainBanner(summary, agrees);
+            _hud.SetExplainBanner(summary, agrees, premise);
         }
         else
         {
-            _hud.SetExplainBanner(null, null);
+            _hud.SetExplainBanner(null, null, null);
         }
         JsonArray acts = (JsonArray)reply["actions"]!;
         // Collapse identical actions (e.g. duplicate cards in hand) while STRICTLY preserving the server's
@@ -1436,18 +1437,20 @@ public sealed class AdvisorLoop : IDisposable
             string reason = (string?)a["reason"] ?? "";
             string reasonShort = (string?)a["reason_short"] ?? "";
             bool ruleTop = a["rule_top"]?.GetValue<bool>() == true;
+            ExplainDetail? detail = _cfg.ShowExplanations && !banned ? ParseDetail(a["detail"] as JsonObject) : null;
             int k = merged.FindIndex(m => m.row.Text == text && m.row.Banned == banned && Math.Abs(m.row.DeltaLogit - delta) < 1e-5);
             if (k >= 0)
             {
                 HudRow r0 = merged[k].row;
                 r0.Prob += prob;
                 if (string.IsNullOrEmpty(r0.Reason) && !string.IsNullOrEmpty(reason)) r0.Reason = reason;
+                if (r0.Detail == null && detail != null) r0.Detail = detail;
                 r0.RuleTop |= ruleTop;
                 string rs0 = string.IsNullOrEmpty(merged[k].reasonShort) ? reasonShort : merged[k].reasonShort;
                 merged[k] = (r0, merged[k].count + 1, merged[k].first, merged[k].firstOrder, rs0);
                 continue;
             }
-            merged.Add((new HudRow { Text = text, Prob = prob, DeltaLogit = delta, Banned = banned, Reason = reason, RuleTop = ruleTop }, 1, row, i, reasonShort));
+            merged.Add((new HudRow { Text = text, Prob = prob, DeltaLogit = delta, Banned = banned, Reason = reason, RuleTop = ruleTop, Detail = detail }, 1, row, i, reasonShort));
         }
         merged.Sort((x, y) =>
             x.row.Banned != y.row.Banned ? x.row.Banned.CompareTo(y.row.Banned) :
@@ -1463,7 +1466,12 @@ public sealed class AdvisorLoop : IDisposable
                 h.Text += Labels.Chinese ? $"（同牌{merged[i].count}张）" : $" ({merged[i].count} copies)";
             }
             h.Best = i == 0 && _shownState == ScanState.Ask;
-            if (!_cfg.ShowExplanations || (!h.RuleTop && rows.Count >= maxReasonRows))
+            if (!_cfg.ShowExplanations)
+            {
+                h.Reason = null;
+                h.Detail = null;
+            }
+            else if (!h.RuleTop && rows.Count >= maxReasonRows)
             {
                 h.Reason = null;
             }
@@ -1476,6 +1484,7 @@ public sealed class AdvisorLoop : IDisposable
                      && _shownActions[first].Verb is Verb.EndTurn or Verb.UsePotion)
             {
                 h.Reason = null;
+                h.Detail = null;
                 extra.Add(h);
             }
         }
@@ -1531,6 +1540,54 @@ public sealed class AdvisorLoop : IDisposable
     }
 
     private static double? Num(JsonNode? n) => n == null || n.GetValueKind() == System.Text.Json.JsonValueKind.Null ? null : (double)n;
+
+    private static ExplainDetail? ParseDetail(JsonObject? obj)
+    {
+        if (obj == null)
+        {
+            return null;
+        }
+        string title = (string?)obj["title"] ?? "";
+        string premise = (string?)obj["premise"] ?? "";
+        string counter = (string?)obj["counter"] ?? "";
+        if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(premise))
+        {
+            return null;
+        }
+        ExplainDetail d = new ExplainDetail
+        {
+            Title = title,
+            Verdict = (string?)obj["verdict"] ?? "",
+            VerdictTone = (string?)obj["verdict_tone"] ?? "neutral",
+            Premise = premise,
+            CompareLabel = (string?)obj["compare_label"] ?? "",
+            Counter = counter,
+        };
+        if (obj["factors"] is JsonArray farr)
+        {
+            foreach (JsonNode? fn in farr)
+            {
+                if (fn is not JsonObject fo)
+                {
+                    continue;
+                }
+                string fl = (string?)fo["label"] ?? "";
+                if (string.IsNullOrEmpty(fl))
+                {
+                    continue;
+                }
+                double imp = Num(fo["impact"]) ?? 0.3;
+                d.Factors.Add(new ExplainFactor
+                {
+                    Label = fl,
+                    Impact = (float)Math.Clamp(imp, 0.0, 1.0),
+                    Strength = (string?)fo["strength"] ?? "",
+                    Positive = fo["positive"]?.GetValue<bool>() != false,
+                });
+            }
+        }
+        return d;
+    }
 
     private static string ContextLine(Decision d, ScanResult r)
     {
