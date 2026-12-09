@@ -73,6 +73,8 @@ from .schema import (
     CostFlag,
     CreatureCol,
     CreatureKind,
+    FoeCol,
+    FoeFlag,
     G,
     HandFlag,
     IntentCol,
@@ -80,10 +82,12 @@ from .schema import (
     PotionCol,
     PotionFlag,
     PowerCol,
+    PubFoePassiveCol,
     RelicCol,
     RelicFlag,
     SeatCol,
     TurnCol,
+    TurnFlag,
     VarCol,
     VarFlag,
     Zone,
@@ -104,6 +108,10 @@ FOOL_CONTROL_V1_CR_HIDDEN = 48
 
 FOOL_CONTROL_V1_GLOB_DIM = 28
 FOOL_CONTROL_V1_GLOB_HIDDEN = 64
+
+# [CALC6R5_FOOL_CONTROL_V2] Direct zero-init V2 net-cost / energy-refund / YahPowerArmed residual channels
+FOOL_CONTROL_V2_HAND_DIM = 8
+FOOL_CONTROL_V2_GLOB_DIM = 6
 
 _FC_SINK = 256  # power-of-2 spread sink on CUDA (eliminates atomic contention on non-matching rows)
 
@@ -300,9 +308,12 @@ class FoolControlV1Module(nn.Module):
         d_model: int,
         catalog: Catalog | None = None,
         init_std: float = 0.02,
+        *,
+        v2: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
+        self.v2 = bool(v2)
         self._n_card_rows = layout.regions["card"][1]
         vocab = None if catalog is None else catalog.vocab
 
@@ -319,6 +330,11 @@ class FoolControlV1Module(nn.Module):
         self._id_c_coda = _lookup_id(vocab, "card", "CODA")
         self._id_c_epic_ret = _lookup_id(vocab, "card", "EPIC_RETRIEVAL")
         self._id_c_heavy_shot = _lookup_id(vocab, "card", "HEAVY_SHOT")
+        # [CALC6R5_FOOL_CONTROL_V2] Energy-refund & discard-return card IDs
+        self._id_c_bow_smack = _lookup_id(vocab, "card", "BOW_SMACK")
+        self._id_c_joy = _lookup_id(vocab, "card", "JOY")
+        self._id_c_encore = _lookup_id(vocab, "card", "ENCORE")
+        self._id_c_whistling_arrows = _lookup_id(vocab, "card", "WHISTLING_ARROWS")
 
         # Power IDs (existing + 11 omitted Fool powers + boss hazards)
         self._id_pw_aim = _lookup_id(vocab, "power", "AIM_POWER")
@@ -337,6 +353,9 @@ class FoolControlV1Module(nn.Module):
         self._id_pw_mythic_form = _lookup_id(vocab, "power", "MYTHIC_FORM_POWER")
         self._id_pw_ennui = _lookup_id(vocab, "power", "ENNUI_POWER")
         self._id_pw_retain_hand = _lookup_id(vocab, "power", "RETAIN_HAND_POWER")
+        # [CALC6R5_FOOL_CONTROL_V2] YahPower & CompostPower IDs
+        self._id_pw_yah = _lookup_id(vocab, "power", "YAH_POWER")
+        self._id_pw_compost = _lookup_id(vocab, "power", "COMPOST_POWER")
 
         self._id_pw_steam = _lookup_id(vocab, "power", "STEAM_ERUPTION_POWER")
         self._id_pw_intangible = _lookup_id(vocab, "power", "INTANGIBLE_POWER")
@@ -432,8 +451,23 @@ class FoolControlV1Module(nn.Module):
             self._t_edmg = layout.slot(Ent.TURN, TurnCol.END_DMG)
             self._t_eblk = layout.slot(Ent.TURN, TurnCol.END_BLOCK)
             self._t_loss_now = layout.slot(Ent.TURN, TurnCol.HP_LOSS_NOW)
+            self._t_flags = layout.slot(Ent.TURN, TurnCol.FLAGS)
         else:
-            self._t_inc = self._t_edmg = self._t_eblk = self._t_loss_now = 0
+            self._t_inc = self._t_edmg = self._t_eblk = self._t_loss_now = self._t_flags = 0
+
+        # [MECH_BUGFIX_1204] FOE kill-dislodge + PUB_FOE_PASSIVE STUCK_ARROWS
+        self._has_foe = Ent.FOE in layout.specs
+        if self._has_foe:
+            self._f_to_kill = layout.slot(Ent.FOE, FoeCol.TO_KILL)
+            self._f_flags = layout.slot(Ent.FOE, FoeCol.FLAGS)
+        else:
+            self._f_to_kill = self._f_flags = 0
+
+        self._has_pub_foe = bool(getattr(layout, "public_inputs_v2", False))
+        if self._has_pub_foe:
+            self._pf_stuck = layout.slot(Ent.PUB_FOE_PASSIVE, PubFoePassiveCol.STUCK_ARROWS)
+        else:
+            self._pf_stuck = 0
 
         # Branch 1: Zone.HAND (28 -> 64 -> d_model) = 26,432 params at d=384
         self.hand_ln = nn.LayerNorm(FOOL_CONTROL_V1_HAND_DIM, elementwise_affine=False)
@@ -456,22 +490,40 @@ class FoolControlV1Module(nn.Module):
         self.glob_in_out = nn.Linear(FOOL_CONTROL_V1_GLOB_HIDDEN, d_model, bias=False)
         self.glob_post_out = nn.Linear(FOOL_CONTROL_V1_GLOB_HIDDEN, d_model, bias=False)
 
+        # [CALC6R5_FOOL_CONTROL_V2] Direct zero-init V2 linear residual projections
+        # (preserves V1 LayerNorm & masks untouched -> exact 0.0 Step-0 diff + 1.0x Step-1 grads)
+        if self.v2:
+            self.hand_v2_out: nn.Linear | None = nn.Linear(FOOL_CONTROL_V2_HAND_DIM, d_model, bias=False)
+            self.glob_v2_in_out: nn.Linear | None = nn.Linear(FOOL_CONTROL_V2_GLOB_DIM, d_model, bias=False)
+            self.glob_v2_post_out: nn.Linear | None = nn.Linear(FOOL_CONTROL_V2_GLOB_DIM, d_model, bias=False)
+        else:
+            self.hand_v2_out = None
+            self.glob_v2_in_out = None
+            self.glob_v2_post_out = None
+
         self.reset_deterministic(init_std)
 
     @property
     def zero_init_param_names(self) -> tuple[str, ...]:
         """Exact output projection parameter names (relative to this module) initialized to zero."""
-        return (
+        base = (
             "hand_out.weight",
             "choice_out.weight",
             "cr_out.weight",
             "glob_in_out.weight",
             "glob_post_out.weight",
         )
+        if self.v2:
+            return base + (
+                "hand_v2_out.weight",
+                "glob_v2_in_out.weight",
+                "glob_v2_post_out.weight",
+            )
+        return base
 
     @torch.no_grad()
     def reset_deterministic(self, init_std: float) -> None:
-        """Deterministic initialization independent of global RNG; all 5 output weights start at exact 0.0."""
+        """Deterministic initialization independent of global RNG; all output weights start at exact 0.0."""
         g = torch.Generator().manual_seed(FOOL_CONTROL_V1_INIT_SEED)
         for lin in (self.hand_in, self.choice_in, self.cr_in, self.glob_in):
             lin.weight.copy_(torch.empty(lin.weight.shape).normal_(0.0, init_std, generator=g))
@@ -481,6 +533,12 @@ class FoolControlV1Module(nn.Module):
         self.cr_out.weight.zero_()
         self.glob_in_out.weight.zero_()
         self.glob_post_out.weight.zero_()
+        if self.hand_v2_out is not None:
+            self.hand_v2_out.weight.zero_()
+        if self.glob_v2_in_out is not None:
+            self.glob_v2_in_out.weight.zero_()
+        if self.glob_v2_post_out is not None:
+            self.glob_v2_post_out.weight.zero_()
 
     def extract_features(
         self,
@@ -668,20 +726,23 @@ class FoolControlV1Module(nn.Module):
                         ),
                         torch.where(is_turn, raw[:, self._t_eblk].float().clamp_min(0.0), 0.0),
                         torch.where(is_turn, raw[:, self._t_loss_now].float().clamp_min(0.0), 0.0),
+                        (is_turn & ((raw[:, self._t_flags].long() & int(TurnFlag.YAH_POWER_ARMED)) != 0)).float(),
                     ],
                     dim=1,
                 )
-                turn_b = torch.zeros((B + sink_b, 4), device=dev, dtype=torch.float32).index_add(
+                turn_b = torch.zeros((B + sink_b, 5), device=dev, dtype=torch.float32).index_add(
                     0, torch.where(is_turn, rel0_b, sink_b_rows), turn_vals
                 )[:B]
                 has_turn_b = turn_b[:, 0] > 0.5
                 inc_dmg_b = torch.where(has_turn_b, turn_b[:, 1], intent_inc_b)
                 eff_cur_blk_b = torch.where(has_turn_b, seat_blk_b + turn_b[:, 2], seat_blk_b)
                 full_blocked_b = torch.where(has_turn_b, turn_b[:, 3] <= 0.0, eff_cur_blk_b >= inc_dmg_b)
+                yah_armed_b = has_turn_b & (turn_b[:, 4] > 0.5)
             else:
                 inc_dmg_b = intent_inc_b
                 eff_cur_blk_b = seat_blk_b
                 full_blocked_b = eff_cur_blk_b >= inc_dmg_b
+                yah_armed_b = torch.zeros(B, device=dev, dtype=torch.bool)
 
             # ---- 5. Powers (Acting player 18 cols + Enemy per-creature 5 cols + WP/Impaled amin) ----
             is_pow = (types == int(Ent.POWER)) & rel0_ok
@@ -715,10 +776,12 @@ class FoolControlV1Module(nn.Module):
                     _pw_eq(self._id_pw_ringing).float(),                                   # 15: Ringing active
                     torch.where(_pw_eq(self._id_pw_disint), pw_amt_pos, 0.0),              # 16: Disintegration
                     torch.where(_pw_eq(self._id_pw_chains), pw_amt_pos, 0.0),              # 17: ChainsOfBinding
+                    torch.where(_pw_eq(self._id_pw_yah), pw_amt_pos, 0.0),                 # 18: YahPower
+                    torch.where(_pw_eq(self._id_pw_compost), pw_amt_pos, 0.0),             # 19: CompostPower
                 ],
                 dim=1,
             ) * pw_p_f.unsqueeze(1)
-            pw_p_b = torch.zeros((B + sink_b, 18), device=dev, dtype=torch.float32).index_add(
+            pw_p_b = torch.zeros((B + sink_b, 20), device=dev, dtype=torch.float32).index_add(
                 0, torch.where(pw_on_p, rel0_b, sink_b_rows), pw_p_vals
             )[:B]
             aim_b = pw_p_b[:, 0]
@@ -730,6 +793,8 @@ class FoolControlV1Module(nn.Module):
             ringing_active_b = (pw_p_b[:, 15] > 0.5).float()
             disint_amt_b = pw_p_b[:, 16]
             chains_amt_b = pw_p_b[:, 17]
+            yah_amt_b = pw_p_b[:, 18]
+            compost_amt_b = pw_p_b[:, 19]
 
             imp_applier_ok = (~rel1_ok) | (tok_role[rel1_tok] == 1)
             is_imp_pw = pw_on_e & _pw_eq(self._id_pw_impaled) & imp_applier_ok
@@ -881,28 +946,131 @@ class FoolControlV1Module(nn.Module):
                 0.0,
             )
 
-            e_agg_vals = torch.stack(
-                [
-                    is_enemy_active.float(),
-                    cr_intang.float(),
-                    cr_is_impaled.float(),
-                    cr_imp_hit1.float(),
-                    cr_wp_is1.float(),
-                    cr_enrage.float(),
-                    cr_about_to_blow.float(),
-                ],
-                dim=1,
-            )
-            e_agg_b = torch.zeros((B + sink_b, 7), device=dev, dtype=torch.float32).index_add(
-                0, torch.where(is_enemy_active, b_tok, sink_b_rows), e_agg_vals
-            )[:B]
-            n_alive_enemies_b = e_agg_b[:, 0]
-            all_enemies_intangible_b = (n_alive_enemies_b > 0.5) & (e_agg_b[:, 1] >= n_alive_enemies_b - 0.5)
-            n_impaled_b = e_agg_b[:, 2]
-            any_impaled_hit1_b = e_agg_b[:, 3] > 0.5
-            aeonglass_wp_is1_b = e_agg_b[:, 4] > 0.5
-            any_enemy_enrage_b = e_agg_b[:, 5] > 0.5
-            any_about_to_blow_b = e_agg_b[:, 6] > 0.5
+            if self.v2:
+                if self._has_foe:
+                    is_foe = (types == int(Ent.FOE)) & rel0_ok & (tok_role[rel0_tok] == 2)
+                    f_fl = raw[:, self._f_flags].long()
+                    f_tk = raw[:, self._f_to_kill].float()
+                    f_vals = torch.stack(
+                        [
+                            is_foe.float(),
+                            torch.where(is_foe & (f_tk > 0.0), f_tk, 0.0),
+                            (is_foe & ((f_fl & int(FoeFlag.KILL)) != 0)).float(),
+                            (is_foe & ((f_fl & (int(FoeFlag.UNHITTABLE) | int(FoeFlag.HP_HIDDEN))) != 0)).float(),
+                        ],
+                        dim=1,
+                    )
+                    cr_foe_tok = torch.zeros((BT + 1 + sink_bt, 4), device=dev, dtype=torch.float32).index_add(
+                        0, torch.where(is_foe, rel0_tok, sink_bt_rows), f_vals
+                    )[:BT]
+                    cr_foe_row = cr_foe_tok[tok_idx_clamped]
+                    cr_foe_has = cr_foe_row[:, 0] > 0.5
+                    cr_foe_tokill = cr_foe_row[:, 1]
+                    cr_foe_kill = is_enemy_active & (cr_foe_row[:, 2] > 0.5)
+                    cr_foe_unhittable = cr_foe_row[:, 3] > 0.5
+                else:
+                    cr_foe_has = torch.zeros(M, device=dev, dtype=torch.bool)
+                    cr_foe_tokill = torch.zeros(M, device=dev, dtype=torch.float32)
+                    cr_foe_kill = torch.zeros(M, device=dev, dtype=torch.bool)
+                    cr_foe_unhittable = torch.zeros(M, device=dev, dtype=torch.bool)
+
+                if self._has_pub_foe:
+                    is_pfoe = (types == int(Ent.PUB_FOE_PASSIVE)) & rel0_ok & (tok_role[rel0_tok] == 2)
+                    pf_stuck_tok = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.float32).index_add(
+                        0,
+                        torch.where(is_pfoe, rel0_tok, sink_bt_rows),
+                        torch.where(is_pfoe, raw[:, self._pf_stuck].float().clamp_min(0.0), 0.0),
+                    )[:BT]
+                    cr_pf_stuck = pf_stuck_tok[tok_idx_clamped]
+                else:
+                    cr_pf_stuck = torch.zeros(M, device=dev, dtype=torch.float32)
+
+                cr_has_stuck = cr_is_impaled | (is_enemy_active & (cr_pf_stuck > 0.5))
+                cr_eff_hp = torch.where(
+                    cr_foe_has & (cr_foe_tokill > 0.0),
+                    cr_foe_tokill,
+                    cr_hp.clamp_min(0.0) + cr_blk,
+                )
+                cr_imp_can_die = (
+                    cr_has_stuck
+                    & (~cr_about_to_blow)
+                    & (cr_hp > 0.0)
+                    & (~cr_foe_unhittable)
+                    & (cr_eff_hp > 0.0)
+                )
+                cr_imp_foe_kill = cr_imp_can_die & cr_foe_kill
+                cr_imp_req_dmg = torch.where(
+                    cr_intang,
+                    torch.where(cr_eff_hp <= 1.0, 1.0, 1e9),
+                    cr_eff_hp,
+                )
+
+                e_agg_vals = torch.stack(
+                    [
+                        is_enemy_active.float(),
+                        cr_intang.float(),
+                        cr_is_impaled.float(),
+                        cr_imp_hit1.float(),
+                        cr_wp_is1.float(),
+                        cr_enrage.float(),
+                        cr_about_to_blow.float(),
+                        cr_imp_foe_kill.float(),
+                        cr_has_stuck.float(),
+                        cr_foe_kill.float(),
+                    ],
+                    dim=1,
+                )
+                e_agg_b = torch.zeros((B + sink_b, 10), device=dev, dtype=torch.float32).index_add(
+                    0, torch.where(is_enemy_active, b_tok, sink_b_rows), e_agg_vals
+                )[:B]
+                n_alive_enemies_b = e_agg_b[:, 0]
+                all_enemies_intangible_b = (n_alive_enemies_b > 0.5) & (e_agg_b[:, 1] >= n_alive_enemies_b - 0.5)
+                n_impaled_b = e_agg_b[:, 2]
+                any_impaled_hit1_b = e_agg_b[:, 3] > 0.5
+                aeonglass_wp_is1_b = e_agg_b[:, 4] > 0.5
+                any_enemy_enrage_b = e_agg_b[:, 5] > 0.5
+                any_about_to_blow_b = e_agg_b[:, 6] > 0.5
+                any_impaled_foe_kill_b = e_agg_b[:, 7] > 0.5
+                any_has_stuck_b = e_agg_b[:, 8] > 0.5
+                any_foe_killable_b = e_agg_b[:, 9] > 0.5
+
+                min_imp_req_dmg_b = torch.full((B + sink_b,), 1e9, device=dev, dtype=torch.float32).scatter_reduce(
+                    0,
+                    torch.where(cr_imp_can_die, b_tok, sink_b_rows),
+                    torch.where(cr_imp_can_die, cr_imp_req_dmg, 1e9),
+                    reduce="amin",
+                    include_self=True,
+                )[:B]
+                min_imp_hit_b = torch.full((B + sink_b,), 999.0, device=dev, dtype=torch.float32).scatter_reduce(
+                    0,
+                    torch.where(cr_is_impaled, b_tok, sink_b_rows),
+                    torch.where(cr_is_impaled, cr_imp_hit, 999.0),
+                    reduce="amin",
+                    include_self=True,
+                )[:B]
+            else:
+                e_agg_vals = torch.stack(
+                    [
+                        is_enemy_active.float(),
+                        cr_intang.float(),
+                        cr_is_impaled.float(),
+                        cr_imp_hit1.float(),
+                        cr_wp_is1.float(),
+                        cr_enrage.float(),
+                        cr_about_to_blow.float(),
+                    ],
+                    dim=1,
+                )
+                e_agg_b = torch.zeros((B + sink_b, 7), device=dev, dtype=torch.float32).index_add(
+                    0, torch.where(is_enemy_active, b_tok, sink_b_rows), e_agg_vals
+                )[:B]
+                n_alive_enemies_b = e_agg_b[:, 0]
+                all_enemies_intangible_b = (n_alive_enemies_b > 0.5) & (e_agg_b[:, 1] >= n_alive_enemies_b - 0.5)
+                n_impaled_b = e_agg_b[:, 2]
+                any_impaled_hit1_b = e_agg_b[:, 3] > 0.5
+                aeonglass_wp_is1_b = e_agg_b[:, 4] > 0.5
+                any_enemy_enrage_b = e_agg_b[:, 5] > 0.5
+                any_about_to_blow_b = e_agg_b[:, 6] > 0.5
 
             steam_max_b = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).scatter_reduce(
                 0,
@@ -1049,18 +1217,51 @@ class FoolControlV1Module(nn.Module):
             any_dead_shoot_hand_b = h_b[:, 18] > 0.5
             any_shoot_seen_b = h_b[:, 19] > 0.5
 
-            max_hand_atk_dmg_b = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).scatter_reduce(
-                0,
-                torch.where(c_can_play & c_is_atk, b_tok, sink_b_rows),
-                torch.where(c_can_play & c_is_atk, c_eff_dmg, 0.0),
-                reduce="amax",
-                include_self=True,
-            )[:B]
+            if self.v2:
+                c_live_atk = c_can_play & c_is_atk & (~(c_is_shoot & arr_eq0_tok))
+                c_play_epic = c_can_play & c_is_epic_ret
+                atk_max_vals = torch.stack(
+                    [
+                        torch.where(c_can_play & c_is_atk, c_eff_dmg, 0.0),
+                        torch.where(c_live_atk, c_hits, 0.0),
+                        torch.where(c_live_atk, c_eff_dmg, 0.0),
+                        torch.where(c_play_epic, c_eff_dmg, 0.0),
+                    ],
+                    dim=1,
+                )
+                atk_max_b = torch.zeros((B + sink_b, 4), device=dev, dtype=torch.float32).scatter_reduce(
+                    0,
+                    torch.where(c_can_play & c_is_atk, b_tok, sink_b_rows).unsqueeze(1).expand(-1, 4),
+                    atk_max_vals,
+                    reduce="amax",
+                    include_self=True,
+                )[:B]
+                max_hand_atk_dmg_b = atk_max_b[:, 0]
+                max_live_atk_hits_b = atk_max_b[:, 1]
+                max_live_atk_dmg_b = atk_max_b[:, 2]
+                epic_max_dmg_b = atk_max_b[:, 3]
 
-            has_arrow_sys_b = (seat_arr_slots_b > 0.5) | (arr_total_tok_b > 0.5) | any_shoot_seen_b
-            can_dislodge_now_b = (n_impaled_b > 0.5) & (
-                hand_has_dislodge_b | (any_impaled_hit1_b & hand_has_live_atk_b)
-            )
+                has_arrow_sys_b = (seat_arr_slots_b > 0.5) | (arr_total_tok_b > 0.5) | any_shoot_seen_b
+                can_dislodge_now_b = ((n_impaled_b > 0.5) | any_has_stuck_b) & (
+                    hand_has_dislodge_b
+                    | (any_impaled_hit1_b & hand_has_live_atk_b)
+                    | (hand_has_live_atk_b & (max_live_atk_hits_b >= min_imp_hit_b.clamp_min(1.0)))
+                    | any_impaled_foe_kill_b
+                    | (hand_has_live_atk_b & (max_live_atk_dmg_b > 0.0) & (max_live_atk_dmg_b >= min_imp_req_dmg_b))
+                )
+            else:
+                max_hand_atk_dmg_b = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).scatter_reduce(
+                    0,
+                    torch.where(c_can_play & c_is_atk, b_tok, sink_b_rows),
+                    torch.where(c_can_play & c_is_atk, c_eff_dmg, 0.0),
+                    reduce="amax",
+                    include_self=True,
+                )[:B]
+
+                has_arrow_sys_b = (seat_arr_slots_b > 0.5) | (arr_total_tok_b > 0.5) | any_shoot_seen_b
+                can_dislodge_now_b = (n_impaled_b > 0.5) & (
+                    hand_has_dislodge_b | (any_impaled_hit1_b & hand_has_live_atk_b)
+                )
 
             # ---- 10. Branch 1: Zone.HAND (28 dims) -> (BT, 28) & (BT,) ----
             c_dead_imp_whiff = c_is_imp_whiff & c_can_play & (n_impaled_tok < 0.5)
@@ -1120,7 +1321,14 @@ class FoolControlV1Module(nn.Module):
                 (vambrace_active_b[b_tok] & c_gains_blk).float() * torch.where(c_is_2x_blk, 2.0, 1.0)
             )
             c_encore_lock = encore_rem_is1_b[b_tok] & c_can_play
-            c_epic_hit1 = c_is_epic_ret & any_impaled_hit1_b[b_tok]
+            if self.v2:
+                c_epic_hit1 = c_is_epic_ret & (
+                    any_impaled_hit1_b[b_tok]
+                    | any_impaled_foe_kill_b[b_tok]
+                    | ((c_eff_dmg > 0.0) & (c_eff_dmg >= min_imp_req_dmg_b[b_tok]))
+                )
+            else:
+                c_epic_hit1 = c_is_epic_ret & any_impaled_hit1_b[b_tok]
             c_enrage_low_skill = (
                 c_is_skill & any_enemy_enrage_b[b_tok] & (c_ecost > 0.0) & (inc_dmg_b[b_tok] <= 0.5)
             )
@@ -1166,7 +1374,17 @@ class FoolControlV1Module(nn.Module):
             ch_arr_ready = arr_ge1_tok | can_disl_tok
             ch_live_shoot = c_is_shoot & ch_arr_ready
             ch_dead_shoot = c_is_shoot & (~ch_arr_ready)
-            ch_dislodge = (c_is_dislodge_all | (c_is_epic_ret & any_impaled_hit1_b[b_tok])) & (n_impaled_tok > 0.5)
+            if self.v2:
+                ch_epic_ready = (
+                    any_impaled_hit1_b[b_tok]
+                    | any_impaled_foe_kill_b[b_tok]
+                    | ((c_eff_dmg > 0.0) & (c_eff_dmg >= min_imp_req_dmg_b[b_tok]))
+                )
+                ch_dislodge = (c_is_dislodge_all | (c_is_epic_ret & ch_epic_ready)) & (
+                    (n_impaled_tok > 0.5) | any_has_stuck_b[b_tok]
+                )
+            else:
+                ch_dislodge = (c_is_dislodge_all | (c_is_epic_ret & any_impaled_hit1_b[b_tok])) & (n_impaled_tok > 0.5)
             ch_blk_single = torch.where(c_blk_shown > c_blk_base + 0.5, c_blk_shown, c_blk_base + stretch_tok)
             ch_blk_mult = torch.where((c_is_chofirm & ch_arr_ready) | c_is_cholimbs, 2.0, 1.0)
             ch_eff_blk = torch.where(c_gains_blk, ch_blk_single * ch_blk_mult, 0.0)
@@ -1204,15 +1422,33 @@ class FoolControlV1Module(nn.Module):
             cr_steam_lethal = is_enemy_active & (cr_steam_eff > 0.0) & (
                 cr_steam_eff >= seat_hp_b[b_tok] + eff_cur_blk_b[b_tok]
             )
-            cr_imp_arrows = torch.where(
-                cr_is_impaled,
-                torch.where(
+            if self.v2:
+                cr_imp_arrows_fallback = torch.where(
                     n_impaled_tok <= 1.5,
                     torch.maximum(cr_imp_rows, arr_away_tok_b[b_tok]),
                     cr_imp_rows,
-                ),
-                0.0,
-            )
+                )
+                cr_imp_arrows = torch.where(
+                    cr_has_stuck,
+                    torch.where(cr_pf_stuck > 0.5, cr_pf_stuck, cr_imp_arrows_fallback),
+                    0.0,
+                )
+                cr_epic_kill = cr_imp_can_die & (
+                    cr_foe_kill
+                    | ((epic_max_dmg_b[b_tok] > 0.0) & (epic_max_dmg_b[b_tok] >= cr_imp_req_dmg))
+                )
+                cr_epic_target = (cr_imp_hit1 | cr_epic_kill) & hand_has_epic_ret_b[b_tok]
+            else:
+                cr_imp_arrows = torch.where(
+                    cr_is_impaled,
+                    torch.where(
+                        n_impaled_tok <= 1.5,
+                        torch.maximum(cr_imp_rows, arr_away_tok_b[b_tok]),
+                        cr_imp_rows,
+                    ),
+                    0.0,
+                )
+                cr_epic_target = cr_imp_hit1 & hand_has_epic_ret_b[b_tok]
             cr_m = torch.stack(
                 [
                     cr_about_to_blow.float(),                                   # 0
@@ -1223,7 +1459,7 @@ class FoolControlV1Module(nn.Module):
                     _symlog(cr_wp_amt),                                         # 5
                     cr_enrage.float(),                                          # 6
                     cr_imp_arrows * 0.5,                                        # 7
-                    (cr_imp_hit1 & hand_has_epic_ret_b[b_tok]).float(),         # 8
+                    cr_epic_target.float(),                                     # 8
                     (cr_is_impaled & (serrated_tok > 0.0)).float(),             # 9
                 ],
                 dim=1,
@@ -1270,9 +1506,85 @@ class FoolControlV1Module(nn.Module):
             glob_act_m = (is_glob_c & (glob_m.abs().sum(dim=1) > 0.0)).float()
 
             # ---- 14. Scatter all 4 branches cleanly onto (BT, F) & (BT,) ----
-            hand_feats = torch.zeros((BT + 1 + sink_bt, FOOL_CONTROL_V1_HAND_DIM), device=dev, dtype=torch.float32).index_add(
-                0, torch.where(c_in_hand, tok_dst, sink_bt_rows), hand_m
-            )[:BT].to(dtype)
+            if self.v2:
+                # [CALC6R5_FOOL_CONTROL_V2] 8 V2 Hand channels + 6 V2 Global channels
+                c_in_discard = is_card & in_combat_tok & (c_zone == int(Zone.DISCARD)) & (c_seat == act_seat_of_tok)
+                c_raw_id = raw[:, self._c_id].long().clamp(0, self._n_card_rows - 1)
+                c_is_whistling_disc = (
+                    c_in_discard & (c_raw_id == self._id_c_whistling_arrows) & (self._id_c_whistling_arrows > 0)
+                )
+                whistling_disc_b = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).index_add(
+                    0, torch.where(c_is_whistling_disc, b_tok, sink_b_rows), torch.where(c_is_whistling_disc, c_cnt, 0.0)
+                )[:B]
+                whistling_disc_tok = whistling_disc_b[b_tok]
+
+                c_is_bow_smack = (c_id == self._id_c_bow_smack) & (self._id_c_bow_smack > 0)
+                c_is_joy = (c_id == self._id_c_joy) & (self._id_c_joy > 0)
+                c_is_encore = (c_id == self._id_c_encore) & (self._id_c_encore > 0)
+                yah_armed_tok = yah_armed_b[b_tok]
+                yah_amt_tok = yah_amt_b[b_tok]
+                compost_amt_tok = compost_amt_b[b_tok]
+                any_foe_kill_tok = any_foe_killable_b[b_tok]
+
+                v2_bow_smack = c_can_play & c_is_bow_smack & (n_impaled_tok > 0.5)
+                v2_epic_ready = c_can_play & c_is_epic_ret & c_epic_hit1
+                v2_epic_arrows_est = torch.where(
+                    any_impaled_foe_kill_b[b_tok],
+                    arr_away_tok_b[b_tok].clamp_min(1.0),
+                    torch.ones_like(arr_away_tok_b[b_tok]),
+                )
+                v2_epic_gain = torch.where(v2_epic_ready, v2_epic_arrows_est * torch.where(c_upg, 4.0, 3.0), 0.0)
+                v2_joy_play = c_can_play & c_is_joy
+                v2_joy_gain = torch.where(v2_joy_play, torch.where(c_upg, 2.0, 1.0), 0.0)
+                v2_encore_play = c_can_play & c_is_encore
+                v2_encore_gain = torch.where(v2_encore_play, 1.0, 0.0)
+                v2_dislodge_yah = (
+                    c_can_play
+                    & (c_is_dislodge_all | v2_epic_ready)
+                    & ((n_impaled_tok > 0.5) | any_has_stuck_b[b_tok])
+                    & yah_armed_tok
+                )
+                v2_compost_kill = c_can_play & c_is_atk & (~(c_is_shoot & arr_eq0_tok)) & (compost_amt_tok > 0.0) & any_foe_kill_tok
+                v2_shoot_whistling = c_can_play & c_is_shoot & arr_ge1_tok & (whistling_disc_tok > 0.5)
+                v2_expected_refund = (
+                    v2_bow_smack.float()
+                    + v2_epic_gain
+                    + v2_joy_gain
+                    + v2_encore_gain
+                    + torch.where(v2_dislodge_yah, yah_amt_tok.clamp_min(1.0), 0.0)
+                    + torch.where(v2_compost_kill, compost_amt_tok, 0.0)
+                )
+                v2_net_cost = torch.where(
+                    c_can_play & (~c_is_x),
+                    ((c_ecost.clamp_min(0.0) - v2_expected_refund) / 3.0).clamp(-2.0, 2.0),
+                    0.0,
+                )
+                hand_v2_m = torch.stack(
+                    [
+                        v2_bow_smack.float(),       # 0
+                        _symlog(v2_epic_gain),      # 1
+                        v2_joy_play.float(),        # 2
+                        v2_encore_play.float(),     # 3
+                        v2_dislodge_yah.float(),    # 4
+                        v2_compost_kill.float(),    # 5
+                        v2_shoot_whistling.float(), # 6
+                        v2_net_cost,                # 7
+                    ],
+                    dim=1,
+                ) * c_in_hand.float().unsqueeze(1)
+                hand_refund_tot_b = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).index_add(
+                    0, torch.where(c_in_hand, b_tok, sink_b_rows), v2_expected_refund
+                )[:B]
+                hand_full_m = torch.cat([hand_m, hand_v2_m], dim=1)
+                hand_feats = torch.zeros(
+                    (BT + 1 + sink_bt, FOOL_CONTROL_V1_HAND_DIM + FOOL_CONTROL_V2_HAND_DIM), device=dev, dtype=torch.float32
+                ).index_add(
+                    0, torch.where(c_in_hand, tok_dst, sink_bt_rows), hand_full_m
+                )[:BT].to(dtype)
+            else:
+                hand_feats = torch.zeros((BT + 1 + sink_bt, FOOL_CONTROL_V1_HAND_DIM), device=dev, dtype=torch.float32).index_add(
+                    0, torch.where(c_in_hand, tok_dst, sink_bt_rows), hand_m
+                )[:BT].to(dtype)
             hand_mask = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.float32).index_add(
                 0, torch.where(c_in_hand, tok_dst, sink_bt_rows), hand_act_m
             )[:BT].to(dtype)
@@ -1291,9 +1603,29 @@ class FoolControlV1Module(nn.Module):
                 0, torch.where(is_enemy_active, tok_dst, sink_bt_rows), cr_act_m
             )[:BT].to(dtype)
 
-            glob_feats = torch.zeros((BT + 1 + sink_bt, FOOL_CONTROL_V1_GLOB_DIM), device=dev, dtype=torch.float32).index_add(
-                0, torch.where(is_glob_c, tok_dst, sink_bt_rows), glob_m
-            )[:BT].to(dtype)
+            if self.v2:
+                glob_v2_b = torch.stack(
+                    [
+                        yah_armed_b.float(),                                     # 0: TurnFlag.YAH_POWER_ARMED
+                        _symlog(yah_amt_b),                                      # 1: symlog(YahPower)
+                        ((compost_amt_b > 0.0) & any_foe_killable_b).float(),    # 2: Compost + killable foe
+                        (whistling_disc_b * 0.25).clamp(0.0, 1.0),               # 3: WhistlingArrows in Discard
+                        _symlog(hand_refund_tot_b),                              # 4: Total hand energy refund
+                        (yah_armed_b & can_dislodge_now_b).float(),              # 5: YahArmed & dislodge ready
+                    ],
+                    dim=1,
+                ) * in_combat_f.unsqueeze(1)
+                glob_v2_m = glob_v2_b[b_tok] * is_glob_c.float().unsqueeze(1)
+                glob_full_m = torch.cat([glob_m, glob_v2_m], dim=1)
+                glob_feats = torch.zeros(
+                    (BT + 1 + sink_bt, FOOL_CONTROL_V1_GLOB_DIM + FOOL_CONTROL_V2_GLOB_DIM), device=dev, dtype=torch.float32
+                ).index_add(
+                    0, torch.where(is_glob_c, tok_dst, sink_bt_rows), glob_full_m
+                )[:BT].to(dtype)
+            else:
+                glob_feats = torch.zeros((BT + 1 + sink_bt, FOOL_CONTROL_V1_GLOB_DIM), device=dev, dtype=torch.float32).index_add(
+                    0, torch.where(is_glob_c, tok_dst, sink_bt_rows), glob_m
+                )[:BT].to(dtype)
             glob_mask = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.float32).index_add(
                 0, torch.where(is_glob_c, tok_dst, sink_bt_rows), glob_act_m
             )[:BT].to(dtype)
@@ -1323,6 +1655,32 @@ class FoolControlV1Module(nn.Module):
             )
 
         out_dt = P_tok.dtype
+        if self.v2:
+            assert self.hand_v2_out is not None and self.glob_v2_in_out is not None and self.glob_v2_post_out is not None
+            hand_v1 = hand_f[:, :FOOL_CONTROL_V1_HAND_DIM]
+            hand_v2 = hand_f[:, FOOL_CONTROL_V1_HAND_DIM:]
+            glob_v1 = glob_f[:, :FOOL_CONTROL_V1_GLOB_DIM]
+            glob_v2 = glob_f[:, FOOL_CONTROL_V1_GLOB_DIM:]
+
+            h_hand = F.gelu(self.hand_in(self.hand_ln(hand_v1)), approximate="tanh")
+            d_hand = self.hand_out(h_hand).to(out_dt) * hand_m.to(out_dt).unsqueeze(-1)
+            d_hand_v2 = self.hand_v2_out(hand_v2).to(out_dt)
+
+            h_choice = F.gelu(self.choice_in(self.choice_ln(choice_f)), approximate="tanh")
+            d_choice = self.choice_out(h_choice).to(out_dt) * choice_m.to(out_dt).unsqueeze(-1)
+
+            h_cr = F.gelu(self.cr_in(self.cr_ln(cr_f)), approximate="tanh")
+            d_cr = self.cr_out(h_cr).to(out_dt) * cr_m.to(out_dt).unsqueeze(-1)
+
+            h_glob = F.gelu(self.glob_in(self.glob_ln(glob_v1)), approximate="tanh")
+            gm_dt = glob_m.to(out_dt).unsqueeze(-1)
+            d_glob_in = self.glob_in_out(h_glob).to(out_dt) * gm_dt
+            d_glob_post = self.glob_post_out(h_glob).to(out_dt) * gm_dt
+            d_glob_v2_in = self.glob_v2_in_out(glob_v2).to(out_dt)
+            d_glob_v2_post = self.glob_v2_post_out(glob_v2).to(out_dt)
+
+            return P_tok + d_hand + d_hand_v2 + d_choice + d_cr + d_glob_in + d_glob_v2_in, d_glob_post + d_glob_v2_post
+
         h_hand = F.gelu(self.hand_in(self.hand_ln(hand_f)), approximate="tanh")
         d_hand = self.hand_out(h_hand).to(out_dt) * hand_m.to(out_dt).unsqueeze(-1)
 

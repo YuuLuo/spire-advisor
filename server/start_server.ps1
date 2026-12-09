@@ -47,7 +47,7 @@ $repoDir = (Resolve-Path -LiteralPath (Join-Path $serverDir "..")).Path
 $serverPy = Join-Path $serverDir "advisor_server.py"
 $reqTxt = Join-Path $serverDir "requirements.txt"
 
-$verLabel = "v1.7.4 / STS2 v0.114.0"
+$verLabel = "v1.8.0 / STS2 v0.114.0"
 foreach ($candManifest in @(
     (Join-Path $repoDir "SpireAdvisor.json"),
     (Join-Path $repoDir "mod\SpireAdvisor\SpireAdvisor.json"),

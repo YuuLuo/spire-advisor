@@ -133,7 +133,7 @@ internal static class Program
             throw new Exception($"Competition allow check failed: problems={string.Join(" | ", okProblems)}");
         if (hit.Source != "mod:Modelib.SpireNet/adapter/SpireNetAdapter.dll")
             throw new Exception($"Unexpected source label: {hit.Source}");
-        if (hit.Adapter.Version != "1.6.2")
+        if (hit.Adapter.Version != "1.6.3")
             throw new Exception($"Unexpected adapter version: {hit.Adapter.Version}");
 
         // 1c. HIDDEN bit 10 (1024) must be refused

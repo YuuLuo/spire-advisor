@@ -610,3 +610,76 @@ def test_unknown_adapter_stops_cleanly_and_error_resilience(tmp_path: Path, capl
     assert status == "ok"
     assert payload["selection"].tier == "candidate_fallback"
     assert any("no SpireNet action mapped" in rec.message for rec in caplog.records)
+
+
+def test_runner_poison_lethal_probs_and_advise_no_game_leak(tmp_path: Path) -> None:
+    """Verify M-18: poison_lethal preserves 100% EndTurn prob, advise reuses stable key without leaking games."""
+    from unittest import mock
+    from modelib_client import Frame
+
+    vocab = Vocab.load(VOCAB_DIR / "vocab.json")
+    catalog = Catalog.load(VOCAB_DIR / "catalog.json", vocab)
+    mdir = tmp_path / "m"
+    mdir.mkdir()
+    ck = mdir / "SILENT-S35v3-v100-ema.pt"
+    _save_synthetic_ckpt(
+        ck, version=100, forecast=True, calc=True, route_summary=True,
+        known_draw_positions=False, structured_obs=False, public_inputs_v2=False,
+        vocab=vocab, catalog=catalog,
+    )
+    eng = runner.build_engine(vocab_dir=VOCAB_DIR, model_dirs=[mdir], device="cpu", wait_for_models=False)
+
+    silent_cid = vocab["character"].entries.index("SILENT")
+    strike_id = vocab["card"].entries.index("STRIKE_SILENT")
+    spob = _pack_obs_frame(
+        vocab_hash=vocab.hash, catalog_hash=catalog.hash, episode_id=1, step_id=1,
+        kind=int(S.Kind.COMBAT), in_combat=True, floor=4,
+        seats=[(0, silent_cid, 0)],
+        cards=[(int(S.Zone.HAND), 0, 1, strike_id, 0)],
+        creatures=[(0, 1, 60, 0), (-1, 1, 10, 20)],
+        map_nodes=1,
+        actions=[
+            (int(S.Verb.PLAY_CARD), 0, int(S.Table.CARDS), 0),
+            (int(S.Verb.END_TURN), 0, 0, 0),
+        ],
+        include_forecast=True, include_calc=True,
+    )
+    meta = {
+        "version": 1, "modelib_kind": "Combat", "spire_kind": "Combat", "reset_flags": 795,
+        "spire_to_modelib": [0, 1], "merged_choice_groups": {},
+    }
+    frame = Frame(
+        header={"decision": {"kind": "Combat"}, "candidates": [{"kind": "PlayCard"}, {"kind": "EndTurn"}]},
+        adapter_bytes=pack_envelope(spob, meta),
+    )
+
+    orig_fwd = eng.model.net.forward
+
+    def _force_play_card(batch):
+        out = orig_fwd(batch)
+        out["logits"] = out["logits"].clone()
+        out["logits"][0, 0] = 6.0
+        out["logits"][0, 1] = 0.0
+        raw_t = eng.model.raw_score_box[0].clone()
+        raw_flat = raw_t.view(1, -1)
+        raw_flat[0, 0] = 6.0
+        raw_flat[0, 1] = 0.0
+        eng.model.raw_score_box[0] = raw_t
+        return out
+
+    with mock.patch.object(eng.model.net, "forward", side_effect=_force_play_card):
+        status, payload = runner.evaluate_frame(eng, frame, req_id=1, game="advise-live", peek=True)
+    assert status == "ok"
+    assert payload["resp"]["ux_guard_event"] == "poison_lethal"
+    sel = payload["selection"]
+    assert sel.modelib_index == 1
+    assert sel.modelib_scores[1] == pytest.approx(1.0)
+    assert sel.modelib_scores[0] == pytest.approx(0.0)
+    cvals = payload["candidate_values"]
+    assert cvals[1]["prob"] == pytest.approx(1.0)
+    assert cvals[1]["delta_logit"] == pytest.approx(0.0)
+
+    # Advise loop reusing stable game key should keep engine.games bounded at 1
+    for i in range(5):
+        runner.evaluate_frame(eng, frame, req_id=10 + i, game="advise-live", peek=True)
+    assert list(eng.games.keys()) == ["advise-live"]

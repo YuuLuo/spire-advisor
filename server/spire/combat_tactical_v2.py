@@ -540,10 +540,13 @@ class CombatTacticalV2Module(nn.Module):
         catalog: Catalog | None,
         d_model: int,
         init_std: float = 0.02,
+        *,
+        bugfix_1204: bool = False,
     ) -> None:
         super().__init__()
         del init_std
         self.d_model = int(d_model)
+        self.bugfix_1204 = bool(bugfix_1204)
         self.n_card_rows = int(layout.regions["card"][1])
         self.n_potion_rows = int(layout.regions["potion"][1])
         self.n_relic_rows = int(layout.regions["relic"][1])
@@ -602,8 +605,12 @@ class CombatTacticalV2Module(nn.Module):
         self._id_r_paels_legion = _opt_id(v, "relic", "PAELS_LEGION")
         self._id_r_delicate_frond = _opt_id(v, "relic", "DELICATE_FROND")
         self._id_r_petrified_toad = _opt_id(v, "relic", "PETRIFIED_TOAD")
+        # [MECH_BUGFIX_1204] WHITE_BEAST_STATUE + TINY_MAILBOX
+        self._id_r_white_beast_statue = _opt_id(v, "relic", "WHITE_BEAST_STATUE")
+        self._id_r_tiny_mailbox = _opt_id(v, "relic", "TINY_MAILBOX")
         self._id_r_belt_buckle = _opt_id(v, "relic", "BELT_BUCKLE")
         self._id_r_reptile_trinket = _opt_id(v, "relic", "REPTILE_TRINKET")
+        self._id_p_attack_pot = _opt_id(v, "potion", "ATTACK_POTION")
 
         # Powers (player triggers/punishers/doublers + enemy mechanics + Dread)
         self._id_pw_afterimage = _opt_id(v, "power", "AFTERIMAGE_POWER")
@@ -868,7 +875,14 @@ class CombatTacticalV2Module(nn.Module):
                     (_rel_eq(self._id_r_pen_nib) & (r_cnt == 9)).float(),         # 4: Pen Nib armed (ctr==9)
                     _rel_eq(self._id_r_velvet_choker).float(),                    # 5: Velvet Choker
                     ((_rel_eq(self._id_r_vambrace) | _rel_eq(self._id_r_paels_legion)) & r_is_active).float(),  # 6: Blk doubler armed
-                    (_rel_eq(self._id_r_delicate_frond) | _rel_eq(self._id_r_petrified_toad)).float(),  # 7: Free refill relic
+                    (
+                        _rel_eq(self._id_r_delicate_frond)
+                        | _rel_eq(self._id_r_petrified_toad)
+                        | _rel_eq(self._id_r_white_beast_statue)
+                        | _rel_eq(self._id_r_tiny_mailbox)
+                    ).float()
+                    if self.bugfix_1204
+                    else (_rel_eq(self._id_r_delicate_frond) | _rel_eq(self._id_r_petrified_toad)).float(),  # 7: Free refill relic
                     _rel_eq(self._id_r_belt_buckle).float(),                      # 8: Belt Buckle
                     _rel_eq(self._id_r_reptile_trinket).float(),                  # 9: Reptile Trinket
                 ],
@@ -1197,7 +1211,8 @@ class CombatTacticalV2Module(nn.Module):
             hand_max_cost_skl_b = h_max_b[:, 3]
             hand_max_cost_atk_b = h_max_b[:, 4]
 
-            # Hand sums via index_add (10 cols)
+            # Hand sums via index_add (11 internal cols when bugfix_1204 else 10; output dims unchanged)
+            c_play_zero_atk = c_play_atk & (c_ecost_raw <= 0.0) & (~is_zero_eff_x)
             h_sum_vals = torch.stack(
                 [
                     c_play_atk.float(),                                     # 0: n_playable_atk
@@ -1210,10 +1225,11 @@ class CombatTacticalV2Module(nn.Module):
                     c_eot_dmg_row,                                          # 7: hand_eot_status_dmg
                     (c_playable & is_zero_eff_x).float(),                   # 8: n_playable_zero_eff_x
                     (c_playable & (~c_is_basic) & (c_eff_cost >= 1.0)).float(),  # 9: n_nonbasic_ge1_playable
+                    c_play_zero_atk.float(),                                # 10: n_playable_zero_cost_atk
                 ],
                 dim=1,
-            )  # (M, 10)
-            h_sum_b = torch.zeros((B + sink_b, 10), device=dev, dtype=torch.float32).index_add(
+            )  # (M, 11)
+            h_sum_b = torch.zeros((B + sink_b, 11), device=dev, dtype=torch.float32).index_add(
                 0, torch.where(c_hand, b_tok, sink_b_rows), h_sum_vals
             )[:B]
             n_play_atk_b = h_sum_b[:, 0]
@@ -1225,6 +1241,7 @@ class CombatTacticalV2Module(nn.Module):
             sum_play_costs_b = h_sum_b[:, 6]
             hand_eot_status_dmg_b = h_sum_b[:, 7]
             any_zero_eff_x_b = h_sum_b[:, 8] > 0.5
+            n_play_zero_atk_b = h_sum_b[:, 10]
 
             # 7e. Doubler / Armed-Waste Max-in-Hand
             is_max_blk_doubler = (
@@ -1364,11 +1381,24 @@ class CombatTacticalV2Module(nn.Module):
             )
             pot_saves_lethal = p_use & turn_lethal_min_b[b_tok] & (ps[:, _SP_IS_DEF_SAVE] > 0.5)
             pot_kills_atk = p_use & (pt_dmg_eff > 0.0) & (pt_dmg_eff >= min_atk_tokill_b[b_tok])
-            buff_pot_wasted = (
-                p_use
-                & (ps[:, _SP_IS_ATK_BUFF] > 0.5)
-                & ((n_play_atk_b[b_tok] < 0.5) | (seat_en_b[b_tok] <= 0.0))
-            )
+            if self.bugfix_1204:
+                has_playable_atk_now = (n_play_atk_b[b_tok] >= 0.5) & (
+                    (seat_en_b[b_tok] > 0.0) | (n_play_zero_atk_b[b_tok] >= 0.5)
+                )
+                is_attack_pot = (pt_id == self._id_p_attack_pot) & (self._id_p_attack_pot > 0)
+                pot_generates_free_atk = is_attack_pot & (seat_hand_b[b_tok] < 9.5)
+                buff_pot_wasted = (
+                    p_use
+                    & (ps[:, _SP_IS_ATK_BUFF] > 0.5)
+                    & (~has_playable_atk_now)
+                    & (~pot_generates_free_atk)
+                )
+            else:
+                buff_pot_wasted = (
+                    p_use
+                    & (ps[:, _SP_IS_ATK_BUFF] > 0.5)
+                    & ((n_play_atk_b[b_tok] < 0.5) | (seat_en_b[b_tok] <= 0.0))
+                )
             pot_poison_overkill = p_use & (ps[:, _SP_IS_POISON_DOOM] > 0.5) & all_foes_poison_lethal_b[b_tok]
             pot_free_refill = p_use & pot_free_refill_b[b_tok]
             pot_belt_buckle_last = p_use & owns_belt_buckle_b[b_tok] & (held_owned_pots_b[b_tok] <= 1.5)

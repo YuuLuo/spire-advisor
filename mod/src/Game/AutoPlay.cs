@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Events;
@@ -14,6 +15,7 @@ using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.Capstones;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
+using MegaCrit.Sts2.Core.Nodes.Screens.Dread;
 using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
@@ -36,6 +38,7 @@ public sealed class AutoPlay
 {
     public bool Enabled { get; set; }
     public bool AutoRestart { get; set; }
+    public string RestartGameMode { get; set; } = "AUTO";
     public string Character { get; set; } = "AUTO";
     public int Ascension { get; set; } = -1;
 
@@ -77,6 +80,8 @@ public sealed class AutoPlay
     private NMerchantInventory? _openedShopInventory;
     private string _lastRunCharacter = "";
     private int _lastRunAscension = -1;
+    private GameMode _lastRunGameMode = GameMode.None;
+    private bool _lastRunRotatingDread;
 
     // Hover-tooltip hygiene during auto-play (never hijacks OS mouse cursor)
     private bool _hasMousePos;
@@ -106,6 +111,7 @@ public sealed class AutoPlay
             _menuFailCount = 0;
             _menuBackoffUntilMs = 0;
         }
+        RestartGameMode = Config.NormalizeAutoplayGameMode(cfg.AutoplayGameMode);
         Character = string.IsNullOrWhiteSpace(cfg.AutoplayCharacter) ? "AUTO" : cfg.AutoplayCharacter.Trim().ToUpperInvariant();
         Ascension = Math.Clamp(cfg.AutoplayAscension, -1, 10);
         CombatCardMs = Math.Clamp(cfg.AutoplayDelayCombatCardMs, 50, 15000);
@@ -152,8 +158,8 @@ public sealed class AutoPlay
     {
         _lastTickMs = nowMs;
 
-        // Always remember the player's actual character & ascension even before F10 Auto-Play is turned on,
-        // so Auto-Restart ("AUTO" / -1) seamlessly continues the same character & ascension after game over.
+        // Always remember the player's actual mode, character, ascension & rotating Dread flag even before F10 Auto-Play
+        // is turned on, so Auto-Restart ("AUTO" / -1) seamlessly continues the same mode, character & ascension after game over.
         RunState? observedRun = RunManager.Instance.DebugOnlyGetState();
         if (observedRun != null && observedRun.Players.Count > 0)
         {
@@ -163,6 +169,11 @@ public sealed class AutoPlay
                 _lastRunCharacter = entry.ToUpperInvariant();
             }
             _lastRunAscension = Math.Clamp(observedRun.AscensionLevel, 0, 10);
+            if (observedRun.GameMode != GameMode.None)
+            {
+                _lastRunGameMode = observedRun.GameMode;
+            }
+            _lastRunRotatingDread = observedRun.Players[0].ExtraFields?.IsPlayingRotatingCharacter ?? false;
         }
 
         if (!Enabled)
@@ -828,17 +839,23 @@ public sealed class AutoPlay
             ? (!string.IsNullOrEmpty(_lastRunCharacter) ? _lastRunCharacter : null)
             : Character;
         int targetAscCfg = Ascension < 0 ? _lastRunAscension : Ascension;
+        bool wantDread = string.Equals(RestartGameMode, "DREAD", StringComparison.OrdinalIgnoreCase)
+            || (string.Equals(RestartGameMode, "AUTO", StringComparison.OrdinalIgnoreCase) && _lastRunGameMode == GameMode.Dread);
 
-        Log.Info($"autoplay: starting new solo run (char={targetChar ?? "KEEP_CURRENT"} asc={(targetAscCfg >= 0 ? "A" + targetAscCfg : "KEEP_CURRENT")})");
+        Log.Info($"autoplay: starting new solo run (mode={(wantDread ? "Dread" : "Standard")} char={targetChar ?? "KEEP_CURRENT"} asc={(wantDread ? "A10(Dread)" : (targetAscCfg >= 0 ? "A" + targetAscCfg : "KEEP_CURRENT"))} rotating={_lastRunRotatingDread})");
         spBtn.ForceClick();
 
-        Control? charSel = null;
+        NCharacterSelectScreen? charSel = null;
+        NSingleplayerSubmenu? spSubmenu = null;
         NButton? standard = null;
         bool opened = await WaitUntil(() =>
         {
             if (!GodotObject.IsInstanceValid(mm)) return true;
-            charSel = mm.GetNodeOrNull<Control>("Submenus/CharacterSelectScreen");
-            standard = mm.GetNodeOrNull<Control>("Submenus/SingleplayerSubmenu")?.GetNodeOrNull<NButton>("%StandardButton");
+            charSel = FindCharacterSelectScreen(mm);
+            spSubmenu = FindSingleplayerSubmenu(mm);
+            standard = spSubmenu?._standardButton
+                ?? spSubmenu?.GetNodeOrNull<NButton>("%StandardButton")
+                ?? mm.GetNodeOrNull<Control>("Submenus/SingleplayerSubmenu")?.GetNodeOrNull<NButton>("%StandardButton");
             return (charSel != null && GodotObject.IsInstanceValid(charSel) && charSel.Visible)
                 || (standard != null && GodotObject.IsInstanceValid(standard) && standard.Visible);
         }, 15);
@@ -846,12 +863,39 @@ public sealed class AutoPlay
         {
             return false;
         }
-        if (!(charSel != null && GodotObject.IsInstanceValid(charSel) && charSel.Visible) && standard != null && GodotObject.IsInstanceValid(standard))
+        bool charSelVisible = charSel != null && GodotObject.IsInstanceValid(charSel) && charSel.Visible;
+        if (!charSelVisible)
         {
-            standard.ForceClick();
-            if (!await WaitUntil(() => !GodotObject.IsInstanceValid(mm) || (mm.GetNodeOrNull<Control>("Submenus/CharacterSelectScreen")?.Visible ?? false), 15))
+            if (wantDread)
             {
-                return false;
+                NButton? dreadBtn = spSubmenu?._dreadButton
+                    ?? spSubmenu?.GetNodeOrNull<NButton>("%DreadButton")
+                    ?? mm.GetNodeOrNull<Control>("Submenus/SingleplayerSubmenu")?.GetNodeOrNull<NButton>("%DreadButton");
+                if (dreadBtn != null && GodotObject.IsInstanceValid(dreadBtn) && dreadBtn.Visible && dreadBtn.IsEnabled)
+                {
+                    dreadBtn.ForceClick();
+                    NDreadScreen? dreadScreen = null;
+                    bool dreadOpened = await WaitUntil(() =>
+                    {
+                        if (!GodotObject.IsInstanceValid(mm)) return true;
+                        dreadScreen = FindDreadScreen(mm);
+                        return dreadScreen != null && GodotObject.IsInstanceValid(dreadScreen) && dreadScreen.Visible;
+                    }, 15);
+                    if (!dreadOpened || !Enabled || !AutoRestart || dreadScreen == null || !GodotObject.IsInstanceValid(dreadScreen))
+                    {
+                        return false;
+                    }
+                    return await LaunchDreadRunScreenAsync(dreadScreen, targetChar);
+                }
+                Log.Warn("autoplay: Dread mode is locked or unavailable on SingleplayerSubmenu; falling back to Standard mode");
+            }
+            if (standard != null && GodotObject.IsInstanceValid(standard))
+            {
+                standard.ForceClick();
+                if (!await WaitUntil(() => !GodotObject.IsInstanceValid(mm) || (FindCharacterSelectScreen(mm)?.Visible ?? false), 15))
+                {
+                    return false;
+                }
             }
         }
         if (!GodotObject.IsInstanceValid(mm))
@@ -859,7 +903,7 @@ public sealed class AutoPlay
             return false;
         }
 
-        NCharacterSelectScreen? screen = mm.GetNodeOrNull<NCharacterSelectScreen>("Submenus/CharacterSelectScreen");
+        NCharacterSelectScreen? screen = FindCharacterSelectScreen(mm);
         if (screen == null || !GodotObject.IsInstanceValid(screen))
         {
             return false;
@@ -932,6 +976,256 @@ public sealed class AutoPlay
             }
             confirm.ForceClick();
             // Embark may open NAcceptTutorialsFtue (first run) or NAscensionSingleplayerFtue; dismiss cleanly via UI button.
+            await WaitUntil(() =>
+            {
+                if (NModalContainer.Instance?.OpenModal is NFtue)
+                {
+                    Assist.TryDismissFtueModal();
+                }
+                return RunManager.Instance.IsInProgress
+                    && RunManager.Instance.DebugOnlyGetState()?.CurrentRoom != null
+                    && !RunManager.Instance.IsChangingRooms;
+            }, 45);
+            await Assist.Frames(10);
+            if (RunManager.Instance.IsInProgress)
+            {
+                _menuFailCount = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static NSingleplayerSubmenu? FindSingleplayerSubmenu(NMainMenu mm)
+    {
+        if (mm.SubmenuStack?.Peek() is NSingleplayerSubmenu top && GodotObject.IsInstanceValid(top))
+        {
+            return top;
+        }
+        NSingleplayerSubmenu? direct = mm.GetNodeOrNull<NSingleplayerSubmenu>("Submenus/SingleplayerSubmenu");
+        if (direct != null && GodotObject.IsInstanceValid(direct))
+        {
+            return direct;
+        }
+        return Assist.FindAll<NSingleplayerSubmenu>(mm).FirstOrDefault(s => GodotObject.IsInstanceValid(s) && s.Visible);
+    }
+
+    private static NCharacterSelectScreen? FindCharacterSelectScreen(NMainMenu mm)
+    {
+        if (mm.SubmenuStack?.Peek() is NCharacterSelectScreen top && GodotObject.IsInstanceValid(top))
+        {
+            return top;
+        }
+        NCharacterSelectScreen? direct = mm.GetNodeOrNull<NCharacterSelectScreen>("Submenus/CharacterSelectScreen");
+        if (direct != null && GodotObject.IsInstanceValid(direct))
+        {
+            return direct;
+        }
+        return Assist.FindAll<NCharacterSelectScreen>(mm).FirstOrDefault(s => GodotObject.IsInstanceValid(s) && s.Visible);
+    }
+
+    private static NDreadScreen? FindDreadScreen(NMainMenu mm)
+    {
+        if (mm.SubmenuStack?.Peek() is NDreadScreen top && GodotObject.IsInstanceValid(top))
+        {
+            return top;
+        }
+        NDreadScreen? direct = mm.GetNodeOrNull<NDreadScreen>("Submenus/DreadScreen");
+        if (direct != null && GodotObject.IsInstanceValid(direct))
+        {
+            return direct;
+        }
+        Node? submenus = mm.GetNodeOrNull("Submenus");
+        if (submenus != null && GodotObject.IsInstanceValid(submenus))
+        {
+            NDreadScreen? child = Assist.FindAll<NDreadScreen>(submenus).FirstOrDefault(s => GodotObject.IsInstanceValid(s) && s.Visible);
+            if (child != null)
+            {
+                return child;
+            }
+        }
+        return Assist.FindAll<NDreadScreen>(mm).FirstOrDefault(s => GodotObject.IsInstanceValid(s) && s.Visible);
+    }
+
+    private async Task<bool> DismissDreadDisclaimerIfPresentAsync(NDreadScreen screen)
+    {
+        NDreadInfoDisclaimer? disc = Assist.FindAll<NDreadInfoDisclaimer>(screen)
+            .FirstOrDefault(d => GodotObject.IsInstanceValid(d) && !d.IsQueuedForDeletion());
+        if (disc == null)
+        {
+            return false;
+        }
+        NButton? okBtn = disc._confirmButton
+            ?? disc.GetNodeOrNull<NButton>("%ConfirmButton")
+            ?? Assist.FindAll<NDreadDisclaimerConfirmButton>(disc).FirstOrDefault(GodotObject.IsInstanceValid);
+        if (okBtn != null && GodotObject.IsInstanceValid(okBtn))
+        {
+            await WaitUntil(() => !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(disc) || !GodotObject.IsInstanceValid(okBtn) || okBtn.IsEnabled, 5);
+            if (!Enabled || !AutoRestart)
+            {
+                return false;
+            }
+            if (GodotObject.IsInstanceValid(disc) && GodotObject.IsInstanceValid(okBtn) && okBtn.IsEnabled)
+            {
+                Log.Info("autoplay: dismissing NDreadInfoDisclaimer");
+                okBtn.ForceClick();
+                await WaitUntil(() => !GodotObject.IsInstanceValid(disc) || !disc.IsInsideTree() || disc.IsQueuedForDeletion(), 5);
+                await Assist.Frames(4);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private async Task<bool> LaunchDreadRunScreenAsync(NDreadScreen screen, string? targetChar)
+    {
+        // Wait for any pending character unlock animation to finish.
+        await WaitUntil(() =>
+            !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen)
+            || SaveManager.Instance?.Progress?.PendingCharacterUnlock == ModelId.none, 15);
+        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+
+        await Assist.Frames(6);
+        if (!GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+
+        await DismissDreadDisclaimerIfPresentAsync(screen);
+        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+        if (NModalContainer.Instance?.OpenModal is NFtue)
+        {
+            await WaitUntil(() => !Enabled || !AutoRestart || NModalContainer.Instance?.OpenModal is not NFtue || Assist.TryDismissFtueModal(), 5);
+            await Assist.Frames(4);
+        }
+        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+
+        // Wait for any Dread win-streak / chain-break animation to complete (which disables buttons while running).
+        await WaitUntil(() =>
+            !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen)
+            || (!screen._doingChainAnimation && screen._lobby != null), 15);
+        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+        await Assist.Frames(6);
+        if (!GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+
+        // Dismiss a delayed disclaimer if it appeared while waiting.
+        await DismissDreadDisclaimerIfPresentAsync(screen);
+        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+
+        NCharacterSelectButton? rotBtn = screen._rotatingCharacterButton;
+        NDreadBeginRotationTickbox? tickbox = screen._startRotationTickbox ?? screen.GetNodeOrNull<NDreadBeginRotationTickbox>("%RotatingTickbox");
+        Control? container = screen._charButtonContainer ?? screen.GetNodeOrNull<Control>("%ButtonContainer");
+        var charButtons = (container != null && GodotObject.IsInstanceValid(container)
+                ? Assist.FindAll<NCharacterSelectButton>(container)
+                : screen._charSelectButtons)
+            .Where(b => b != null && GodotObject.IsInstanceValid(b) && !ReferenceEquals(b, rotBtn) && b.Character != null && b.Character is not RotatingCharacter)
+            .ToList();
+
+        bool wantRotating = string.Equals(Character, "AUTO", StringComparison.OrdinalIgnoreCase) && _lastRunRotatingDread;
+        if (wantRotating)
+        {
+            if (rotBtn != null && GodotObject.IsInstanceValid(rotBtn) && rotBtn.Visible && !rotBtn.IsLocked)
+            {
+                if (!rotBtn.IsSelected)
+                {
+                    rotBtn.Select();
+                }
+            }
+            else
+            {
+                if (screen._selectedButton == null || !GodotObject.IsInstanceValid(screen._selectedButton) || screen._selectedButton.IsLocked)
+                {
+                    NCharacterSelectButton? pick = (!string.IsNullOrEmpty(targetChar)
+                            ? charButtons.FirstOrDefault(b => !b.IsLocked && b.Visible && string.Equals(b.Character!.Id.Entry, targetChar, StringComparison.OrdinalIgnoreCase))
+                            : null)
+                        ?? charButtons.FirstOrDefault(b => !b.IsLocked && b.Visible);
+                    pick?.Select();
+                }
+                await Assist.Frames(4);
+                if (!GodotObject.IsInstanceValid(screen))
+                {
+                    return false;
+                }
+                if (tickbox != null && GodotObject.IsInstanceValid(tickbox) && tickbox.Visible && tickbox.IsEnabled && !tickbox.IsTicked)
+                {
+                    tickbox.ForceClick();
+                }
+            }
+        }
+        else
+        {
+            NCharacterSelectButton? picked = null;
+            if (!string.IsNullOrEmpty(targetChar))
+            {
+                picked = charButtons.FirstOrDefault(b => string.Equals(b.Character!.Id.Entry, targetChar, StringComparison.OrdinalIgnoreCase));
+                if (picked != null && !picked.IsLocked && picked.Visible)
+                {
+                    picked.Select();
+                }
+                else
+                {
+                    Log.Warn($"autoplay: Dread target character '{targetChar}' is locked or unavailable; keeping current unlocked character");
+                    picked = null;
+                }
+            }
+            if (picked == null
+                && (screen._selectedButton == null
+                    || !GodotObject.IsInstanceValid(screen._selectedButton)
+                    || ReferenceEquals(screen._selectedButton, rotBtn)
+                    || screen._selectedButton.Character is RotatingCharacter
+                    || screen._selectedButton.IsLocked))
+            {
+                charButtons.FirstOrDefault(b => !b.IsLocked && b.Visible)?.Select();
+            }
+            await Assist.Frames(4);
+            if (!GodotObject.IsInstanceValid(screen))
+            {
+                return false;
+            }
+            if (tickbox != null && GodotObject.IsInstanceValid(tickbox) && tickbox.Visible && tickbox.IsEnabled && tickbox.IsTicked)
+            {
+                tickbox.ForceClick();
+            }
+        }
+
+        await Assist.Frames(6);
+        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+
+        // Dread mode is fixed at Ascension 10 — never call SyncAscensionChange on NDreadScreen.
+        NButton? confirm = screen._embarkButton ?? screen.GetNodeOrNull<NButton>("%ConfirmButton");
+        if (confirm != null && GodotObject.IsInstanceValid(confirm)
+            && await WaitUntil(() =>
+            {
+                if (!GodotObject.IsInstanceValid(screen) || !GodotObject.IsInstanceValid(confirm)) return true;
+                return !screen._doingChainAnimation && confirm.IsEnabled && confirm.IsVisibleInTree();
+            }, 15))
+        {
+            if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(confirm) || !confirm.IsEnabled)
+            {
+                return false;
+            }
+            confirm.ForceClick();
             await WaitUntil(() =>
             {
                 if (NModalContainer.Instance?.OpenModal is NFtue)

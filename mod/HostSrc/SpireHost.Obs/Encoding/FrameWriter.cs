@@ -75,6 +75,11 @@ public sealed class FrameWriter
     private int _foeCalc6Rows;
     private readonly int[] _turnCalc6 = new int[SchemaX1.TurnCalc6MaxRows * SchemaX1.TurnCalc6NCols];
     private int _turnCalc6Rows;
+    // extension tables CALC6R6_RUN (32), FOE_CALC6R6 (33) (Calc6r6, bit 27): written only by Build(..., calc6r6Truth: true)
+    private readonly int[] _calc6r6Run = new int[SchemaX1.Calc6r6RunMaxRows * SchemaX1.Calc6r6RunNCols];
+    private int _calc6r6RunRows;
+    private readonly int[] _foeCalc6r6 = new int[SchemaX1.FoeCalc6r6MaxRows * SchemaX1.FoeCalc6r6NCols];
+    private int _foeCalc6r6Rows;
 
     // VARS staging: rows + sort keys
     private int[] _vars = new int[256 * 8];
@@ -122,6 +127,8 @@ public sealed class FrameWriter
         _foeCalc5Rows = 0;
         _foeCalc6Rows = 0;
         _turnCalc6Rows = 0;
+        _calc6r6RunRows = 0;
+        _foeCalc6r6Rows = 0;
         Array.Clear(Global);
         Array.Clear(Header);
         _varCount = 0;
@@ -247,6 +254,38 @@ public sealed class FrameWriter
     public int FoeCalc5Count => _foeCalc5Rows;
     public int FoeCalc6Count => _foeCalc6Rows;
     public int TurnCalc6Count => _turnCalc6Rows;
+    public int Calc6r6RunCount => _calc6r6RunRows;
+    public int FoeCalc6r6Count => _foeCalc6r6Rows;
+
+    /// <summary>Appends one CALC6R6_RUN row (table 32, 18 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddCalc6r6RunRow()
+    {
+        int r = _calc6r6RunRows;
+        if (r >= SchemaX1.Calc6r6RunMaxRows)
+        {
+            throw new InvalidOperationException($"CALC6R6_RUN table {SchemaX1.Calc6r6RunTable}: more than {SchemaX1.Calc6r6RunMaxRows} rows");
+        }
+        int cols = SchemaX1.Calc6r6RunNCols;
+        Span<int> row = new Span<int>(_calc6r6Run, r * cols, cols);
+        row.Clear();
+        _calc6r6RunRows = r + 1;
+        return row;
+    }
+
+    /// <summary>Appends one FOE_CALC6R6 row (table 33, 8 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddFoeCalc6r6Row()
+    {
+        int r = _foeCalc6r6Rows;
+        if (r >= SchemaX1.FoeCalc6r6MaxRows)
+        {
+            throw new InvalidOperationException($"FOE_CALC6R6 table {SchemaX1.FoeCalc6r6Table}: more than {SchemaX1.FoeCalc6r6MaxRows} rows");
+        }
+        int cols = SchemaX1.FoeCalc6r6NCols;
+        Span<int> row = new Span<int>(_foeCalc6r6, r * cols, cols);
+        row.Clear();
+        _foeCalc6r6Rows = r + 1;
+        return row;
+    }
 
     /// <summary>Appends one POT_CALC row (table 27, 17 cols) filled with 0 and returns it.</summary>
     public Span<int> AddPotCalcRow()
@@ -655,7 +694,7 @@ public sealed class FrameWriter
     /// <paramref name="forecast"/> the FORECAST trailer follows the v1 data (SchemaX1): bytes [0, X0) are those of the same
     /// frame without it except header words FRAME_BYTES and N_TABLES.
     /// </summary>
-    public void Build(bool forecast, bool calc, bool structuredRefs = false, bool publicInputsV2 = false, bool calc5Truth = false, bool calc6Truth = false)
+    public void Build(bool forecast, bool calc, bool structuredRefs = false, bool publicInputsV2 = false, bool calc5Truth = false, bool calc6Truth = false, bool calc6r6Truth = false)
     {
         if (!forecast && _forecastRows != 0)
         {
@@ -1040,6 +1079,23 @@ public sealed class FrameWriter
                 }
             }
         }
+        int r66Count = calc6r6Truth ? _calc6r6RunRows : 0;
+        int f66Count = 0;
+        if (calc6r6Truth)
+        {
+            for (int i = 0; i < _foeCalc6r6Rows; i++)
+            {
+                int or = _foeCalc6r6[i * SchemaX1.FoeCalc6r6NCols + FoeCalc6r6C.OwnerRow];
+                if (or >= 0 && or < _rows[T.Creatures])
+                {
+                    if (f66Count != i)
+                    {
+                        Array.Copy(_foeCalc6r6, i * SchemaX1.FoeCalc6r6NCols, _foeCalc6r6, f66Count * SchemaX1.FoeCalc6r6NCols, SchemaX1.FoeCalc6r6NCols);
+                    }
+                    f66Count++;
+                }
+            }
+        }
         if (Overflowed)
         {
             Header[Hd.Flags] |= FrameFlag.Overflow;
@@ -1092,6 +1148,12 @@ public sealed class FrameWriter
             words += SchemaV1.DirStride + f6Count * SchemaX1.FoeCalc6NCols;
             words += SchemaV1.DirStride + t6Count * SchemaX1.TurnCalc6NCols;
         }
+        int x6 = words;
+        if (calc6r6Truth)
+        {
+            words += SchemaV1.DirStride + r66Count * SchemaX1.Calc6r6RunNCols;
+            words += SchemaV1.DirStride + f66Count * SchemaX1.FoeCalc6r6NCols;
+        }
         int bytes = words * 4;
         if (_out.Length < bytes)
         {
@@ -1101,7 +1163,7 @@ public sealed class FrameWriter
         Header[Hd.Magic] = SchemaV1.FrameMagic;
         Header[Hd.SchemaVersion] = SchemaV1.Version;
         Header[Hd.FrameBytes] = bytes;
-        Header[Hd.NTables] = SchemaV1.NTables + (forecast ? 1 : 0) + (calc ? 3 : 0) + (structuredRefs ? 1 : 0) + (publicInputsV2 ? 6 : 0) + (calc5Truth ? 3 : 0) + (calc6Truth ? 2 : 0);
+        Header[Hd.NTables] = SchemaV1.NTables + (forecast ? 1 : 0) + (calc ? 3 : 0) + (structuredRefs ? 1 : 0) + (publicInputsV2 ? 6 : 0) + (calc5Truth ? 3 : 0) + (calc6Truth ? 2 : 0) + (calc6r6Truth ? 2 : 0);
         Header[Hd.GlobalLen] = SchemaV1.GlobalLen;
         Header[Hd.NActions] = _rows[T.Actions];
         int pos = SchemaV1.DataOffsetWords;
@@ -1317,6 +1379,35 @@ public sealed class FrameWriter
                 new ReadOnlySpan<int>(_turnCalc6, 0, n).CopyTo(dst);
                 o[e] = SchemaX1.TurnCalc6Table;
                 o[e + 1] = t6Count;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+            }
+        }
+        if (calc6r6Truth)
+        {
+            int e = x6;
+            // Table 32: CALC6R6_RUN
+            {
+                int cols = SchemaX1.Calc6r6RunNCols;
+                int n = r66Count * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_calc6r6Run, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.Calc6r6RunTable;
+                o[e + 1] = r66Count;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 33: FOE_CALC6R6
+            {
+                int cols = SchemaX1.FoeCalc6r6NCols;
+                int n = f66Count * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_foeCalc6r6, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.FoeCalc6r6Table;
+                o[e + 1] = f66Count;
                 o[e + 2] = cols;
                 o[e + 3] = (e + SchemaV1.DirStride) * 4;
                 o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));

@@ -95,6 +95,7 @@ public sealed partial class ObsEncoder
         _calc6TurnCount = 0;
         _calc6FoeCount = 0;
         _calc6HasCalcData = false;
+        ResetCalc6r5Scratch();
     }
 
     // ---- Zero-allocation single-pass power lookups (avoids sts2.dll Creature.GetPower<T>() LINQ allocations) ----

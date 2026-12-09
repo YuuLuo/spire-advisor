@@ -30,7 +30,7 @@ from infer import (
     WEIGHTS_DOWNLOAD_URL,
     AdvisorEngine,
     candidate_ckpts,
-    discover_character_ckpts,
+    discover_character_ckpts_by_mode,
     hex32,
     resolve_models_dir,
 )
@@ -317,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     failed_startup: list[Path] = []
     last_err: Exception | None = None
     for cand in candidates:
-        char_ckpts = discover_character_ckpts(
+        char_ckpts, dread_char_ckpts = discover_character_ckpts_by_mode(
             models_dir, exclude=failed_startup, extra_models_dirs=extra_models_dirs
         )
         try:
@@ -329,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
                 vocab_dir=args.vocab_dir,
                 ux_guard=not args.no_ux_guard,
                 char_ckpts=char_ckpts,
+                dread_char_ckpts=dread_char_ckpts,
                 models_dir=models_dir,
                 extra_models_dirs=extra_models_dirs,
                 allow_auto_switch=allow_auto_switch,
@@ -368,6 +369,13 @@ def main(argv: list[str] | None = None) -> int:
     if engine.allow_auto_switch:
         listing = ", ".join(f"{k}={p.name}" for k, p in sorted(engine.char_ckpts.items()))
         log.info("auto-switch character models enabled (models_dir=%s): %s", models_dir, listing or "(watching)")
+        dread_only = [
+            f"{k}={p.name}"
+            for k, p in sorted(engine.dread_char_ckpts.items())
+            if engine.char_ckpts.get(k) != p
+        ]
+        if dread_only:
+            log.info("auto-switch dread models enabled: %s", ", ".join(dread_only))
 
     try:
         server = AdvisorTCPServer((args.host, args.port), engine)

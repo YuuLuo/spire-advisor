@@ -463,6 +463,9 @@ class ResetFlag(IntFlag):
     # Calc6 exact combat solvers & zero-init additive channels (bit 26, unified-1202-calc6-cand Host SchemaV1.cs):
     # FOE_CALC6 (Table 30) + TURN_CALC6 (Table 31) + Death-Guard/Bound/Defect-Orb/Necro-Doom+Summon/Surrounded/Stun/ShopLock
     CALC6_TRUTH = 1 << 26
+    # Calc6r6 host extension (bit 27 = 134217728): I-12 full Act GrabBag history + I-13 public meta counters
+    # (0-leak PublicCardRarityOffset, PotionRewardOdds, VisitedEventIds) + I-22 Tender/Flutter solvers.
+    CALC6R6_TRUTH = 1 << 27
 
 
 # All 10 Calc3 truth-fix bits (bits 14..23 = 0x3FF << 14 = 16760832).
@@ -488,6 +491,9 @@ RESET_FLAGS_CALC5_ALL: Final = ResetFlag.CALC5_TRUTH
 # Calc6 truth-fix bit (bit 26 = 1 << 26 = 67108864).
 RESET_FLAGS_CALC6_ALL: Final = ResetFlag.CALC6_TRUTH
 
+# Calc6r6 truth-fix bit (bit 27 = 1 << 27 = 134217728).
+RESET_FLAGS_CALC6R6_ALL: Final = ResetFlag.CALC6R6_TRUTH
+
 # Flags the Python side sends by default. DECISIONS-H1 F.2 overrides schema 7.1 here:
 # combat frames carry neither the map nor the deck by default (schema 7.1 lists both bits as 1).
 RESET_FLAGS_DEFAULT: Final = ResetFlag.AUTO_SINGLE | ResetFlag.UPGRADE_PREVIEWS | ResetFlag.TARGET_PREVIEWS
@@ -499,7 +505,7 @@ def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bo
                     map_in_combat: bool = False, known_draw_positions: bool = False,
                     structured_obs: bool = False, public_inputs_v2: bool = False,
                     calc3: bool = False, calc4: bool = False, calc5: bool = False,
-                    calc6: bool = False) -> int:
+                    calc6: bool = False, calc6r6: bool = False) -> int:
     """RESET flags for a tokenizer config: ``base`` with the FORECAST bit iff ``forecast``, the CALC bit iff
     ``calc`` (CALC needs TARGET_PREVIEWS: notes/calc/contract.md 2.1), the MAP_IN_COMBAT bit iff
     ``map_in_combat`` (callers pass ``tokenizer.route_summary``: notes/inputs2/contract.md 1), the
@@ -507,8 +513,8 @@ def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bo
     the PUBLIC_INPUTS_V2 bit iff ``public_inputs_v2``, all 10 Calc3 truth-fix bits iff ``calc3``, the
     Calc4 truth-fix bit (bit 24) iff ``calc4`` (combine with ``calc3=True`` for ``33553179``), the
     Calc5 truth-fix bit (bit 25) iff ``calc5`` (combine with ``calc3=True, calc4=True`` for ``67107611``),
-    and the Calc6 truth-fix bit (bit 26) iff ``calc6`` (combine with ``calc3=True, calc4=True, calc5=True``
-    for ``134216475``)."""
+    the Calc6 truth-fix bit (bit 26) iff ``calc6`` (combine with ``calc3=True, calc4=True, calc5=True``
+    for ``134216475``), and the Calc6r6 truth-fix bit (bit 27) iff ``calc6r6`` (for ``268434203``)."""
     out = (int(base) & ~int(ResetFlag.FORECAST)) | (int(ResetFlag.FORECAST) if forecast else 0)
     out = (out & ~int(ResetFlag.CALC)) | (int(ResetFlag.CALC) if calc else 0)
     out = (out & ~int(ResetFlag.MAP_IN_COMBAT)) | (int(ResetFlag.MAP_IN_COMBAT) if map_in_combat else 0)
@@ -525,6 +531,8 @@ def reset_flags_for(forecast: bool, base: int = RESET_FLAGS_DEFAULT, *, calc: bo
         out |= int(RESET_FLAGS_CALC5_ALL)
     if calc6:
         out |= int(RESET_FLAGS_CALC6_ALL)
+    if calc6r6:
+        out |= int(RESET_FLAGS_CALC6R6_ALL)
     assert not calc or out & int(ResetFlag.TARGET_PREVIEWS), "ResetFlag.CALC needs TARGET_PREVIEWS (bit 16)"
     # the hidden trailer cannot come from here (notes/critic/contract.md 1.2): no parameter, and not via ``base``
     assert not out & int(ResetFlag.HIDDEN), "reset_flags_for: ResetFlag.HIDDEN (bit 1024) is training-only"
@@ -1007,6 +1015,7 @@ class TurnFlag(IntFlag):
     UNKNOWN_INCOMING = 1 << 2
     REDUCED = 1 << 3
     CAPPED = 1 << 4
+    YAH_POWER_ARMED = 1 << 5  # [CALC6R5] YahPower not yet triggered this turn
 
 
 class FoeCol(IntEnum):
@@ -1061,13 +1070,14 @@ MAX_FRAME_BYTES_CALC: Final = MAX_FRAME_BYTES_FORECAST + CALC_MAX_BYTES  # the r
 
 def n_tables_for(forecast: bool, calc: bool, hidden: bool = False, structured_obs: bool = False,
                  public_inputs_v2: bool = False, calc5_inputs: bool = False,
-                 calc6_inputs: bool = False) -> int:
-    """Header N_TABLES of a frame carrying the FORECAST / calc / STRUCT_REF / PUB_V2 / CALC5 / CALC6 / HDRAW trailers
+                 calc6_inputs: bool = False, calc6r6_inputs: bool = False) -> int:
+    """Header N_TABLES of a frame carrying the FORECAST / calc / STRUCT_REF / PUB_V2 / CALC5 / CALC6 / CALC6R6 / HDRAW trailers
     (notes/calc/contract.md 2.2, notes/critic/contract.md 1.3, STRUCTURED_OBS_CONTRACT.md, CONTRACT_INPUT_1129.md,
     calc5_build_and_gate_report.md, calc6_build_and_gate_report.md)."""
     return (N_TABLES + int(forecast) + N_TABLES_CALC_EXTRA * int(calc) + int(structured_obs)
             + N_TABLES_PUB_V2_EXTRA * int(public_inputs_v2) + N_TABLES_CALC5_EXTRA * int(calc5_inputs)
-            + N_TABLES_CALC6_EXTRA * int(calc6_inputs) + int(hidden))
+            + N_TABLES_CALC6_EXTRA * int(calc6_inputs) + N_TABLES_CALC6R6_EXTRA * int(calc6r6_inputs)
+            + int(hidden))
 
 
 # --------------------------------------------------------------------------- extension table HDRAW (hidden)
@@ -1563,6 +1573,88 @@ TURN_CALC6_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * TURN_CALC6_MAX_ROWS * T
 CALC6_MAX_BYTES: Final = FOE_CALC6_MAX_BYTES + TURN_CALC6_MAX_BYTES
 MAX_FRAME_BYTES_CALC6: Final = MAX_FRAME_BYTES_CALC5 + CALC6_MAX_BYTES
 
+# --------------------------------------------------------------------------- extension tables CALC6R6_RUN / FOE_CALC6R6 (Tables 32-33)
+# With ResetFlag.CALC6R6_TRUTH (1 << 27), appended after TURN_CALC6 (Table 31) and before training-only HDRAW (if present).
+
+
+class Calc6r6RunCol(IntEnum):
+    ACT_ELITE_ALL_MASK = 0
+    ACT_ELITE_BAG_MASK = 1
+    NEXT_ELITE_DET_ID = 2
+    ACT_WEAK_VISITED_MASK = 3
+    ACT_STRONG_VISITED_MASK = 4
+    ACT_WEAK_REM_COUNT = 5
+    ACT_STRONG_REM_COUNT = 6
+    POTION_REWARD_ODDS = 7
+    PUBLIC_CARD_RARITY_OFFSET = 8
+    ACT_EVENTS_VISITED_MASK = 9
+    SHARED_EVENTS_MASK_LO = 10
+    SHARED_EVENTS_MASK_HI = 11
+    ACT_EVENTS_VISITED_CNT = 12
+    ACT_EVENTS_REM_CNT = 13
+    SHARED_EVENTS_VISITED_CNT = 14
+    SHARED_EVENTS_REM_CNT = 15
+    TENDER_BLOCK_DELTA = 16
+    FLAGS = 17
+
+
+class Calc6r6RunFlag(IntFlag):
+    NEXT_ELITE_DETERMINISTIC = 1 << 0
+    CARD_RARITY_MASKED = 1 << 1
+    HAS_WHITE_BEAST_STATUE = 1 << 2
+    HAS_SOZU = 1 << 3
+    SCARCITY_ACTIVE = 1 << 4
+    HAS_TENDER_POWER = 1 << 5
+    TENDER_REDUCES_BLOCK = 1 << 6
+    TENDER_BREAKS_SURVIVAL = 1 << 7
+    HAS_ANY_FLUTTER_FOE = 1 << 8
+    CAN_STUN_ANY_FLUTTER_FOE = 1 << 9
+    CONDUCTORS_BATON_READY2 = 1 << 10
+
+
+CALC6R6_RUN_FLAG_VALID_MASK: Final = (1 << 11) - 1
+CALC6R6_CARD_RARITY_MASKED_SENTINEL: Final = -10000
+
+
+class FoeCalc6r6Col(IntEnum):
+    OWNER_ROW = 0
+    FLUTTER_AMT = 1
+    FLUTTER_HITS_REACHABLE = 2
+    FLUTTER_HITS_DEFICIT = 3
+    FLUTTER_POST_STUN_DMG = 4
+    FLUTTER_CANCEL_INCOMING = 5
+    TENDER_DMG_DELTA = 6
+    FLAGS = 7
+
+
+class FoeCalc6r6Flag(IntFlag):
+    HAS_FLUTTER = 1 << 0
+    CAN_STUN_FLUTTER_THIS_TURN = 1 << 1
+    FLUTTER_STUN_KILLS = 1 << 2
+    FLUTTER_STUN_SAVES_LETHAL = 1 << 3
+    FLUTTER_STUN_REDUCES_HP_LOSS = 1 << 4
+    HAS_TENDER = 1 << 5
+    TENDER_REDUCES_DMG = 1 << 6
+    TENDER_BREAKS_KILL = 1 << 7
+
+
+FOE_CALC6R6_FLAG_VALID_MASK: Final = (1 << 8) - 1
+
+CALC6R6_RUN_TABLE: Final = 32
+FOE_CALC6R6_TABLE: Final = 33
+CALC6R6_TABLES: Final = (CALC6R6_RUN_TABLE, FOE_CALC6R6_TABLE)
+CALC6R6_RUN_N_COLS: Final = len(Calc6r6RunCol)
+FOE_CALC6R6_N_COLS: Final = len(FoeCalc6r6Col)
+CALC6R6_N_COLS: Final = (CALC6R6_RUN_N_COLS, FOE_CALC6R6_N_COLS)
+CALC6R6_RUN_MAX_ROWS: Final = 1
+FOE_CALC6R6_MAX_ROWS: Final = 32
+CALC6R6_MAX_ROWS: Final = (CALC6R6_RUN_MAX_ROWS, FOE_CALC6R6_MAX_ROWS)
+N_TABLES_CALC6R6_EXTRA: Final = 2
+CALC6R6_RUN_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * CALC6R6_RUN_MAX_ROWS * CALC6R6_RUN_N_COLS
+FOE_CALC6R6_MAX_BYTES: Final = DIR_STRIDE * WORD + WORD * FOE_CALC6R6_MAX_ROWS * FOE_CALC6R6_N_COLS
+CALC6R6_MAX_BYTES: Final = CALC6R6_RUN_MAX_BYTES + FOE_CALC6R6_MAX_BYTES
+MAX_FRAME_BYTES_CALC6R6: Final = MAX_FRAME_BYTES_CALC6 + CALC6R6_MAX_BYTES
+
 # Actions canonical order key columns (schema 5.13).
 ACTION_SORT_COLS: Final = (
     ActionCol.VERB,
@@ -1798,6 +1890,14 @@ def _check_constants() -> None:
     assert (FOE_CALC6_MAX_BYTES, TURN_CALC6_MAX_BYTES) == (1812, 340)
     assert CALC6_MAX_BYTES == 2152 and MAX_FRAME_BYTES_CALC6 == MAX_FRAME_BYTES_CALC5 + 2152
     assert FOE_CALC6_FLAG_VALID_MASK == 0xFFFF and TURN_CALC6_FLAG_VALID_MASK == 0x7FFF
+    assert int(ResetFlag.CALC6R6_TRUTH) == (1 << 27) == 134217728 == int(RESET_FLAGS_CALC6R6_ALL)
+    assert [int(m) for m in Calc6r6RunCol] == list(range(18)) and CALC6R6_RUN_N_COLS == 18
+    assert [int(m) for m in FoeCalc6r6Col] == list(range(8)) and FOE_CALC6R6_N_COLS == 8
+    assert CALC6R6_TABLES == (32, 33) and CALC6R6_N_COLS == (18, 8) and CALC6R6_MAX_ROWS == (1, 32)
+    assert (CALC6R6_RUN_MAX_BYTES, FOE_CALC6R6_MAX_BYTES) == (92, 1044)
+    assert CALC6R6_MAX_BYTES == 1136 and MAX_FRAME_BYTES_CALC6R6 == MAX_FRAME_BYTES_CALC6 + 1136
+    assert CALC6R6_RUN_FLAG_VALID_MASK == 0x7FF and FOE_CALC6R6_FLAG_VALID_MASK == 0xFF
+    assert n_tables_for(True, True, False, True, True, True, True, True) == 34
     assert int(OrbKind6.NONE) == 0 and int(OrbKind6.GLASS) == 5 and len(OrbKind6) == 6
     assert int(SurroundedFacing6.NONE) == 0 and int(SurroundedFacing6.LEFT) == 2 and len(SurroundedFacing6) == 3
     assert max(int(f) for f in HandFlag) == (1 << 3)

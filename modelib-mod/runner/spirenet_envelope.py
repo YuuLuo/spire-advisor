@@ -125,6 +125,7 @@ def select_mapped_action(
     candidates: Sequence[Mapping[str, Any]] | None = None,
     merged_choice_groups: Mapping[int, Sequence[int]] | None = None,
     preferred_spire_index: int | None = None,
+    override_spire_probs: Sequence[float] | None = None,
 ) -> MappedSelection:
     """Choose the best SpireNet action that maps to a valid Modelib candidate index.
 
@@ -168,14 +169,23 @@ def select_mapped_action(
     mapped_probs = [0.0] * n_spire
     active_idx = [i for i in range(n_spire) if active[i]]
     if active_idx:
-        zmax = max(src[i] for i in active_idx)
-        exps = [math.exp(src[i] - zmax) for i in active_idx]
-        denom = sum(exps)
-        if denom > 0.0 and math.isfinite(denom):
-            for idx, ex in zip(active_idx, exps):
-                mapped_probs[idx] = ex / denom
-        elif chosen_spire is not None:
-            mapped_probs[chosen_spire] = 1.0
+        used_override = False
+        if use_legal and override_spire_probs is not None and len(override_spire_probs) == n_spire:
+            raw_ov = [max(0.0, float(override_spire_probs[i])) if math.isfinite(float(override_spire_probs[i])) else 0.0 for i in active_idx]
+            ov_sum = sum(raw_ov)
+            if ov_sum > 0.0 and math.isfinite(ov_sum):
+                for idx, pv in zip(active_idx, raw_ov):
+                    mapped_probs[idx] = pv / ov_sum
+                used_override = True
+        if not used_override:
+            zmax = max(src[i] for i in active_idx)
+            exps = [math.exp(src[i] - zmax) for i in active_idx]
+            denom = sum(exps)
+            if denom > 0.0 and math.isfinite(denom):
+                for idx, ex in zip(active_idx, exps):
+                    mapped_probs[idx] = ex / denom
+            elif chosen_spire is not None:
+                mapped_probs[chosen_spire] = 1.0
 
     modelib_scores = project_scores_to_modelib(
         mapped_probs,

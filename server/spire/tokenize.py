@@ -69,6 +69,16 @@ from .schema import (
     CALC6_MAX_ROWS,
     CALC6_N_COLS,
     CALC6_TABLES,
+    CALC6R6_MAX_ROWS,
+    CALC6R6_N_COLS,
+    CALC6R6_RUN_MAX_ROWS,
+    CALC6R6_RUN_N_COLS,
+    CALC6R6_RUN_TABLE,
+    CALC6R6_TABLES,
+    FOE_CALC6R6_MAX_ROWS,
+    FOE_CALC6R6_N_COLS,
+    FOE_CALC6R6_TABLE,
+    FoeCalc6r6Col,
     CARD_X_CALC_MAX_ROWS,
     CARD_X_CALC_N_COLS,
     CARD_X_CALC_TABLE,
@@ -236,6 +246,8 @@ class Ent(IntEnum):
     FOE_CALC5 = 34  # Table 29 per-hit cap / explosive / countdown / thorns / summon / status (TokenizerConfig.calc5_inputs)
     FOE_CALC6 = 35  # Table 30 Calc6 per-enemy knockout/doom/cap/thorns/revive/enrage truth (TokenizerConfig.calc6_inputs)
     TURN_CALC6 = 36  # Table 31 Calc6 acting-seat block-retain/orb/osty/surrounded/bound truth (TokenizerConfig.calc6_inputs)
+    CALC6R6_RUN = 37  # Table 32 Calc6r6 Act GrabBag + public meta counters + Tender/Flutter run summary (TokenizerConfig.calc6r6_inputs)
+    FOE_CALC6R6 = 38  # Table 33 Calc6r6 per-enemy Flutter/Tender combat solver truth (TokenizerConfig.calc6r6_inputs)
 
 
 N_ENT = len(Ent)
@@ -516,7 +528,8 @@ class TokenLayout:
                  coop_features: bool = False, mend_target: bool = False, forecast: bool = False,
                  calc: bool = False, route_summary: bool = False, second_boss_table: bool = False,
                  rules_mode: str = "mask", structured_obs: bool = False, public_inputs_v2: bool = False,
-                 calc5_inputs: bool = False, calc6_inputs: bool = False) -> None:
+                 calc5_inputs: bool = False, calc6_inputs: bool = False,
+                 calc6r6_inputs: bool = False) -> None:
         self.public_history = public_history
         self.cycle_ban = cycle_ban
         self.rules_mode = rules_mode  # spire.rules: the model's removal teach term (and "free" acting) unless "mask"
@@ -530,6 +543,7 @@ class TokenLayout:
         self.public_inputs_v2 = public_inputs_v2
         self.calc5_inputs = calc5_inputs
         self.calc6_inputs = calc6_inputs
+        self.calc6r6_inputs = calc6r6_inputs
         assert not route_summary or calc, "the route summary needs calc"
         # type_emb rows (with calc: 24, row 20 unused without the forecast; with the route summary: 25)
         # structured_obs / public_inputs_v2 do NOT resize type_emb (handled directly by their zero-init modules).
@@ -611,6 +625,12 @@ class TokenLayout:
                 base_d = len(cols) + len(spec.derived)
                 dslots["act_dominion"] = base_d
                 dslots["act_dominion_flags"] = base_d + 1
+            if e == Ent.GLOBAL:
+                # Append SEL_ENCHANT_ID + SEL_ENCHANT_AMOUNT (GLOBAL[60..61]) AFTER kind_sub (+ act_dominion)
+                # so NO existing Ent.GLOBAL (0..26) or Ent.DECISION (0..21) slot shifts (<= 29 <= width=32).
+                base_e = len(cols) + len(dslots)
+                dslots["sel_enchant_id"] = base_e
+                dslots["sel_enchant_amount"] = base_e + 1
             self.derived_slot[e] = dslots
             width = max(width, len(cols) + len(dslots))
         if structured_obs:
@@ -688,6 +708,14 @@ class TokenLayout:
             self.derived_slot[Ent.TURN_CALC6] = {}
             assert max(len(self.slot_cols[Ent.FOE_CALC6]) + len(self.derived_slot[Ent.FOE_CALC6]),
                        len(self.slot_cols[Ent.TURN_CALC6])) <= width
+        if calc6r6_inputs:
+            # Tables 32-33 (CALC6R6_RUN / FOE_CALC6R6); widths 18 / 7 fit width=32 without resizing!
+            # All columns & flags fit natively in signed int16 [-30000, 32767].
+            self.slot_cols[Ent.CALC6R6_RUN] = np.arange(0, CALC6R6_RUN_N_COLS, dtype=np.int64)
+            self.derived_slot[Ent.CALC6R6_RUN] = {}
+            self.slot_cols[Ent.FOE_CALC6R6] = np.arange(int(FoeCalc6r6Col.FLUTTER_AMT), FOE_CALC6R6_N_COLS, dtype=np.int64)
+            self.derived_slot[Ent.FOE_CALC6R6] = {}
+            assert max(len(self.slot_cols[Ent.CALC6R6_RUN]), len(self.slot_cols[Ent.FOE_CALC6R6])) <= width
         self.width = width
         # FORECAST adds no slot width: Sample.raw and history_width stay the same (contract 3.2)
         assert not forecast or len(self.slot_cols[Ent.FORECAST]) == (16 if structured_obs else 13) <= max(
@@ -888,6 +916,11 @@ class TokenizerConfig:
 
     Auto-enables ``ResetFlag.CALC6_TRUTH`` (1 << 26) when True; accepts Calc4-r2 (N_TABLES=27), Calc5
     (N_TABLES=30), and Calc6 (N_TABLES=32) frames for zero-step upgrade parity. Needs ``pool_children``."""
+    calc6r6_inputs: bool = False
+    """Opt-in Calc6r6 truth tables (CALC6R6_RUN=32, FOE_CALC6R6=33).
+
+    Auto-enables ``ResetFlag.CALC6R6_TRUTH`` (1 << 27) when True; accepts Calc6r5 (N_TABLES=32) and
+    Calc6r6 (N_TABLES=34) frames for zero-step upgrade parity. Needs ``pool_children``."""
 
     def __post_init__(self) -> None:
         assert self.removal_rule == bool(self.removal_ratings), "tokenizer.removal_rule iff tokenizer.removal_ratings"
@@ -906,6 +939,7 @@ class TokenizerConfig:
         assert not self.public_inputs_v2 or self.pool_children, "tokenizer.public_inputs_v2 needs pool_children"
         assert not self.calc5_inputs or self.pool_children, "tokenizer.calc5_inputs needs pool_children"
         assert not self.calc6_inputs or self.pool_children, "tokenizer.calc6_inputs needs pool_children"
+        assert not self.calc6r6_inputs or self.pool_children, "tokenizer.calc6r6_inputs needs pool_children"
 
     def bucket(self, n_tokens: int) -> int:
         for e in self.token_buckets:
@@ -1136,6 +1170,11 @@ _N_TAB_C5 = _FOE_CALC5 + 1
 _FOE_CALC6 = _N_TAB_C5  # 31: internal slot for wire Table 30 (FOE_CALC6, 14 cols)
 _TURN_CALC6 = _FOE_CALC6 + 1  # 32: internal slot for wire Table 31 (TURN_CALC6, 20 cols)
 _N_TAB_C6 = _TURN_CALC6 + 1
+_CALC6R6_RUN = _N_TAB_C6  # 33: internal slot for wire Table 32 (CALC6R6_RUN, 18 cols)
+_FOE_CALC6R6 = _CALC6R6_RUN + 1  # 34: internal slot for wire Table 33 (FOE_CALC6R6, 8 cols)
+_N_TAB_C6R6 = _FOE_CALC6R6 + 1
+_NCOLS_A35 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS,
+                       *PUB_V2_N_COLS, *CALC5_N_COLS, *CALC6_N_COLS, *CALC6R6_N_COLS), np.int64)
 _NCOLS_A33 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS,
                        *PUB_V2_N_COLS, *CALC5_N_COLS, *CALC6_N_COLS), np.int64)
 _NCOLS_A31 = np.array((*N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS,
@@ -1154,6 +1193,7 @@ _CX_OCR, _CX_BFR = int(CardXCalcCol.OWNER_CARD_ROW), int(CardXCalcCol.BEST_FOE_R
 _FC5_OR = int(FoeCalc5Col.OWNER_ROW)
 _FC6_OR, _FC6_FLAGS = int(FoeCalc6Col.OWNER_ROW), int(FoeCalc6Col.FLAGS)
 _TC6_OR = int(TurnCalc6Col.OWNER_ROW)
+_F66_OR = int(FoeCalc6r6Col.OWNER_ROW)
 _TU_OWNER, _FO_OWNER, _RO_OWNER = int(TurnCol.OWNER_ROW), int(FoeCol.OWNER_ROW), int(RouteCol.OWNER_ROW)
 _G_IN_COMBAT, _KIND_MAP, _H_STEP = int(G.IN_COMBAT), int(Kind.MAP), int(H.STEP_ID)
 _MN_PT, _MN_FLAGS = int(MapNodeCol.POINT_TYPE), int(MapNodeCol.FLAGS)
@@ -1184,7 +1224,8 @@ _TAB_ENT = {_SEATS: Ent.SEAT, _CARDS: Ent.CARD, _CREATURES: Ent.CREATURE, _RELIC
             _PFOE: Ent.PUB_FOE_PASSIVE, _PCREX: Ent.PUB_CARD_ROW_EXTRA,
             _PMNO: Ent.PUB_MAP_NODE_ODDS, _PPM: Ent.PUB_PARENT_MENU,
             _POT_CALC: Ent.POT_CALC, _CARD_X_CALC: Ent.CARD_X_CALC, _FOE_CALC5: Ent.FOE_CALC5,
-            _FOE_CALC6: Ent.FOE_CALC6, _TURN_CALC6: Ent.TURN_CALC6}
+            _FOE_CALC6: Ent.FOE_CALC6, _TURN_CALC6: Ent.TURN_CALC6,
+            _CALC6R6_RUN: Ent.CALC6R6_RUN, _FOE_CALC6R6: Ent.FOE_CALC6R6}
 _ENT_OF_TAB = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS, _VARS, _ACTIONS))
 # forecast (pooled only): GLOBAL DECISION | tok tables | POWERS INTENTS REFS FORECAST | VARS | ACTIONS
 _BT_TABS_FC = _BT_TABS + (_FORECAST,)
@@ -1221,6 +1262,11 @@ _BT_TABS_C6 = _BT_TABS_C5 + (_FOE_CALC6, _TURN_CALC6)
 _SEG_TABS_C6 = _BT_TABS_C6 + (_VARS, _ACTIONS)
 _ENT_OF_TAB_C6 = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS_C6, _VARS, _ACTIONS))
 _BT_TABS_C6_A, _SEG_TABS_C6_A = np.array(_BT_TABS_C6, np.int64), np.array(_SEG_TABS_C6, np.int64)
+# calc6r6_inputs (pooled only): ... | TURN_CALC6 CALC6R6_RUN FOE_CALC6R6 | VARS | ACTIONS
+_BT_TABS_C6R6 = _BT_TABS_C6 + (_CALC6R6_RUN, _FOE_CALC6R6)
+_SEG_TABS_C6R6 = _BT_TABS_C6R6 + (_VARS, _ACTIONS)
+_ENT_OF_TAB_C6R6 = tuple((t, int(_TAB_ENT[t])) for t in (*_BT_TABS_C6R6, _VARS, _ACTIONS))
+_BT_TABS_C6R6_A, _SEG_TABS_C6R6_A = np.array(_BT_TABS_C6R6, np.int64), np.array(_SEG_TABS_C6R6, np.int64)
 
 
 def _seg_arrays(seg_tabs: tuple[int, ...], pooled: bool, n_tab: int = N_TABLES) -> tuple[NDArray[np.int8], I64]:
@@ -1240,6 +1286,7 @@ _SEG_ENT_SR, _SEG_OF_TAB_SR = _seg_arrays(_SEG_TABS_SR, True, _N_TAB_SR)
 _SEG_ENT_PV2, _SEG_OF_TAB_PV2 = _seg_arrays(_SEG_TABS_PV2, True, _N_TAB_PV2)
 _SEG_ENT_C5, _SEG_OF_TAB_C5 = _seg_arrays(_SEG_TABS_C5, True, _N_TAB_C5)
 _SEG_ENT_C6, _SEG_OF_TAB_C6 = _seg_arrays(_SEG_TABS_C6, True, _N_TAB_C6)
+_SEG_ENT_C6R6, _SEG_OF_TAB_C6R6 = _seg_arrays(_SEG_TABS_C6R6, True, _N_TAB_C6R6)
 
 # table columns read by the derived slots / relations of each entity type (besides its slot columns)
 _EXTRA: Mapping[Ent, tuple[int, ...]] = {
@@ -1266,6 +1313,7 @@ _EXTRA: Mapping[Ent, tuple[int, ...]] = {
     Ent.FOE_CALC5: (_FC5_OR,),
     Ent.FOE_CALC6: (_FC6_OR, _FC6_FLAGS),
     Ent.TURN_CALC6: (_TC6_OR,),
+    Ent.FOE_CALC6R6: (_F66_OR,),
     Ent.REF: (_RF_CAT, _RF_VOC, _RF_OT, _RF_OR, _RF_ET, _RF_ER),
     Ent.VAR: (_V_OWNER_T, _V_OWNER_R, _V_TGT),
     Ent.ACTION: (_A_SRC_T, _A_SRC_R, _A_TGT, _A_SEAT),
@@ -1334,6 +1382,14 @@ def _frame_bytes(f: Frame) -> bytes | bytearray | memoryview:
             parts.append(np.array([tid, a.shape[0], CALC6_N_COLS[k], off + DIR_STRIDE * WORD, f.c6_hash[k]], np.int32))
             parts.append(a.ravel())
             off += DIR_STRIDE * WORD + a.size * WORD
+    if f.c6r6_rows is not None:
+        assert f.c6r6_hash is not None
+        for k in range(2):
+            tid = CALC6R6_TABLES[k]
+            a = cast(I32, f.calc6r6_table(k))
+            parts.append(np.array([tid, a.shape[0], CALC6R6_N_COLS[k], off + DIR_STRIDE * WORD, f.c6r6_hash[k]], np.int32))
+            parts.append(a.ravel())
+            off += DIR_STRIDE * WORD + a.size * WORD
     hd = f.hdraw
     if hd is not None:  # the HDRAW trailer closes the chain (never read by the tokenizer: notes/critic/contract.md 1.2)
         parts.append(np.array([HDRAW_TABLE, hd.shape[0], HDRAW_N_COLS, off + DIR_STRIDE * WORD, f.hd_hash], np.int32))
@@ -1343,7 +1399,7 @@ def _frame_bytes(f: Frame) -> bytes | bytearray | memoryview:
     return np.concatenate(parts).astype("<i4").tobytes()
 
 
-_NATIVE_VERSION = 11
+_NATIVE_VERSION = 12
 
 
 def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
@@ -1378,9 +1434,9 @@ def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
         int(Ent.GLOBAL), int(Ent.DECISION),
         len(L.creature_off), len(L.opt_key_off), len(L.ref_off),
         *N_COLS, FORECAST_N_COLS, *CALC_N_COLS, AHEAD_SLOTS, STRUCT_REF_N_COLS, *PUB_V2_N_COLS, *CALC5_N_COLS,
-        *CALC6_N_COLS,
-        *_SEG_TABS_C6,
-        *(int(_TAB_ENT[t]) for t in _SEG_TABS_C6),
+        *CALC6_N_COLS, *CALC6R6_N_COLS,
+        *_SEG_TABS_C6R6,
+        *(int(_TAB_ENT[t]) for t in _SEG_TABS_C6R6),
         int(tok.config.mend_target), int(tok.config.coop_features),
         d[Ent.OPTION]["vote_count"] if tok.config.coop_features else -1,
         int(G.SEAT_SCREEN0), int(G.SEAT_STATUS0), int(SeatCol.SEAT), int(OptionCol.FLAGS),
@@ -1428,6 +1484,12 @@ def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
         d[Ent.FOE_CALC6]["flags_lo"] if tok.config.calc6_inputs else -1,
         d[Ent.FOE_CALC6]["flags_hi"] if tok.config.calc6_inputs else -1,
         _TC6_OR,
+        # version 12 (Calc6r6): opt-in Tables 32-33 (CALC6R6_RUN, FOE_CALC6R6)
+        int(tok.config.calc6r6_inputs), _CALC6R6_RUN, _FOE_CALC6R6,
+        CALC6R6_RUN_TABLE, FOE_CALC6R6_TABLE,
+        CALC6R6_RUN_N_COLS, FOE_CALC6R6_N_COLS,
+        CALC6R6_RUN_MAX_ROWS, FOE_CALC6R6_MAX_ROWS,
+        _F66_OR,
     ]
     vals[0] = len(vals)
     if _native is not None and (len(vals) != _native.N_PARAMS or _native.VERSION != _NATIVE_VERSION):
@@ -1437,6 +1499,17 @@ def _native_params(tok: "Tokenizer") -> tuple[I64, I64, I64, I64]:
     progn = np.zeros(N_ENT, np.int64)
     for e in Ent:
         cols = [int(c) for c in L.slot_cols[e]]
+        if e == Ent.GLOBAL and "sel_enchant_id" in d[Ent.GLOBAL]:
+            se_id_slot = d[Ent.GLOBAL]["sel_enchant_id"]
+            se_amt_slot = d[Ent.GLOBAL]["sel_enchant_amount"]
+            # Pad intermediate derived slots (kind_sub [, act_dominion, act_dominion_flags]) with 0:
+            # spire_native.c unconditionally overwrites all of them immediately after the prog loop.
+            while len(cols) < se_id_slot:
+                cols.append(0)
+            cols.append(int(G.SEL_ENCHANT_ID))
+            assert len(cols) - 1 == se_id_slot
+            cols.append(int(G.SEL_ENCHANT_AMOUNT))
+            assert len(cols) - 1 == se_amt_slot
         prog[e, : len(cols)] = cols
         progn[e] = len(cols)
     poly = np.concatenate([L.creature_off, L.creature_rows, L.opt_key_off, L.opt_key_rows, L.ref_off, L.ref_rows])
@@ -1597,9 +1670,10 @@ class Tokenizer:
                                      route_summary=config.route_summary, second_boss_table=config.second_boss_table,
                                      rules_mode=config.rules_mode, structured_obs=config.structured_obs,
                                      public_inputs_v2=config.public_inputs_v2, calc5_inputs=config.calc5_inputs,
-                                     calc6_inputs=config.calc6_inputs)
+                                     calc6_inputs=config.calc6_inputs, calc6r6_inputs=config.calc6r6_inputs)
         # tables the batch encoder reads (unused intermediate slots have 0 rows)
-        self._n_tab = (_N_TAB_C6 if config.calc6_inputs else
+        self._n_tab = (_N_TAB_C6R6 if config.calc6r6_inputs else
+                       _N_TAB_C6 if config.calc6_inputs else
                        _N_TAB_C5 if config.calc5_inputs else
                        _N_TAB_PV2 if config.public_inputs_v2 else _N_TAB_SR if config.structured_obs else
                        _N_TAB_AH if config.route_summary else _N_TAB_ALL if config.calc else
@@ -1625,6 +1699,7 @@ class Tokenizer:
         self._d_ref = d[Ent.REF]["vocab"]
         self._d_pot_calc = (d[Ent.POT_CALC]["flags_lo"], d[Ent.POT_CALC]["flags_hi"]) if config.calc5_inputs else (-1, -1)
         self._d_act_dom = (d[Ent.GLOBAL]["act_dominion"], d[Ent.GLOBAL]["act_dominion_flags"]) if config.calc5_inputs else (-1, -1)
+        self._d_sel_enchant = (d[Ent.GLOBAL]["sel_enchant_id"], d[Ent.GLOBAL]["sel_enchant_amount"]) if "sel_enchant_id" in d[Ent.GLOBAL] else (-1, -1)
         self._d_foe_calc6 = (d[Ent.FOE_CALC6]["flags_lo"], d[Ent.FOE_CALC6]["flags_hi"]) if config.calc6_inputs else (-1, -1)
         self._st = {cat: off for cat, (off, _, _) in L.static.items()}
         self._st_rows = {cat: rows for cat, (_, rows, _) in L.static.items()}
@@ -1716,6 +1791,8 @@ class Tokenizer:
             allowed = {d + k for d in allowed for k in (0, 3)}
         if self.config.calc6_inputs:
             allowed = {d + k for d in allowed for k in (0, 2)}
+        if self.config.calc6r6_inputs:
+            allowed = {d + k for d in allowed for k in (0, 2)}
         ok = np.zeros(B, dtype=np.bool_)
         for a_diff in allowed:
             ok |= diff == a_diff
@@ -1723,7 +1800,7 @@ class Tokenizer:
             f"frames with N_TABLES {np.unique(ntabs).tolist()} for tokenizer.forecast={self.config.forecast} "
             f"calc={self.config.calc} allow_hidden={self._allow_hidden} structured_obs={self.config.structured_obs} "
             f"public_inputs_v2={self.config.public_inputs_v2} calc5_inputs={self.config.calc5_inputs} "
-            f"calc6_inputs={self.config.calc6_inputs}"
+            f"calc6_inputs={self.config.calc6_inputs} calc6r6_inputs={self.config.calc6r6_inputs}"
         )
         if self._nat is not None:
             return self._encode_native(W, fb, lens, sort)
@@ -1794,7 +1871,8 @@ class Tokenizer:
         C = D[:, :, 1].astype(np.int64)  # rows per table
         A = fb[:, None] + (D[:, :, 3] >> 2)  # absolute word of each table's row 0
         ncols = _NCOLS_A
-        if self.config.structured_obs or self.config.public_inputs_v2 or self.config.calc5_inputs or self.config.calc6_inputs:
+        if (self.config.structured_obs or self.config.public_inputs_v2 or self.config.calc5_inputs
+                or self.config.calc6_inputs or self.config.calc6r6_inputs):
             fend = fb + lens
             x = fb + _DATA_W0 + (C * _NCOLS_A).sum(1)
             CX = np.zeros((B, 4), np.int64)
@@ -1897,10 +1975,29 @@ class Tokenizer:
                         xc6 = AC6[has_c6, k] + CC6[has_c6, k] * nc
                     x[has_c6] = xc6
                     rem[has_c6] -= 2
+            CC6R6 = np.zeros((B, 2), np.int64)
+            AC6R6 = np.repeat(fb[:, None], 2, 1)
+            if self.config.calc6r6_inputs:
+                can_r6 = (rem >= 2) & (x + DIR_STRIDE <= fend)
+                xr6_peek = np.where(can_r6, x, fb)
+                has_r6 = can_r6 & (W[xr6_peek] == CALC6R6_RUN_TABLE)
+                if has_r6.any():
+                    xr6 = x[has_r6]
+                    fbr6 = fb[has_r6]
+                    for k in range(2):
+                        tid, nc, cap = CALC6R6_TABLES[k], CALC6R6_N_COLS[k], CALC6R6_MAX_ROWS[k]
+                        DR6 = W[xr6[:, None] + np.arange(DIR_STRIDE)]
+                        assert (DR6[:, 0] == tid).all() and (DR6[:, 2] == nc).all()
+                        assert (DR6[:, 1] >= 0).all() and (DR6[:, 1] <= cap).all()
+                        CC6R6[has_r6, k] = DR6[:, 1]
+                        AC6R6[has_r6, k] = fbr6 + (DR6[:, 3] >> 2)
+                        xr6 = AC6R6[has_r6, k] + CC6R6[has_r6, k] * nc
+                    x[has_r6] = xr6
+                    rem[has_r6] -= 2
             assert (rem == 0).all(), (
                 f"unparsed trailer tables (rem={rem.tolist()}) for structured_obs={self.config.structured_obs} "
                 f"public_inputs_v2={self.config.public_inputs_v2} calc5_inputs={self.config.calc5_inputs} "
-                f"calc6_inputs={self.config.calc6_inputs}"
+                f"calc6_inputs={self.config.calc6_inputs} calc6r6_inputs={self.config.calc6r6_inputs}"
             )
             if self._allow_hidden:
                 assert (x + DIR_STRIDE <= fend).all()
@@ -1955,27 +2052,34 @@ class Tokenizer:
             A = np.concatenate([A, (W.shape[0] + AHEAD_SLOTS * ar_b)[:, None]], 1)
             W = np.concatenate([W, AH.ravel()])
             ncols = _NCOLS_A21
-        elif self.config.structured_obs or self.config.public_inputs_v2 or self.config.calc5_inputs or self.config.calc6_inputs:
+        elif (self.config.structured_obs or self.config.public_inputs_v2 or self.config.calc5_inputs
+              or self.config.calc6_inputs or self.config.calc6r6_inputs):
             # Pad absent AHEAD slot (table 20) with 0 rows so _SREF always lives at slot 21.
             C = np.concatenate([C, np.zeros((B, 1), np.int64)], 1)
             A = np.concatenate([A, fb[:, None]], 1)
             ncols = _NCOLS_A21
-        if self.config.structured_obs or self.config.public_inputs_v2 or self.config.calc5_inputs or self.config.calc6_inputs:
+        if (self.config.structured_obs or self.config.public_inputs_v2 or self.config.calc5_inputs
+                or self.config.calc6_inputs or self.config.calc6r6_inputs):
             C = np.concatenate([C, CS], 1)
             A = np.concatenate([A, AS], 1)
             ncols = _NCOLS_A22
-        if self.config.public_inputs_v2 or self.config.calc5_inputs or self.config.calc6_inputs:
+        if (self.config.public_inputs_v2 or self.config.calc5_inputs
+                or self.config.calc6_inputs or self.config.calc6r6_inputs):
             C = np.concatenate([C, CP], 1)
             A = np.concatenate([A, AP], 1)
             ncols = _NCOLS_A28
-        if self.config.calc5_inputs or self.config.calc6_inputs:
+        if self.config.calc5_inputs or self.config.calc6_inputs or self.config.calc6r6_inputs:
             C = np.concatenate([C, CC5], 1)
             A = np.concatenate([A, AC5], 1)
             ncols = _NCOLS_A31
-        if self.config.calc6_inputs:
+        if self.config.calc6_inputs or self.config.calc6r6_inputs:
             C = np.concatenate([C, CC6], 1)
             A = np.concatenate([A, AC6], 1)
             ncols = _NCOLS_A33
+        if self.config.calc6r6_inputs:
+            C = np.concatenate([C, CC6R6], 1)
+            A = np.concatenate([A, AC6R6], 1)
+            ncols = _NCOLS_A35
 
         # ---- every table row of every frame, table-major then frame (one pass for all tables)
         L_run = C.T.ravel()
@@ -2022,7 +2126,10 @@ class Tokenizer:
         if pooled:
             seg_tabs = _SEG_TABS_POOLED_A
             seg_ent, seg_of_tab = _SEG_ENT_POOLED, _SEG_OF_TAB_POOLED
-            if self.config.calc6_inputs:
+            if self.config.calc6r6_inputs:
+                seg_tabs, bt_tabs, ent_of_tab = _SEG_TABS_C6R6_A, _BT_TABS_C6R6_A, _ENT_OF_TAB_C6R6
+                seg_ent, seg_of_tab = _SEG_ENT_C6R6, _SEG_OF_TAB_C6R6
+            elif self.config.calc6_inputs:
                 seg_tabs, bt_tabs, ent_of_tab = _SEG_TABS_C6_A, _BT_TABS_C6_A, _ENT_OF_TAB_C6
                 seg_ent, seg_of_tab = _SEG_ENT_C6, _SEG_OF_TAB_C6
             elif self.config.calc5_inputs:
@@ -2092,6 +2199,10 @@ class Tokenizer:
             d_dom, d_dom_fl = self._d_act_dom
             Y[:, d_dom] = GL[:, int(G.ACT_DOMINION)]
             Y[:, d_dom_fl] = GL[:, int(G.ACT_DOMINION_FLAGS)]
+        if self._d_sel_enchant[0] >= 0:
+            d_se_id, d_se_amt = self._d_sel_enchant
+            Y[:, d_se_id] = GL[:, int(G.SEL_ENCHANT_ID)]
+            Y[:, d_se_amt] = GL[:, int(G.SEL_ENCHANT_AMOUNT)]
         put(g0, Y, self._k[int(Ent.GLOBAL)])
         Y = GL[:, prog[int(Ent.DECISION)]]
         cat, sid = GL[:, _G_PCAT], GL[:, _G_PSID]
@@ -2249,6 +2360,12 @@ class Tokenizer:
                 rel[r, 0] = np.where(ok, bt_cre[f] + orow, -1)
             elif t == _TURN_CALC6:
                 orow = Y[:, ex[_TC6_OR]]
+                ok = (orow >= 0) & (orow < C[f, _CREATURES])
+                rel[r, 0] = np.where(ok, bt_cre[f] + orow, -1)
+            elif t == _CALC6R6_RUN:
+                rel[r, 0] = 0
+            elif t == _FOE_CALC6R6:
+                orow = Y[:, ex[_F66_OR]]
                 ok = (orow >= 0) & (orow < C[f, _CREATURES])
                 rel[r, 0] = np.where(ok, bt_cre[f] + orow, -1)
             elif t == _REFS:

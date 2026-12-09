@@ -19,6 +19,33 @@ namespace SpireAdvisor.Advisor;
 public sealed class FrameSource
 {
     public const int ResetFlags = 795;
+    public const int Calc6r4ResetFlags = 134216475;
+    public const int Calc6r6ResetFlags = 268434203;
+
+    /// <summary>
+    /// Bitmask of all single-seat RESET flags supported by this encoder (v1..Calc6r6, including bit 27 = Calc6r6Truth).
+    /// </summary>
+    public const int SupportedResetFlagsMask =
+        0x3F
+        | ResetFlag.Forecast
+        | ResetFlag.Calc
+        | ResetFlag.KnownDrawPositions
+        | ResetFlag.StructuredRefs
+        | ResetFlag.PublicInputsV2
+        | ResetFlag.CalcTainted
+        | ResetFlag.CalcWitheringPresence
+        | ResetFlag.CalcSteamEruption
+        | ResetFlag.CalcFoolDoubleBlock
+        | ResetFlag.CalcFoolStretchOnce
+        | ResetFlag.CalcReplayPowers
+        | ResetFlag.CalcOnceModifiers
+        | ResetFlag.CalcBlockAndLethalGuards
+        | ResetFlag.CalcNecroRegentTruth
+        | ResetFlag.CalcClassTruthMisc
+        | ResetFlag.Calc4Truth
+        | ResetFlag.Calc5Truth
+        | ResetFlag.Calc6Truth
+        | ResetFlag.Calc6r6Truth;
 
     public readonly VocabSet Vocab;
     public readonly int CatalogHash;
@@ -52,6 +79,16 @@ public sealed class FrameSource
             throw new InvalidOperationException($"catalog {cp} does not belong to vocabulary 0x{unchecked((uint)Vocab.Hash):X8}");
         }
         ModdedModelCount = InspectModdedModels();
+        string locPath = Path.Combine(vocabDir, "fair-localization-eng.json");
+        int engEntries = LocText.LoadEnglishBaseline(locPath);
+        if (engEntries > 0)
+        {
+            Log.Info($"LocText loaded {engEntries} English baseline entries from {locPath}");
+        }
+        else
+        {
+            Log.Warn($"LocText English baseline not loaded ({locPath}); falling back to live LocManager");
+        }
         Templates tpl = new Templates();
         EffectiveResetFlags = SanitizeResetFlags(ResetFlags);
         Encoder = new ObsEncoder(Vocab, tpl) { CatalogHash = CatalogHash, Options = EncoderOptions.FromResetFlags(EffectiveResetFlags, 0, -1) };
@@ -116,18 +153,23 @@ public sealed class FrameSource
     /// Updates the encoder's RESET flags dynamically to match the active server model (e.g. 795 legacy, 6939
     /// with KnownDrawPositions + StructuredRefs Table 20, 8987 / 15131 with PublicInputsV2 Tables 21-26,
     /// 16775963 with Calc3 truth fixes, 33553179 with Calc4 truth + event STRUCT_REF fixes,
-    /// 67107611 with Calc5 Tables 27-29 + ActDominion, or 134216475 with Calc6/Calc6r4 Tables 30-31 + Orb/Boss truth).
+    /// 67107611 with Calc5 Tables 27-29 + ActDominion, 134216475 with Calc6/Calc6r4 Tables 30-31 + Orb/Boss truth,
+    /// or 268434203 with Calc6r6 Tables 32-33 + Calc6r5 dynamic/potion + GrabBag/Odds/Tender/Flutter truth).
     /// Returns true if the flags changed.
     /// </summary>
-    private static int SanitizeResetFlags(int flags)
+    public static int SanitizeResetFlags(int flags)
     {
-        // Fail closed: never emit KnownDrawPositions (bit 11) unless all 14 draw-pile hooks installed cleanly.
+        // Keep only defined single-seat flags supported by this encoder (explicitly allowing bit 27 = Calc6r6Truth).
+        flags &= SupportedResetFlagsMask;
+        // Fail closed: never emit KnownDrawPositions (bit 11) unless all 15 draw-pile hooks installed cleanly.
         if (!DrawKnowledgeTracker.IsFullyInstalled)
         {
             flags &= ~ResetFlag.KnownDrawPositions;
         }
         return flags;
     }
+
+    public bool ApplyResetFlags(int flags) => SetResetFlags(flags);
 
     public bool SetResetFlags(int flags)
     {
@@ -139,7 +181,15 @@ public sealed class FrameSource
         int effective = SanitizeResetFlags(flags);
         if (effective != flags)
         {
-            Log.Warn($"DrawKnowledgeTracker not fully installed; masking off KnownDrawPositions (bit 11): requested={flags}, effective={effective}");
+            int strippedUnsupported = flags & ~SupportedResetFlagsMask;
+            if (strippedUnsupported != 0)
+            {
+                Log.Warn($"masking unsupported reset_flags bits 0x{strippedUnsupported:X}: requested={flags}, effective={effective}");
+            }
+            if (!DrawKnowledgeTracker.IsFullyInstalled && (flags & ResetFlag.KnownDrawPositions) != 0)
+            {
+                Log.Warn($"DrawKnowledgeTracker not fully installed; masking off KnownDrawPositions (bit 11): requested={flags}, effective={effective}");
+            }
         }
         EffectiveResetFlags = effective;
         Encoder.Options = EncoderOptions.FromResetFlags(effective, 0, -1);
@@ -154,7 +204,10 @@ public sealed class FrameSource
             Encoder.Options.KnownDrawPositions = false;
             d.Episode?.DrawKnowledge.Clear();
         }
-        Encoder.EncodeDecision(d, episodeId, stepId, autoSteps);
+        using (PreviewCloneGuard.Enter(d))
+        {
+            Encoder.EncodeDecision(d, episodeId, stepId, autoSteps);
+        }
         return Encoder.Payload.ToArray();
     }
 

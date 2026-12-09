@@ -39,6 +39,7 @@ public sealed class Config
     // ---- Watchable Auto-Play (ALL OFF by default; press F10 in-game to toggle) ----
     [JsonPropertyName("autoplay_enabled")] public bool AutoplayEnabled { get; set; } = false;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
+    [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_character")] public string AutoplayCharacter { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_ascension")] public int AutoplayAscension { get; set; } = -1;
     [JsonPropertyName("autoplay_delay_combat_card_ms")] public int AutoplayDelayCombatCardMs { get; set; } = 650;
@@ -70,6 +71,21 @@ public sealed class Config
 
     private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
 
+    public static string NormalizeAutoplayGameMode(string? mode)
+    {
+        if (string.IsNullOrWhiteSpace(mode))
+        {
+            return "AUTO";
+        }
+        return mode.Trim().ToUpperInvariant() switch
+        {
+            "AUTO" => "AUTO",
+            "STANDARD" => "STANDARD",
+            "DREAD" => "DREAD",
+            _ => "AUTO",
+        };
+    }
+
     public void ClampTimings()
     {
         ServerHost = string.IsNullOrWhiteSpace(ServerHost) ? "127.0.0.1" : ServerHost.Trim();
@@ -78,6 +94,7 @@ public sealed class Config
         HudScale = float.IsFinite(HudScale) ? Math.Clamp(HudScale, 0.65f, 1.8f) : 1.0f;
         TopN = Math.Clamp(TopN, 1, 16);
         HighlightTopK = Math.Clamp(HighlightTopK, 0, 16);
+        AutoplayGameMode = NormalizeAutoplayGameMode(AutoplayGameMode);
         AutoplayCharacter = string.IsNullOrWhiteSpace(AutoplayCharacter) ? "AUTO" : AutoplayCharacter.Trim().ToUpperInvariant();
         AutoplayAscension = Math.Clamp(AutoplayAscension, -1, 10);
         ScanIntervalMs = Math.Clamp(ScanIntervalMs, 30, 2000);
@@ -105,6 +122,7 @@ public sealed class Config
         ShowExplanations = d.ShowExplanations;
         ShowHighlightReasons = d.ShowHighlightReasons;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
+        AutoplayGameMode = d.AutoplayGameMode;
         AutoplayCharacter = d.AutoplayCharacter;
         AutoplayAscension = d.AutoplayAscension;
         BackgroundKeepAlive = d.BackgroundKeepAlive;

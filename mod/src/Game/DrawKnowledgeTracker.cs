@@ -92,7 +92,7 @@ public static class DrawKnowledgeTracker
         }
     }
 
-    public const int ExpectedPatchCount = 14;
+    public const int ExpectedPatchCount = 15;
     private const string HarmonyId = "yuuluo.spireadvisor.drawknowledge";
 
     private static readonly AsyncLocal<DrawOpContext?> _op = new AsyncLocal<DrawOpContext?>();
@@ -139,6 +139,10 @@ public static class DrawKnowledgeTracker
 
         Patch(h, typeof(Hook), nameof(Hook.AfterCardDrawn),
             new[] { typeof(ICombatState), typeof(PlayerChoiceContext), typeof(CardModel), typeof(bool) },
+            prefix: nameof(ClearOpPrefix), postfix: nameof(ClearOpPostfix));
+
+        Patch(h, typeof(Hook), nameof(Hook.AfterShuffle),
+            new[] { typeof(ICombatState), typeof(PlayerChoiceContext), typeof(Player) },
             prefix: nameof(ClearOpPrefix), postfix: nameof(ClearOpPostfix));
 
         Patch(h, typeof(CardPileCmd), nameof(CardPileCmd.AutoPlayFromDrawPile),
@@ -222,7 +226,7 @@ public static class DrawKnowledgeTracker
         }
     }
 
-    private static RunContext? CurrentCtx() => IsFullyInstalled ? Entry.Loop?.CurrentRunContext : null;
+    private static RunContext? CurrentCtx() => IsFullyInstalled ? Entry.Loop?.CurrentRunContextFromHook : null;
 
     // -----------------------------------------------------------------------------------------------------
     //  1. Initial combat shuffle (CardPile.RandomizeOrderInternal)

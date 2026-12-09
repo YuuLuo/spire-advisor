@@ -25,7 +25,7 @@ namespace SpireAdvisor;
 [ModInitializer("Init")]
 public static class Entry
 {
-    public const string Version = "1.7.4";
+    public const string Version = "1.8.0";
 
     public static string ModDir = "";
     public static string DataDir = "";
@@ -66,6 +66,8 @@ public static class Entry
             Harmony h = new Harmony("yuuluo.spireadvisor");
             TryInstallPatch("SelectionCapture", () => SelectionCapture.Install(h));
             TryInstallPatch("IntentTracker", () => IntentTracker.Install(h));
+            TryInstallPatch("PreviewCloneGuard", () => PreviewCloneGuard.Install(h));
+            TryInstallPatch("AsyncActivityTracker", () => AsyncActivityTracker.Install(h));
             TryInstallPatch("DrawKnowledgeTracker", () => DrawKnowledgeTracker.Install(h));
             TryInstallPatch("InputLog", () => InputLog.Install(h));
             TryInstallPatch("BackgroundGuard", () => BackgroundGuard.Install(h));

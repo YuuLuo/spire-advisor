@@ -1,7 +1,7 @@
 # Modelib.SpireNet — SpireNet Adapter & 6-Role Model Mod for Modelib
 
 **`Modelib.SpireNet`** 是一个独立的轻量 Modelib Mod（**不含 `.pt` 权重**，Steam 创意工坊 ID：**[`3848827266`](https://steamcommunity.com/sharedfiles/filedetails/?id=3848827266)**，依赖 **`Modelib >= 0.10.0`** [`3848138220`](https://steamcommunity.com/sharedfiles/filedetails/?id=3848138220)）：
-- **自带独立编码器插件**（`"modelib_adapter": {"assembly": "adapter/SpireNetAdapter.dll"}`）：直接复用本仓库 `mod/HostSrc/` 最新 **v0.114.0 Calc4** 公平观测编码器（`DrawPileKnowledge` 按 `RunState` 共享，钩子装不全 fail-closed 回滚并屏蔽已知牌位）。
+- **自带独立编码器插件**（`"modelib_adapter": {"assembly": "adapter/SpireNetAdapter.dll"}`）：直接复用本仓库 `mod/HostSrc/` 最新 **v0.114.0 Calc6/Calc6r4** 公平观测编码器（支持 `795 / 6939 / 15131 / 16775963 / 33553179 / 67107611 / 134216475`，`DrawPileKnowledge` 按 `RunState` 共享，钩子装不全 fail-closed 回滚并屏蔽已知牌位）。
 - **自带全 6 角色自动热切模型包**（`"modelib_model"`：`play` + `advise`）：无需 `.modelpack`，直接读取从 [SpireNet GitHub Releases](https://github.com/YuuLuo/spirenet/releases) 下载的裸 `.pt` 权重！
 
 ## 安装与使用（玩家）
@@ -26,4 +26,4 @@ pytest -v modelib-mod/tests/test_modelib_mod.py
 # 详见 modelib-mod/tests/ParityVerifier/ParityVerifier.csproj
 ```
 
-产物输出至 `dist\Modelib.SpireNet\` 及 `dist\Modelib.SpireNet-v1.6.2-STS2-v0.114.0.zip`（不包含 `tests/` 目录与任何游戏 DLL / `.pt` 权重）。
+产物输出至 `dist\Modelib.SpireNet\` 及 `dist\Modelib.SpireNet-v1.6.3-STS2-v0.114.0.zip`（不包含 `tests/` 目录与任何游戏 DLL / `.pt` 权重）。

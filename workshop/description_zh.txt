@@ -1,15 +1,15 @@
-[h1]SpireAdvisor v1.7.3 — 《杀戮尖塔2》全 6 角色实时 AI 决策顾问 & 可观赏自动爬塔 Mod[/h1]
+[h1]SpireAdvisor v1.8.0 — 《杀戮尖塔2》全 6 角色实时 AI 决策顾问 & 可观赏自动爬塔 Mod[/h1]
 
-[b]SpireAdvisor[/b] 是一款面向《杀戮尖塔2》（Slay the Spire 2，v0.114.0）的实时 AI 决策顾问与自动爬塔 Mod。接入开源 [url=https://github.com/YuuLuo/spirenet]SpireNet[/url] 强化学习模型，完整支持全 6 个角色（铁甲战士 / 静默猎手 / 故障机器人 / 储君 / 亡灵契约师 / 愚者）标准模式与恐惧模式（Dread）最新权重，在每个决策点实时展示出牌/选牌/路线/商店胜率推荐，并支持一键可观赏自动爬塔。
+[b]SpireAdvisor[/b] 是一款面向《杀戮尖塔2》（Slay the Spire 2，v0.114.0）的实时 AI 决策顾问与自动爬塔 Mod。接入开源 [url=https://github.com/YuuLuo/spirenet]SpireNet[/url] 强化学习模型，完整支持最新 [code]Calc6r6[/code] 与全 6 个角色（铁甲战士 / 静默猎手 / 故障机器人 / 储君 / 亡灵契约师 / 愚者）标准模式与恐惧模式（Dread）最新权重，在每个决策点实时展示出牌/选牌/路线/商店胜率推荐，并支持一键可观赏自动爬塔。
 
 [b]内置本地推理服务，零 Python 开箱即用：开游戏自动启动，关游戏自动退出零残留！[/b]
 
-[h2]🆕 v1.7.3 主要更新与修复（含 v1.7.0–v1.7.2）[/h2]
+[h2]🆕 v1.8.0 主要更新与修复（含 v1.7.4–v1.7.5）[/h2]
 [list]
-[*][b]修复潘多拉魔盒 RNG 二次消耗 Bug（v1.7.3）[/b]：修复 [code]DrawKnowledgeTracker.TransformPrefix[/code]（及 [code]UpgradePrefix / CmdAddPrefix[/code]）提前遍历原版延迟 LINQ 迭代器导致潘多拉魔盒转牌 RNG 多抽一轮的问题；改为战斗外直接跳过 + Harmony [code]ref[/code] 单次物化，100% 保证与原版种子和随机序列一致。
-[*][b]全 6 角色 1207 专精控制模块完整支持（v1.7.2）[/b]：内置纯 Python 跨平台实现 [code]fool_control_v1[/code]（84% 胜率愚者）、[code]defect_detail_v1[/code]（12 层机器人）及铁甲/静默/储君/亡灵 [code]control_v1/v2[/code]，与训练侧 0 误差 bit-exact 对齐，支持 6 角色最新 1207 权重与恐惧模式 [code]orb_control_v1[/code]，同时 100% 向下兼容 [code]w3ult / 1130all / v2.1 / v2.0[/code]。
-[*][b]Apple M1 / macOS MPS 兼容修复（v1.7.1）[/b]：清除推理路径中全部 [code]int64[/code] 原子操作，[code]--device auto[/code] 支持重载/推理异常自动回退 CPU。
-[*][b]Wave3Ult（Calc5 / Calc6 / Calc6r4）与交互修复（v1.7.0）[/b]：同步 35 个 Calc6r4 公平观测编码文件；修复潘多拉魔盒只读展示界面自动确认卡住、以及污浊药水商店与大地图可用性判定。
+[*][b]新增 Calc6r6 观测编码与纯 Python 推理支持（v1.8.0）[/b]：升级至 [code]calc6r6[/code]（[code]reset_flags=268434203[/code]，34 张表）并内置 6 个新架构推理模块，支持最新愚者等 Calc6r6 权重，同时 100% 动态向下兼容全部 [code]Calc6r4 / 1207 / w3ult / v2.1 / v2.0[/code] 权重。
+[*][b]修复恐惧模式自动重开与标准进阶 10 自动选模（v1.8.0）[/b]：修复打完恐惧模式（Dread）自动重开切回标准进阶 10 的问题，F11 新增「重开模式」（跟随上局 / 标准 / 恐惧）并保留轮换状态；修复同角色同时存在标准与恐惧权重时，标准进阶 10 误优先选恐惧模型的问题，现按当前对局模式自动双向热切换。
+[*][b]训练引擎逐位对拍、实时同步与跨版本校验（v1.7.5–v1.8.0）[/b]：修复 ShrinkPower 跨局缓存污染、英文词表基线与重键防护、7 处牌组来源归因、Stratagem 洗牌抽牌序、prev_step_id 防快点错配、预览取消防误封、按 M 偷看地图保记忆与 UXGuard 预推理刷新；通过跨 PyTorch 2.11–2.15 零漂移校验。
+[*][b]游戏顶栏实时胜率显示（v1.7.4）[/b]：原生融入顶部计时器左侧，隐藏 HUD（F8）时依然独立刷新，F11 可随时开关（默认开启）。
 [/list]
 
 [h2]🚀 只需 2 步即可上手（无需手动折腾 server）[/h2]

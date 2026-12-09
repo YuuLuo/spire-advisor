@@ -14,6 +14,7 @@ using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Models.Potions;
 using MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
@@ -93,7 +94,7 @@ internal sealed class SpireNetDecisionTranslator
                 break;
 
             case ModelibDecisionKind.Bundle:
-                BuildBundle(me, _bundle, _d);
+                BuildBundle(me, modelibDecision, _bundle, _d);
                 break;
 
             case ModelibDecisionKind.Rewards:
@@ -366,13 +367,38 @@ internal sealed class SpireNetDecisionTranslator
         else
         {
             var fallbackOpts = new List<CardCreationResult>();
+            var choiceAltIds = new List<string>();
             foreach (var ch in modelibDecision.Choices)
             {
                 if (ch.Kind == ActionKind.PickCardReward && ch.A is CardModel cm)
+                {
                     fallbackOpts.Add(new CardCreationResult(cm));
+                }
+                else if (ch.Kind == ActionKind.CardRewardAlt)
+                {
+                    string optId = !string.IsNullOrWhiteSpace(ch.Label) ? ch.Label.Trim() : (ch.Key ?? "");
+                    if (optId.StartsWith("ALT_", StringComparison.OrdinalIgnoreCase))
+                        optId = optId.Substring(4);
+                    if (!string.IsNullOrEmpty(optId))
+                        choiceAltIds.Add(optId);
+                }
             }
             options = fallbackOpts;
-            shownAlts = Array.Empty<CardRewardAlternative>();
+            if (reward != null)
+            {
+                shownAlts = CardRewardAlternative.Generate(reward);
+            }
+            else if (choiceAltIds.Count > 0)
+            {
+                var fallbackAlts = new List<CardRewardAlternative>(choiceAltIds.Count);
+                for (int i = 0; i < choiceAltIds.Count; i++)
+                    fallbackAlts.Add(CreateFallbackCardRewardAlt(choiceAltIds[i]));
+                shownAlts = fallbackAlts;
+            }
+            else
+            {
+                shownAlts = Array.Empty<CardRewardAlternative>();
+            }
         }
 
         exposed.Clear();
@@ -395,6 +421,15 @@ internal sealed class SpireNetDecisionTranslator
 
     private static readonly FieldInfo? CardRewardCanSkipField =
         typeof(CardReward).GetField("<CanSkip>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? CardRewardAltOptionIdField =
+        typeof(CardRewardAlternative).GetField("<OptionId>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static CardRewardAlternative CreateFallbackCardRewardAlt(string optionId)
+    {
+        var dummy = (CardRewardAlternative)RuntimeHelpers.GetUninitializedObject(typeof(CardRewardAlternative));
+        CardRewardAltOptionIdField?.SetValue(dummy, optionId);
+        return dummy;
+    }
 
     /// <summary>
     /// Creates a detached fallback <see cref="CardReward"/> carrying ONLY the two public flags read by
@@ -418,11 +453,62 @@ internal sealed class SpireNetDecisionTranslator
         return dummy;
     }
 
-    private static void BuildBundle(Player me, BundleContext context, SpireDecision d)
+    private static void BuildBundle(Player me, ModelibDecision modelibDecision, BundleContext context, SpireDecision d)
     {
         NChooseABundleSelectionScreen? screen = FindOverlay<NChooseABundleSelectionScreen>();
-        IReadOnlyList<IReadOnlyList<CardModel>> bundles = screen?._bundles ?? Array.Empty<IReadOnlyList<CardModel>>();
-        bool canSkip = screen != null && screen._skipButton != null && screen._skipButton.Visible;
+        IReadOnlyList<IReadOnlyList<CardModel>> bundles;
+        bool canSkip;
+        if (screen != null)
+        {
+            bundles = screen._bundles ?? Array.Empty<IReadOnlyList<CardModel>>();
+            canSkip = screen._canSkip;
+        }
+        else
+        {
+            var byBundle = new SortedDictionary<int, List<CardModel>>();
+            foreach (var shown in modelibDecision.Shown)
+            {
+                if (shown.Obj is not CardModel cm) continue;
+                int bIdx = shown.Zone switch
+                {
+                    Sts2Headless.Zone.Pack1 => 0,
+                    Sts2Headless.Zone.Pack2 => 1,
+                    _ => -1,
+                };
+                if (bIdx < 0) continue;
+                if (!byBundle.TryGetValue(bIdx, out var list))
+                {
+                    list = new List<CardModel>();
+                    byBundle[bIdx] = list;
+                }
+                list.Add(cm);
+            }
+            if (byBundle.Count == 0)
+            {
+                foreach (var ch in modelibDecision.Choices)
+                {
+                    if (ch.Kind != ActionKind.PickBundle) continue;
+                    int bIdx = (int)MathF.Round(ch.F0);
+                    if (bIdx < 0) bIdx = byBundle.Count;
+                    var list = new List<CardModel>();
+                    if (ch.A is IReadOnlyList<CardModel> bList) list.AddRange(bList);
+                    else if (ch.A is CardModel single) list.Add(single);
+                    byBundle[bIdx] = list;
+                }
+            }
+            var built = new List<IReadOnlyList<CardModel>>(byBundle.Count);
+            foreach (var kv in byBundle) built.Add(kv.Value);
+            bundles = built;
+            canSkip = false;
+            for (int i = 0; i < modelibDecision.Choices.Count; i++)
+            {
+                if (modelibDecision.Choices[i].Kind == ActionKind.Leave)
+                {
+                    canSkip = true;
+                    break;
+                }
+            }
+        }
 
         context.Player = me;
         context.Bundles = bundles;
@@ -457,7 +543,7 @@ internal sealed class SpireNetDecisionTranslator
             Reward r = rewards[i];
             if (r.SuccessfullySelected) continue;
             anyUntaken = true;
-            if (r is LinkedRewardSet) continue;
+            if (r is LinkedRewardSet || r.ParentRewardSet != null) continue;
             if (!IsRewardTakeEffective(r, me, run)) continue;
             d.Add(Verb.ChooseOption, 0, GameRef.OfReward(r, i), flags: r is GoldReward ? ActionFlags.AutoGold : ActionFlags.None);
         }
@@ -642,15 +728,20 @@ internal sealed class SpireNetDecisionTranslator
             PotionModel? p = slots[i];
             if (p == null || p.IsQueued || p.HasBeenRemovedFromState) continue;
             d.Add(Verb.DiscardPotion, 0, GameRef.OfPotionSlot(player, i), payload: p);
-            if (TryOutOfCombatPotionUse(p, player, out Creature? target))
+            if (TryOutOfCombatPotionUse(p, player, run, d.Kind, out Creature? target))
                 d.Add(Verb.UsePotion, 0, GameRef.OfPotionSlot(player, i), payload: target);
         }
     }
 
-    private static bool TryOutOfCombatPotionUse(PotionModel p, Player owner, out Creature? target)
+    private static bool TryOutOfCombatPotionUse(PotionModel p, Player owner, RunState run, SpireDecisionKind kind, out Creature? target)
     {
         target = null;
-        if (p.Usage != PotionUsage.AnyTime || !p.PassesCustomUsabilityCheck) return false;
+        bool customOk = p is FoulPotion
+            ? kind == SpireDecisionKind.Shop && (
+                run.CurrentRoom is MerchantRoom
+                || (run.CurrentRoom is EventRoom er && er.LocalMutableEvent is FakeMerchant fm && !fm.StartedFight))
+            : p.PassesCustomUsabilityCheck;
+        if (p.Usage != PotionUsage.AnyTime || !customOk) return false;
         TargetType tt = p.TargetType;
         Creature self = owner.Creature;
         if (tt == TargetType.AnyEnemy || p.CanThrowAtAlly()) return false;

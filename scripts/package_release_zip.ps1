@@ -60,6 +60,17 @@ $requiredBundledFiles = @(
     'vocab\v01131\removal-ratings.json',
     'server\advisor_server.py',
     'server\infer.py',
+    'server\explainer.py',
+    'server\rules\__init__.py',
+    'server\rules\defect_policy.py',
+    'server\rules\character_policies.py',
+    'server\rules\names.json',
+    'server\rules\defect_tiers.json',
+    'server\rules\silent_tiers.json',
+    'server\rules\ironclad_tiers.json',
+    'server\rules\regent_tiers.json',
+    'server\rules\necrobinder_tiers.json',
+    'server\rules\fool_tiers.json',
     'server\mirror_probe.py',
     'server\protocol.py',
     'server\ux_guard.py',
@@ -75,9 +86,15 @@ $requiredBundledFiles = @(
     'server\spire\class_deck_mech.py',
     'server\spire\combat_tactical_v2.py',
     'server\spire\pile_forecast_v1.py',
+    'server\spire\pile_forecast_v2.py',
     'server\spire\macro_obs_v1.py',
+    'server\spire\macro_pubrun_fix_v1.py',
     'server\spire\calc5_inputs.py',
     'server\spire\calc6_inputs.py',
+    'server\spire\calc6r6_inputs_v1.py',
+    'server\spire\draw_top_select_v1.py',
+    'server\spire\dominated_and_power_first_v1.py',
+    'server\spire\enchant_select_v1.py',
     'server\spire\orb_control_v1.py',
     'server\spire\fool_control_v1.py',
     'server\spire\defect_detail_v1.py',
@@ -104,6 +121,7 @@ if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force 
 New-Item -ItemType Directory -Force -Path `
     (Join-Path $pkgDir 'mod\SpireAdvisor\vocab'), `
     (Join-Path $pkgDir 'server\spire'), `
+    (Join-Path $pkgDir 'server\rules'), `
     (Join-Path $pkgDir 'vocab'), `
     (Join-Path $pkgDir 'vocab\v01131'), `
     (Join-Path $pkgDir 'models') | Out-Null
@@ -113,11 +131,14 @@ Copy-Item -Path (Join-Path $modDist '*') -Destination (Join-Path $pkgDir 'mod\Sp
 
 # 2. Lean non-broadcast Python inference server (strictly clean source files, zero __pycache__/logs)
 $serverSrc = Join-Path $repoDir 'server'
-foreach ($f in @('advisor_server.py', 'infer.py', 'mirror_probe.py', 'protocol.py', 'ux_guard.py', 'requirements.txt', 'start_server.ps1', 'start_server.sh')) {
+foreach ($f in @('advisor_server.py', 'infer.py', 'explainer.py', 'mirror_probe.py', 'protocol.py', 'ux_guard.py', 'requirements.txt', 'start_server.ps1', 'start_server.sh')) {
     Copy-Item -LiteralPath (Join-Path $serverSrc $f) -Destination (Join-Path $pkgDir "server\$f")
 }
 Get-ChildItem -LiteralPath (Join-Path $serverSrc 'spire') -Filter '*.py' -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $pkgDir "server\spire\$($_.Name)")
+}
+Get-ChildItem -LiteralPath (Join-Path $serverSrc 'rules') -File | Where-Object { $_.Extension -in '.py', '.json' } | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $pkgDir "server\rules\$($_.Name)")
 }
 
 # 3. Full v0.114.0 vocab + catalog + removal-ratings + fair-localization-eng,
@@ -142,15 +163,15 @@ $crlf = "`r`n"
 $modelsPlaceholder = @(
     '请将下载好的模型权重文件（.pt）直接放入本目录（models\）或游戏内 HUD「打开模型目录」指向的目录即可自动识别：',
     '',
-    '  - 本版本（v1.7.4，游戏 v0.114.0）在游戏顶栏对局计时器左侧新增原生风格实时胜率显示（支持 F11 开关、默认开启、独立于 F8 主面板显隐），并包含 v1.7.3 潘多拉魔盒 RNG 修复、最新 1207 全 6 角色专精控制模块（fool_control_v1 / defect_detail_v1+12L / ironclad_control_v1+v2 / silent_control_v1+v2 / regent_control_v1+v2 / necro_control_v1+v2）、Wave3Ult（Calc5/Calc6/Calc6r4）、恐惧模式（orb_control_v1）与 Apple M1/macOS MPS 零 int64 原子操作校验：',
-    '      最新 84% 胜率愚者（FOOL-s44fr4-h15-v255133-ema.pt）及全 6 角色 1207 最新控制架构权重',
-    '      标准模式全 6 角色 w3ult 与恐惧模式（Dread）最新权重（DEFECT S61 1207r4orb / SILENT S54 Dread 等）',
+    '  - 本版本（v1.8.0，游戏 v0.114.0）新增 Calc6r6（reset_flags=268434203，34 张表）编码器与纯 Python 推理架构支持（100% 向后兼容 Calc6r4 / 134216475 及更早版本），修复恐惧模式结算自动重开切回标准模式、修复标准进阶 10 自动选模误优先恐惧权重（支持标准/恐惧模式感知自动热切换），并通过跨 PyTorch 2.11–2.15 英文词表基线零漂移验证：',
+    '      支持最新 Calc6r6 愚者权重与全 6 角色 1207 专精控制/Wave3Ult（Calc5/Calc6/Calc6r4）标准权重',
+    '      支持恐惧模式（Dread）最新权重（如 DEFECT S61 Dread / SILENT S54 Dread），可与同角色标准权重共存并按当前对局模式自动切换',
     '  - 100% 向后兼容 1130all（Calc3/Calc4）、GitHub SpireNet v2.0 / v2.1 权重及旧版 v1.1（rf=795，已内置 v0.113.1 兼容表），发布页：',
     '      https://github.com/YuuLuo/spirenet/releases',
-    '  - 同一个角色请只放一个 .pt 文件（避免新旧版本混放；若同时存放标准与恐惧权重，可在 F11 设置菜单中一键手动切换）。',
+    '  - 支持同角色同时放入 1 个标准权重与 1 个恐惧权重，自动模式会按当前对局自动匹配（也可在 F11 设置菜单中手动固定）。',
     '',
     '提示：本目录支持同时放入全部 6 个角色的 .pt 权重，且支持运行时热添加新角色权重，',
-    '开局选对应角色时会自动热切换模型并动态协商观测协议（795 / 6939 / 16775963 / 33553179 / 67107611 / 134216475），无需手动改配置或重启服务！'
+    '开局选对应角色与模式时会自动热切换模型并动态协商观测协议（795 / 6939 / 16775963 / 33553179 / 67107611 / 134216475 / 268434203），无需手动改配置或重启服务！'
 ) -join $crlf
 [IO.File]::WriteAllText((Join-Path $pkgDir 'models\请把权重放这里.txt'), $modelsPlaceholder + $crlf, $utf8NoBom)
 
@@ -256,16 +277,15 @@ $lines
 } else {
 @"
 本压缩包【不含 .pt 模型权重文件】，请将下载好的角色权重直接放入模型目录即可自动识别：
-  1) 全 6 角色最新 Wave3Ult（Calc5 / Calc6 / Calc6r4）与恐惧模式（Dread / orb_control_v1）19M EMA 权重（游戏 v0.114.0）：
-       支持 铁甲战士 / 静默猎手 / 故障机器人 / 储君 / 亡灵契约师 / 愚者 全部 w3ult 权重，
-       以及恐惧模式最新权重（如 DEFECT S61 1207r4orb、SILENT S54 Dread）。
+  1) 全 6 角色最新 Calc6r6 / Wave3Ult（Calc5 / Calc6 / Calc6r4）与恐惧模式（Dread / orb_control_v1）19M EMA 权重（游戏 v0.114.0）：
+       支持 铁甲战士 / 静默猎手 / 故障机器人 / 储君 / 亡灵契约师 / 愚者 全部标准与恐惧模式权重，
+       同角色同时存放标准与恐惧权重时会自动按当前对局模式精准匹配（标准 A10 不再误选恐惧权重）。
   2) 100% 向后兼容 1130all（Calc3/Calc4）、GitHub SpireNet v2.0 / v2.1 / v1.1 权重：
        https://github.com/YuuLuo/spirenet/releases
        （已内置 v0.114.0 与 v0.113.1 兼容词表）
-  注意：同一个角色请只放一个 .pt 文件（若需同时放标准与恐惧权重，可在 F11 设置菜单中手动一键切换）。
 
 支持同时放入全部 6 个角色的 .pt 权重，并支持运行时热添加新角色权重：
-开局选对应角色时会自动热切换模型并动态协商观测协议（795 / 6939 / 16775963 / 33553179 / 67107611 / 134216475），无需手动改配置或重启服务！
+开局选对应角色与模式时会自动热切换模型并动态协商观测协议（795 / 6939 / 16775963 / 33553179 / 67107611 / 134216475 / 268434203），无需手动改配置或重启服务！
 "@
 }
 
@@ -328,7 +348,7 @@ $modelsSection
    - 自动爬塔 (F10)
    - 画面高亮 (F6)
    - 单步辅助点击 (F9)
-   - 结算后自动开新局（默认 AUTO / -1 跟随上局角色与进阶，可在设置菜单指定固定角色/A0~A10；有未完成存档时会优先继续而非放弃）
+   - 结算后自动开新局（默认 AUTO / -1 跟随上局模式、角色与进阶，支持标准与恐惧模式及恐惧轮换角色；可在设置菜单指定重开模式/固定角色/A0~A10；有未完成存档时会优先继续而非放弃）
    - 自动运行时后台保活（切出窗口不降帧、不静音）
    - 自动启停本地服务（含一键打开模型目录 / 重启服务 / 下载权重按钮）
 
@@ -349,10 +369,11 @@ $modelsSection
 --------------------------------------------------------------------
 五、v$ver 主要更新与修复
 --------------------------------------------------------------------
-  - 修复潘多拉魔盒（`PandorasBox`）RNG 二次抽取 Bug（严守 100% 零改动 RNG 原则）：
-    * 原版 `PandorasBox.AfterObtained()` 会向 `CardCmd.Transform` 传入带 `PlayerRng.Transformations` 副作用的延迟 LINQ `Select(...)`；修复 `DrawKnowledgeTracker` 的 `TransformPrefix` / `UpgradePrefix` / `CmdAddPrefix`（非战斗直接早退 + `ref` 单次物化回写），确保潘多拉魔盒与所有变牌/加牌/升级调用 100% 与原版同种子完全一致。
-  - 完整包含 v1.7.2 全部 10 个最新 1207 全 6 角色纯 Python 专精控制模块（`fool_control_v1`、`defect_detail_v1`+12L、`ironclad/silent/regent/necro_control_v1+v2`，位精确对齐 `max_logit_diff = 0.0`，支持 84.2% 愚者等最新权重）与 Apple M1/macOS MPS 零 `int64` 原子校验。
-  - 完整保留 v1.7.0/v1.7.1 全部特性（Wave3Ult Calc5/Calc6/Calc6r4、恐惧模式 `orb_control_v1`、100% 向后兼容 `1130all / v2.0 / v2.1 / rf=795`、潘多拉魔盒展示页自动确认修复、`FoulPotion` 商店/地图修复、F11 设置菜单与游戏内手动选模、ManagedServer 零 Python 自动启停与 UXGuard v6）。
+  - 新增 Calc6r6（reset_flags=268434203，34 张表）编码器与 6 个纯 Python 推理模块（calc6r6_inputs_v1 / draw_top_select_v1 / dominated_and_power_first_v1 / enchant_select_v1 / pile_forecast_v2 / macro_pubrun_fix_v1），与全部现有 Calc6r4（134216475）及历史版本权重 100% 逐字节动态兼容。
+  - 修复恐惧模式（Dread）结算后自动重开切回标准进阶 10 的问题：自动记录上局模式与轮换角色状态，完整支持通过恐惧入口重开、自动处理恐惧说明弹窗与连胜动画，并在 F11 设置新增「重开模式（跟随上局 / 标准 / 恐惧）」选项。
+  - 修复标准模式（Standard A0–A10）自动选模误优先恐惧权重的问题：区分标准/恐惧权重发现，自动按当前对局模式（标准 <-> 恐惧）热切换对应模型；F11 模型列表清晰标注 [恐惧]/[Dread] 并在手动固定模式不一致时温和提示。
+  - 通过跨 PyTorch 2.11–2.15 + 英文词表基线（fair-localization-eng.json）严格逐帧一致性验证。
+  - 完整保留 v1.7.5 全部训练引擎对拍修复（ShrinkPower 缓存污染、LocText 英文基线、prev_step_id、UiConfirmOnly、MapPeek、UXGuard 预推理等）与 v1.7.4 顶栏实时胜率、潘多拉魔盒 RNG 安全修复及全 6 角色 1207 专精控制模块。
 
 --------------------------------------------------------------------
 六、历史版本要点（v1.5.0 / v1.4.0 / v1.3.0 / v1.2.0）
@@ -406,6 +427,17 @@ foreach ($relReq in $requiredBundledFiles) {
 foreach ($relTop in @(
     'server\advisor_server.py',
     'server\infer.py',
+    'server\explainer.py',
+    'server\rules\__init__.py',
+    'server\rules\defect_policy.py',
+    'server\rules\character_policies.py',
+    'server\rules\names.json',
+    'server\rules\defect_tiers.json',
+    'server\rules\silent_tiers.json',
+    'server\rules\ironclad_tiers.json',
+    'server\rules\regent_tiers.json',
+    'server\rules\necrobinder_tiers.json',
+    'server\rules\fool_tiers.json',
     'server\mirror_probe.py',
     'server\protocol.py',
     'server\ux_guard.py',
@@ -421,9 +453,15 @@ foreach ($relTop in @(
     'server\spire\class_deck_mech.py',
     'server\spire\combat_tactical_v2.py',
     'server\spire\pile_forecast_v1.py',
+    'server\spire\pile_forecast_v2.py',
     'server\spire\macro_obs_v1.py',
+    'server\spire\macro_pubrun_fix_v1.py',
     'server\spire\calc5_inputs.py',
     'server\spire\calc6_inputs.py',
+    'server\spire\calc6r6_inputs_v1.py',
+    'server\spire\draw_top_select_v1.py',
+    'server\spire\dominated_and_power_first_v1.py',
+    'server\spire\enchant_select_v1.py',
     'server\spire\orb_control_v1.py',
     'server\spire\fool_control_v1.py',
     'server\spire\defect_detail_v1.py',

@@ -345,6 +345,14 @@ public static class ResetFlag
     /// </summary>
     public const int Calc6Truth = 1 << 26;
 
+    /// <summary>
+    /// Bit 27 (134217728; default OFF): Calc6r6 public meta-rule &amp; Tender/Flutter extension (trailer tables 32-33):
+    ///   - I-12: Full Act GrabBag encounter history (3-Elite bag + deterministic 3rd Elite + Weak/Strong normal masks)
+    ///   - I-13: PotionRewardOdds, strictly 0-leak PublicCardRarityOffset, lossless VisitedEventIds summary
+    ///   - I-22: TENDER_POWER multi-card -1 Str / -1 Dex decay + FLUTTER_POWER unblocked-hit stun &amp; post-stun 100% dmg
+    /// </summary>
+    public const int Calc6r6Truth = 1 << 27;
+
     /// <summary>Errata-v1: the default Python sends (DECISIONS-H1 F.2: combat frames carry neither map nor deck).</summary>
     public const int Default = AutoSingle | UpgradePreviews | TargetPreviews;
 }
@@ -537,6 +545,15 @@ public static class SchemaX1
     public const int TurnCalc6Table = 31;
     public const int TurnCalc6NCols = 20;
     public const int TurnCalc6MaxRows = 4;
+
+    // Calc6r6 trailer tables (2026-12-04; emitted in table-id order 32, 33 iff ResetFlag.Calc6r6Truth):
+    public const int Calc6r6RunTable = 32;
+    public const int Calc6r6RunNCols = 18;
+    public const int Calc6r6RunMaxRows = 1;
+
+    public const int FoeCalc6r6Table = 33;
+    public const int FoeCalc6r6NCols = 8;
+    public const int FoeCalc6r6MaxRows = 32;
 }
 
 /// <summary>POT_CALC (trailer table 27, Calc5 bit 25): deterministic per-potion combat counterfactual previews.</summary>
@@ -684,6 +701,53 @@ public static class SurroundedFacing6
 }
 
 /// <summary>TURN_CALC6.Flags bitmask (Calc6 bit 26).</summary>
+/// <summary>CALC6R6_RUN (trailer table 32, bit 27): full Act GrabBag history, Potion/CardRarity odds, VisitedEventIds, Tender/Flutter/Baton flags.</summary>
+public static class Calc6r6RunC
+{
+    public const int ActEliteAllMask = 0, ActEliteBagMask = 1, NextEliteDetId = 2,
+        ActWeakVisitedMask = 3, ActStrongVisitedMask = 4, ActWeakRemCount = 5, ActStrongRemCount = 6,
+        PotionRewardOdds = 7, PublicCardRarityOffset = 8,
+        ActEventsVisitedMask = 9, SharedEventsMaskLo = 10, SharedEventsMaskHi = 11,
+        ActEventsVisitedCnt = 12, ActEventsRemCnt = 13, SharedEventsVisitedCnt = 14, SharedEventsRemCnt = 15,
+        TenderBlockDelta = 16, Flags = 17;
+}
+
+public static class Calc6r6RunFlag
+{
+    public const int NextEliteDeterministic = 1 << 0;
+    public const int CardRarityMasked = 1 << 1;
+    public const int HasWhiteBeastStatue = 1 << 2;
+    public const int HasSozu = 1 << 3;
+    public const int ScarcityActive = 1 << 4;
+    public const int HasTenderPower = 1 << 5;
+    public const int TenderReducesBlock = 1 << 6;
+    public const int TenderBreaksSurvival = 1 << 7;
+    public const int HasAnyFlutterFoe = 1 << 8;
+    public const int CanStunAnyFlutterFoe = 1 << 9;
+    public const int ConductorsBatonReady2 = 1 << 10;
+    public const int ValidMask = (1 << 11) - 1;
+}
+
+/// <summary>FOE_CALC6R6 (trailer table 33, bit 27): per-living-enemy Flutter stun/post-stun dmg &amp; Tender damage decay.</summary>
+public static class FoeCalc6r6C
+{
+    public const int OwnerRow = 0, FlutterAmt = 1, FlutterHitsReachable = 2, FlutterHitsDeficit = 3,
+        FlutterPostStunDmg = 4, FlutterCancelIncoming = 5, TenderDmgDelta = 6, Flags = 7;
+}
+
+public static class FoeCalc6r6Flag
+{
+    public const int HasFlutter = 1 << 0;
+    public const int CanStunFlutterThisTurn = 1 << 1;
+    public const int FlutterStunKills = 1 << 2;
+    public const int FlutterStunSavesLethal = 1 << 3;
+    public const int FlutterStunReducesHpLoss = 1 << 4;
+    public const int HasTender = 1 << 5;
+    public const int TenderReducesDmg = 1 << 6;
+    public const int TenderBreaksKill = 1 << 7;
+    public const int ValidMask = (1 << 8) - 1;
+}
+
 public static class TurnCalc6Flag
 {
     public const int HasChainsOfBinding = 1 << 0;
@@ -816,7 +880,7 @@ public static class TurnC
 
 public static class TurnFlag
 {
-    public const int LethalNow = 1 << 0, LethalUnavoidable = 1 << 1, UnknownIncoming = 1 << 2, Reduced = 1 << 3, Capped = 1 << 4;
+    public const int LethalNow = 1 << 0, LethalUnavoidable = 1 << 1, UnknownIncoming = 1 << 2, Reduced = 1 << 3, Capped = 1 << 4, YahPowerArmed = 1 << 5;
 }
 
 /// <summary>FOE (trailer table 18): one row per living enemy.</summary>

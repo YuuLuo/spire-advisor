@@ -35,6 +35,8 @@ public sealed class SpireNetOptions
     public const int FlagCalcNecroRegentTruth = 1 << 22;
     public const int FlagCalcClassTruthMisc = 1 << 23;
     public const int FlagCalc4Truth = 1 << 24;
+    public const int FlagCalc5Truth = 1 << 25;
+    public const int FlagCalc6Truth = 1 << 26;
 
     /// <summary>All 10 Calc3 truth-fix bits (bits 14..23 = 16760832).</summary>
     public const int Calc3Mask =
@@ -69,7 +71,15 @@ public sealed class SpireNetOptions
     public const int Calc4ResetFlags =
         Calc3ResetFlags | FlagCalc4Truth; // 33553179
 
-    /// <summary>All public bits accepted in <c>reset_flags</c> (bits 0..4, 8..9, 11..24).</summary>
+    /// <summary>Calc4 + Calc5 truth &amp; Tables 27-29 + ActDominion bit (67107611).</summary>
+    public const int Calc5ResetFlags =
+        Calc4ResetFlags | FlagCalc5Truth; // 67107611
+
+    /// <summary>Calc5 + Calc6/Calc6r4 truth &amp; Tables 30-31 + Orb/Boss truth bit (134216475).</summary>
+    public const int Calc6ResetFlags =
+        Calc5ResetFlags | FlagCalc6Truth; // 134216475
+
+    /// <summary>All public bits accepted in <c>reset_flags</c> (bits 0..4, 8..9, 11..26).</summary>
     public const int AllowedResetFlagMask =
         FlagAutoSingle
         | FlagMapInCombat
@@ -82,7 +92,9 @@ public sealed class SpireNetOptions
         | FlagStructuredRefs
         | FlagPublicInputsV2
         | Calc3Mask
-        | FlagCalc4Truth;
+        | FlagCalc4Truth
+        | FlagCalc5Truth
+        | FlagCalc6Truth;
 
     public static readonly string[] AllowedParameters =
     {
@@ -93,6 +105,8 @@ public sealed class SpireNetOptions
         "calc",
         "calc3",
         "calc4",
+        "calc5",
+        "calc6",
         "forecast",
         "map_in_combat",
         "deck_in_combat",
@@ -115,6 +129,8 @@ public sealed class SpireNetOptions
     public bool PublicInputsV2 => (ResetFlags & FlagPublicInputsV2) != 0;
     public bool Calc3All => (ResetFlags & Calc3Mask) == Calc3Mask;
     public bool Calc4 => (ResetFlags & FlagCalc4Truth) != 0;
+    public bool Calc5 => (ResetFlags & FlagCalc5Truth) != 0;
+    public bool Calc6 => (ResetFlags & FlagCalc6Truth) != 0;
 
     public SpireNetOptions(int resetFlags, string? vocabDir)
     {
@@ -150,6 +166,8 @@ public sealed class SpireNetOptions
         flags = ApplyBoolOverride(adapterParams, "public_inputs_v2", FlagPublicInputsV2, flags);
         flags = ApplyBoolOverride(adapterParams, "calc3", Calc3Mask, flags);
         flags = ApplyBoolOverride(adapterParams, "calc4", FlagCalc4Truth, flags);
+        flags = ApplyBoolOverride(adapterParams, "calc5", FlagCalc5Truth, flags);
+        flags = ApplyBoolOverride(adapterParams, "calc6", FlagCalc6Truth, flags);
 
         string? vocabDir = null;
         if (adapterParams.TryGetProperty("vocab_dir", out JsonElement vdProp) && vdProp.ValueKind != JsonValueKind.Null)
@@ -212,6 +230,8 @@ public sealed class SpireNetOptions
             ["public_inputs_v2"] = PublicInputsV2,
             ["calc3"] = Calc3All,
             ["calc4"] = Calc4,
+            ["calc5"] = Calc5,
+            ["calc6"] = Calc6,
             ["vocab_hash"] = unchecked((int)vocabHash),
             ["vocab_hash_hex"] = $"0x{vocabHash:X8}",
             ["catalog_hash"] = unchecked((int)catalogHash),

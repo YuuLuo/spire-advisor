@@ -2,8 +2,8 @@
   "id": "Modelib.SpireNet",
   "name": "SpireNet for Modelib (6-Role AI Adapter & Auto-Switch Model)",
   "author": "YuuLuo",
-  "description": "Standalone SpireNet observation adapter plugin (PublicInputsV2 + Calc3 + Calc4) and 6-role AI model package for Modelib. Auto-scans bare .pt checkpoints from SpireNet GitHub Releases (reuses SpireAdvisor models/ & Python environment when present).",
-  "version": "1.6.2",
+  "description": "Standalone SpireNet observation adapter plugin (PublicInputsV2 + Calc3 + Calc4 + Calc5 + Calc6/Calc6r4) and 6-role AI model package for Modelib. Auto-scans bare .pt checkpoints from SpireNet GitHub Releases (reuses SpireAdvisor models/ & Python environment when present).",
+  "version": "1.6.3",
   "has_pck": false,
   "has_dll": false,
   "dependencies": [
@@ -20,7 +20,7 @@
   "modelib_model": {
     "id": "spirenet",
     "name": "SpireNet (6-Role Auto)",
-    "version": "1.6.2",
+    "version": "1.6.3",
     "roles": [
       "play",
       "advise"

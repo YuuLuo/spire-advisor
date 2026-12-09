@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start the SpireAdvisor (v1.7.4 / STS2 v0.114.0) local TCP inference server on macOS (Apple Silicon / Intel) or Linux.
+# Start the SpireAdvisor (v1.8.0 / STS2 v0.114.0) local TCP inference server on macOS (Apple Silicon / Intel) or Linux.
 # Creates ~/.spireadvisor/venv (Python 3.10-3.13, or auto-downloads portable Python 3.11)
 # and installs torch + numpy on first run.
 set -eu

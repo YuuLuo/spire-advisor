@@ -20,7 +20,8 @@ internal static class SpireNetWinHistory
         c.LastWonRoomType = -1;
         c.LastWonTotalFloor = -1;
 
-        bool inProgress = CombatManager.Instance.IsInProgress;
+        bool inProgress = CombatManager.Instance.IsInProgress
+            || (run.CurrentRoom is CombatRoom cr && (!cr.IsPreFinished || run.IsGameOver));
         int floor = 0;
         int lastFloor = -1;
         RoomType lastType = RoomType.Unassigned;

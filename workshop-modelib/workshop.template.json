@@ -11,5 +11,5 @@
     3848197697
   ],
   "contentDescriptors": [],
-  "changeNote": "v1.6.2: Initial release of standalone Modelib.SpireNet adapter plugin & 6-role Play/Advise model package for Modelib >= 0.10.0 (STS2 v0.114.0). Includes Calc4 fair-play ObsEncoder (588/588 frames byte-for-byte verified), bare .pt multi-dir auto-switching, SpireAdvisor environment/models sharing, character-mismatch play pause, and full TLS/SHA-256 bootstrap verification."
+  "changeNote": "v1.6.3: Enable Calc5 (67107611) & Calc6/Calc6r4 (134216475) reset_flags, fix ShrinkPower cache / English LocText baseline / FromDeck source attribution / Stratagem AfterShuffle, port Pandora's Box RNG-safe ref IEnumerable guards, fix UiConfirmOnly cancel loop, headless CardReward/Bundle translation, FoulPotion/WinHistory, and runner poison_lethal / advise leak / reset_flags_mismatch cache bugs."
 }

@@ -124,6 +124,7 @@ from .tactical_mech import (
     parse_event_option_mech,
 )
 from .tokenize import SYMLOG_CLIP, Ent, TokenLayout
+from .macro_pubrun_fix_v1 import MacroPubRunFixV1
 from .vocab import Catalog, Vocab
 
 # --------------------------------------------------------------------------- keyword bit positions
@@ -990,6 +991,7 @@ class MacroObsV1Module(nn.Module):
         *,
         vocab: Vocab | None = None,
         loc_tables: Mapping[str, Mapping[str, str]] | None = None,
+        pubrun_fix_v1: bool = False,
     ) -> None:
         super().__init__()
         del init_std
@@ -1171,6 +1173,9 @@ class MacroObsV1Module(nn.Module):
         self.map_node_out = nn.Linear(MOV1_MAP_NODE_DIM, self.d_model, bias=False)
         self.global_in = nn.Linear(MOV1_GLOBAL_DIM, self.d_model, bias=False)
         self.global_post = nn.Linear(MOV1_GLOBAL_DIM, self.d_model, bias=False)
+        self.pubrun_fix_v1: MacroPubRunFixV1 | None = (
+            MacroPubRunFixV1(layout, v, self.d_model) if pubrun_fix_v1 else None
+        )
         self.reset_deterministic()
 
     def reset_deterministic(self, init_std: float = 0.02) -> None:
@@ -1182,6 +1187,8 @@ class MacroObsV1Module(nn.Module):
             self.map_node_out.weight.copy_(init["map_node_out.weight"])
             self.global_in.weight.copy_(init["global_in.weight"])
             self.global_post.weight.copy_(init["global_post.weight"])
+        if self.pubrun_fix_v1 is not None:
+            self.pubrun_fix_v1.reset_deterministic()
 
     def map_dp_init(
         self,
@@ -2341,6 +2348,14 @@ class MacroObsV1Module(nn.Module):
             ) * in_combat_f.unsqueeze(1)
 
             global_feat = torch.cat([rest_g_10, deck_global_24, map_g_8, bm_pair, boss_cross_8, cmb_g_14], dim=1)
+            if self.pubrun_fix_v1 is not None:
+                pf_glob_f, pf_ctx = self.pubrun_fix_v1.extract_global(
+                    types, raw, B, shared, in_combat_b, missing_hp_frac_b, sh_rem_price_b=sh_rem_price_b,
+                )
+                pf_map_f, pf_opt_f = self.pubrun_fix_v1.extract_map_and_shop(
+                    pf_ctx, is_mn, mn_t, mn_is_reach_row, is_sh_opt, is_sh_rem, can_aff, opt_price, b_tok,
+                )
+                return card_feat, option_feat, map_node_feat, global_feat, pf_map_f, pf_opt_f, pf_glob_f
             return card_feat, option_feat, map_node_feat, global_feat
 
     def extract_features_combat_only(
@@ -2747,6 +2762,11 @@ class MacroObsV1Module(nn.Module):
             ) * in_combat_f.unsqueeze(1)
 
             global_feat = torch.cat([rest_deck_z34, map_g_8, bm_pair, boss_cross_8, cmb_g_14], dim=1)
+            if self.pubrun_fix_v1 is not None:
+                pf_glob_f, _ = self.pubrun_fix_v1.extract_global(
+                    types, raw, B, shared, in_combat_b, missing_hp_frac_b,
+                )
+                return card_feat, None, None, global_feat, None, None, pf_glob_f
             return card_feat, None, None, global_feat
 
     def project_features(
@@ -2756,8 +2776,11 @@ class MacroObsV1Module(nn.Module):
         map_f: Tensor | None,
         glob_f: Tensor,
         out_dtype: torch.dtype,
+        pf_map_f: Tensor | None = None,
+        pf_opt_f: Tensor | None = None,
+        pf_glob_f: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Differentiable projection of pre-extracted MacroObsV1 features into ``out_dtype``."""
+        """Differentiable projection of pre-extracted MacroObsV1 (+ optional PubRunFixV1) features into ``out_dtype``."""
         ent_delta = F.linear(card_f.to(out_dtype), self.card_out.weight.to(out_dtype))
         if opt_f is not None:
             ent_delta = ent_delta + F.linear(opt_f.to(out_dtype), self.option_out.weight.to(out_dtype))
@@ -2766,6 +2789,12 @@ class MacroObsV1Module(nn.Module):
         g_dt = glob_f.to(out_dtype)
         g_pre = F.linear(g_dt, self.global_in.weight.to(out_dtype))
         g_post = F.linear(g_dt, self.global_post.weight.to(out_dtype))
+        if self.pubrun_fix_v1 is not None and pf_glob_f is not None:
+            pf_ent, pf_pre, pf_post = self.pubrun_fix_v1.project_features(pf_map_f, pf_opt_f, pf_glob_f, out_dtype)
+            if pf_ent is not None:
+                ent_delta = ent_delta + pf_ent
+            g_pre = g_pre + pf_pre
+            g_post = g_post + pf_post
         return ent_delta, g_pre, g_post
 
     def forward(
@@ -2784,11 +2813,13 @@ class MacroObsV1Module(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Return ``(ent_delta (M, d), global_pre_delta (B, d), global_post_delta (B, d))`` in ``out_dtype``."""
         if combat_only:
-            card_f, opt_f, map_f, glob_f = self.extract_features_combat_only(
+            ext = self.extract_features_combat_only(
                 types, raw, rel, dest, B, T, shared=shared
             )
         else:
-            card_f, opt_f, map_f, glob_f = self.extract_features(
+            ext = self.extract_features(
                 types, raw, rel, edges, dest, B, T, shared=shared
             )
-        return self.project_features(card_f, opt_f, map_f, glob_f, out_dtype)
+        if len(ext) == 7:
+            return self.project_features(ext[0], ext[1], ext[2], ext[3], out_dtype, ext[4], ext[5], ext[6])
+        return self.project_features(ext[0], ext[1], ext[2], ext[3], out_dtype)

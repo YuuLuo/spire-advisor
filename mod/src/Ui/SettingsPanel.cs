@@ -15,14 +15,16 @@ public readonly struct ModelOption
     public readonly string Character;
     public readonly bool Active;
     public readonly bool Failed;
+    public readonly bool IsDread;
 
-    public ModelOption(string file, string character, bool active, bool failed, string? id = null)
+    public ModelOption(string file, string character, bool active, bool failed, string? id = null, bool isDread = false)
     {
         Id = string.IsNullOrEmpty(id) ? file : id;
         File = file;
         Character = character;
         Active = active;
         Failed = failed;
+        IsDread = isDread;
     }
 }
 
@@ -309,7 +311,34 @@ public sealed class SettingsPanel
             dlModels.Pressed += _server.OpenDownloadPage;
         }
 
-        // Auto-restart target character & ascension (default: follow last played run)
+        // Auto-restart target mode, character & ascension (default: follow last played run)
+        HBoxContainer restartModeRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        restartModeRow.AddThemeConstantOverride("separation", (int)(8 * _scale));
+        body.AddChild(restartModeRow);
+
+        (string Id, string Zh, string En)[] modeOpts =
+        {
+            ("AUTO", "跟随上局", "Follow Last"),
+            ("STANDARD", "标准", "Standard"),
+            ("DREAD", "恐惧", "Dread"),
+        };
+        AddCycleSelector(restartModeRow, zh ? "重开模式:" : "Restart Mode:", modeOpts.Length,
+            () =>
+            {
+                string cur = Config.NormalizeAutoplayGameMode(_cfg.AutoplayGameMode);
+                for (int i = 0; i < modeOpts.Length; i++)
+                {
+                    if (string.Equals(modeOpts[i].Id, cur, StringComparison.OrdinalIgnoreCase)) return i;
+                }
+                return 0;
+            },
+            idx =>
+            {
+                _cfg.AutoplayGameMode = modeOpts[idx].Id;
+                NotifyChanged(immediateSave: true);
+            },
+            idx => zh ? modeOpts[idx].Zh : modeOpts[idx].En);
+
         HBoxContainer restartRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         restartRow.AddThemeConstantOverride("separation", (int)(8 * _scale));
         body.AddChild(restartRow);
@@ -516,7 +545,7 @@ public sealed class SettingsPanel
         sig.Append(isAuto ? 'A' : 'M').Append('|').Append(selectedModel).Append('|').Append(activeModelFile).Append('|').Append(runChar).Append('|').Append(switching ? '1' : '0');
         for (int i = 0; i < models.Count; i++)
         {
-            sig.Append('|').Append(models[i].Id).Append(':').Append(models[i].File).Append(':').Append(models[i].Character).Append(':').Append(models[i].Active ? '1' : '0').Append(models[i].Failed ? 'F' : 'O');
+            sig.Append('|').Append(models[i].Id).Append(':').Append(models[i].File).Append(':').Append(models[i].Character).Append(':').Append(models[i].Active ? '1' : '0').Append(models[i].Failed ? 'F' : 'O').Append(models[i].IsDread ? 'D' : 'S');
         }
         string sigStr = sig.ToString();
         if (sigStr == _modelUiSig)
@@ -585,7 +614,9 @@ public sealed class SettingsPanel
                         ? (zh ? "  [当前运行]" : "  [Active]")
                         : "";
             string displayName = string.Equals(m.Id, m.File, StringComparison.Ordinal) ? m.File : m.Id;
-            btn.Text = $"{prefix}{roleTag} {displayName}{suffix}";
+            bool mentionsDread = displayName.Contains("dread", StringComparison.OrdinalIgnoreCase) || displayName.Contains("恐惧");
+            string dreadTag = m.IsDread && !mentionsDread ? (zh ? " [恐惧]" : " [Dread]") : "";
+            btn.Text = $"{prefix}{roleTag} {displayName}{dreadTag}{suffix}";
 
             if (m.Failed)
             {

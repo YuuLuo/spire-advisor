@@ -186,11 +186,12 @@ def build_engine(
     )
 
 
-def _extract_action_arrays(resp: Mapping[str, Any]) -> tuple[list[float], list[float], list[bool], int | None]:
+def _extract_action_arrays(resp: Mapping[str, Any]) -> tuple[list[float], list[float], list[bool], int | None, list[float]]:
     n_act = int(resp.get("n_actions") or 0)
     raw_logits = [0.0] * n_act
     masked_logits = [float("-inf")] * n_act
     eff_legal = [False] * n_act
+    resp_probs = [0.0] * n_act
     actions = resp.get("actions") or []
     preferred: int | None = None
 
@@ -199,14 +200,16 @@ def _extract_action_arrays(resp: Mapping[str, Any]) -> tuple[list[float], list[f
         if not (0 <= row < n_act):
             continue
         logit = float(item.get("logit", 0.0))
+        prob = float(item.get("prob", 0.0))
         banned = bool(item.get("banned", False))
         raw_logits[row] = logit
+        resp_probs[row] = prob if math.isfinite(prob) and prob > 0.0 else 0.0
         if not banned:
             eff_legal[row] = True
             masked_logits[row] = logit
             if preferred is None and idx == 0:
                 preferred = row
-    return raw_logits, masked_logits, eff_legal, preferred
+    return raw_logits, masked_logits, eff_legal, preferred, resp_probs
 
 
 def _build_values_dict(resp: Mapping[str, Any], env: SpireNetEnvelope) -> dict[str, float]:
@@ -281,6 +284,7 @@ def evaluate_frame(
         game=game,
         frame_bytes=env.spire_frame_bytes,
         prev_action=prev_action,
+        reset_flags=frame_rf,
         peek=peek,
     )
     if not resp.get("ok"):
@@ -303,7 +307,7 @@ def evaluate_frame(
             "frame_character": resp.get("frame_character"),
         }
 
-    raw_logits, masked_logits, eff_legal, preferred = _extract_action_arrays(resp)
+    raw_logits, masked_logits, eff_legal, preferred, resp_probs = _extract_action_arrays(resp)
     sel = select_mapped_action(
         raw_logits=raw_logits,
         masked_logits=masked_logits,
@@ -313,6 +317,7 @@ def evaluate_frame(
         candidates=frame.candidates,
         merged_choice_groups=env.merged_choice_groups,
         preferred_spire_index=preferred,
+        override_spire_probs=(resp_probs if resp.get("ux_guard_event") == "poison_lethal" else None),
     )
     if sel.tier == "candidate_fallback":
         log.warning(
@@ -454,6 +459,7 @@ def run_spirenet_play_loop(
                                 if rf_retries > 2 or want_rf == cur_rf:
                                     raise RuntimeError(f"reset_flags negotiation stuck (cur={cur_rf}, want={want_rf})")
                                 log.info("re-negotiating play adapter reset_flags %d -> %d (%s)", cur_rf, want_rf, payload.get("model_file"))
+                                engine.reset_game(game_key)
                                 try:
                                     c.release()
                                 except ModelibError:
@@ -489,6 +495,8 @@ def run_spirenet_play_loop(
                         log.info("run %s ended (%s)", seed, frame.kind)
                     except (ModelibError, ValueError, KeyError, RuntimeError) as e:
                         log.warning("run %s stopped: %s", seed, e)
+                    finally:
+                        engine.reset_game(game_key)
                     try:
                         c.release()
                     except ModelibError:
@@ -550,7 +558,7 @@ def run_spirenet_advise_loop(
                             engine,
                             frame,
                             req_id=req_seq,
-                            game=f"advise-{req_id_str}",
+                            game="advise-live",
                             prev_action=-1,
                             peek=True,
                         )

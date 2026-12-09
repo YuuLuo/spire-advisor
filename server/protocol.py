@@ -137,12 +137,19 @@ class AdvisorClient:
         frame_bytes: bytes | bytearray | memoryview,
         *,
         prev_action: int = -1,
+        prev_step_id: int | None = None,
+        reset_flags: int | None = None,
         peek: bool = False,
+        game_mode: str | None = None,
     ) -> dict[str, Any]:
-        return self.call(
-            {"op": "infer", "id": req_id, "game": game, "prev_action": prev_action, "peek": peek},
-            frame_bytes,
-        )
+        hdr: dict[str, Any] = {"op": "infer", "id": req_id, "game": game, "prev_action": prev_action, "peek": peek}
+        if prev_step_id is not None:
+            hdr["prev_step_id"] = prev_step_id
+        if reset_flags is not None:
+            hdr["reset_flags"] = reset_flags
+        if game_mode is not None:
+            hdr["game_mode"] = game_mode
+        return self.call(hdr, frame_bytes)
 
     def reset(self, game: str) -> dict[str, Any]:
         return self.call({"op": "reset", "game": game})
@@ -156,8 +163,16 @@ class AdvisorClient:
     def list_models(self, *, refresh: bool = False) -> dict[str, Any]:
         return self.call({"op": "list_models", "refresh": bool(refresh)})
 
-    def select_model(self, model: str, *, character: str | None = None) -> dict[str, Any]:
+    def select_model(
+        self,
+        model: str,
+        *,
+        character: str | None = None,
+        game_mode: str | None = None,
+    ) -> dict[str, Any]:
         hdr: dict[str, Any] = {"op": "select_model", "model": model}
         if character is not None:
             hdr["character"] = character
+        if game_mode is not None:
+            hdr["game_mode"] = game_mode
         return self.call(hdr)

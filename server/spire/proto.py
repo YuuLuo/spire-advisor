@@ -64,6 +64,15 @@ from .schema import (
     CALC6_MAX_ROWS,
     CALC6_N_COLS,
     CALC6_TABLES,
+    CALC6R6_CARD_RARITY_MASKED_SENTINEL,
+    CALC6R6_MAX_ROWS,
+    CALC6R6_N_COLS,
+    CALC6R6_RUN_FLAG_VALID_MASK,
+    CALC6R6_TABLES,
+    Calc6r6RunCol,
+    FOE_CALC6R6_FLAG_VALID_MASK,
+    FoeCalc6r6Col,
+    MAX_FRAME_BYTES_CALC6R6,
     CARD_X_CALC_FLAG_VALID_MASK,
     FOE_CALC5_FLAG_VALID_MASK,
     FOE_CALC6_FLAG_VALID_MASK,
@@ -155,9 +164,10 @@ _SR_ROW_BYTES = STRUCT_REF_N_COLS * WORD
 _PUB_ROW_BYTES = tuple(c * WORD for c in PUB_V2_N_COLS)
 _C5_ROW_BYTES = tuple(c * WORD for c in CALC5_N_COLS)
 _C6_ROW_BYTES = tuple(c * WORD for c in CALC6_N_COLS)
+_C6R6_ROW_BYTES = tuple(c * WORD for c in CALC6R6_N_COLS)
 _HD_ROW_BYTES = HDRAW_N_COLS * WORD
-# header N_TABLES -> number of trailer entries (16 + [forecast] + 3 * [calc] + [struct_ref] + (4 or 6) * [pub_v2] + 3 * [calc5] + 2 * [calc6] + [hidden]: 0..17)
-_N_TAB_KIND = {N_TABLES + k: k for k in range(18)}
+# header N_TABLES -> number of trailer entries (16 + [forecast] + 3 * [calc] + [struct_ref] + (4 or 6) * [pub_v2] + 3 * [calc5] + 2 * [calc6] + 2 * [calc6r6] + [hidden]: 0..19)
+_N_TAB_KIND = {N_TABLES + k: k for k in range(20)}
 (_H_MAGIC, _H_VERSION, _H_N_TABLES, _H_GLOBAL_LEN, _H_FRAME_BYTES, _H_MSG_TYPE, _H_FLAGS, _H_RESULT, _H_N_ACTIONS,
  _H_EPISODE_ID, _H_STEP_ID, _H_AUTO_STEPS, _H_VOCAB_HASH, _H_CATALOG_HASH) = (
     int(h) for h in (H.MAGIC, H.SCHEMA_VERSION, H.N_TABLES, H.GLOBAL_LEN, H.FRAME_BYTES, H.MSG_TYPE, H.FLAGS, H.RESULT,
@@ -215,6 +225,7 @@ class Frame:
         "pub_rows", "pub_off", "pub_hash",
         "c5_rows", "c5_off", "c5_hash",
         "c6_rows", "c6_off", "c6_hash",
+        "c6r6_rows", "c6r6_off", "c6r6_hash",
         "hd_rows", "hd_off", "hd_hash", "hd_entry",
     )
 
@@ -252,6 +263,9 @@ class Frame:
     c6_rows: tuple[int, int] | None
     c6_off: tuple[int, int] | None
     c6_hash: tuple[int, int] | None
+    c6r6_rows: tuple[int, int] | None
+    c6r6_off: tuple[int, int] | None
+    c6r6_hash: tuple[int, int] | None
     hd_rows: int
     hd_off: int
     hd_hash: int
@@ -422,6 +436,24 @@ class Frame:
         """The TURN_CALC6 table (n, 20) of a frame with Calc6 trailers (Table 31), else None."""
         return self.calc6_table(1)
 
+    def calc6r6_table(self, k: int) -> I32 | None:
+        """Calc6r6 trailer ``k`` (0 CALC6R6_RUN, 1 FOE_CALC6R6) view, or None if frame lacks Calc6r6."""
+        if self.c6r6_rows is None:
+            return None
+        assert self.c6r6_off is not None
+        n, o, c = self.c6r6_rows[k], self.c6r6_off[k], CALC6R6_N_COLS[k]
+        return self.words[o : o + n * c].reshape(n, c)
+
+    @property
+    def calc6r6_run(self) -> I32 | None:
+        """The CALC6R6_RUN table (n, 18) of a frame with Calc6r6 trailers (Table 32), else None."""
+        return self.calc6r6_table(0)
+
+    @property
+    def foe_calc6r6(self) -> I32 | None:
+        """The FOE_CALC6R6 table (n, 8) of a frame with Calc6r6 trailers (Table 33), else None."""
+        return self.calc6r6_table(1)
+
     @property
     def hdraw(self) -> I32 | None:
         """The HDRAW table (n, 3) = (SEAT, POS, OWNER_ROW) of a frame with the hidden trailer, else None."""
@@ -548,6 +580,7 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
     pub_rows = pub_off = pub_hash = None
     c5_rows = c5_off = c5_hash = None
     c6_rows = c6_off = c6_hash = None
+    c6r6_rows = c6r6_off = c6r6_hash = None
     hd_rows = hd_off = hd_hash = hd_entry = -1
     if n_tab != N_TABLES:
         end = DATA_OFFSET + sum([r * b for r, b in zip(rows, _ROW_BYTES) if r > 0])  # X0 (elided tables count 0)
@@ -664,6 +697,24 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
                 x = off + nr * _C6_ROW_BYTES[k]
             c6_rows, c6_off, c6_hash = (c6r[0], c6r[1]), (c6o[0], c6o[1]), (c6h[0], c6h[1])
             parsed += len(CALC6_TABLES)
+        if parsed < kind and x + _FC_DIR.size <= n and _FC_DIR.unpack_from(payload, x)[0] == CALC6R6_TABLES[0]:
+            if parsed + len(CALC6R6_TABLES) > kind:
+                raise SchemaError(f"header n_tables={n_tab}: insufficient trailer count for Calc6r6 tables")
+            r6r, r6o, r6h = [], [], []
+            for k, (want, nc, cap) in enumerate(zip(CALC6R6_TABLES, CALC6R6_N_COLS, CALC6R6_MAX_ROWS)):
+                if n < x + _FC_DIR.size:
+                    raise SchemaError(f"calc6r6 directory entry {want} at {x} beyond the frame ({n} bytes)")
+                tid, nr, ncols, off, h = _FC_DIR.unpack_from(payload, x)
+                if (tid != want or ncols != nc or not 0 <= nr <= cap or off != x + _FC_DIR.size
+                        or n < off + nr * _C6R6_ROW_BYTES[k]):
+                    raise SchemaError(f"calc6r6 entry ({tid}, {nr}, {ncols}, {off}) at {x}, expected table {want}, "
+                                      f"frame {n} bytes")
+                r6r.append(nr)
+                r6o.append(off >> 2)
+                r6h.append(h)
+                x = off + nr * _C6R6_ROW_BYTES[k]
+            c6r6_rows, c6r6_off, c6r6_hash = (r6r[0], r6r[1]), (r6o[0], r6o[1]), (r6h[0], r6h[1])
+            parsed += len(CALC6R6_TABLES)
         if parsed < kind and x + _FC_DIR.size <= n:
             tid, nr, ncols, off, h = _FC_DIR.unpack_from(payload, x)
             if tid == HDRAW_TABLE and ncols == HDRAW_N_COLS:
@@ -708,6 +759,7 @@ def parse_frame(payload: bytes | bytearray | memoryview, *, verify_hashes: bool 
     f.pub_rows, f.pub_off, f.pub_hash = pub_rows, pub_off, pub_hash
     f.c5_rows, f.c5_off, f.c5_hash = c5_rows, c5_off, c5_hash
     f.c6_rows, f.c6_off, f.c6_hash = c6_rows, c6_off, c6_hash
+    f.c6r6_rows, f.c6r6_off, f.c6r6_hash = c6r6_rows, c6r6_off, c6r6_hash
     f.hd_rows, f.hd_off, f.hd_hash, f.hd_entry = hd_rows, hd_off, hd_hash, hd_entry
     if verify_hashes:
         verify_table_hashes(f)
@@ -761,6 +813,13 @@ def verify_table_hashes(f: Frame) -> None:
             got = fnv1a32(memoryview(f.payload)[o : o + f.c6_rows[k] * _C6_ROW_BYTES[k]])
             if got != f.c6_hash[k] & _U32:
                 raise HashMismatch(f"calc6 table {tid}: fnv1a {got:#010x} != directory {f.c6_hash[k] & _U32:#010x}")
+    if f.c6r6_rows is not None:
+        assert f.c6r6_off is not None and f.c6r6_hash is not None
+        for k, tid in enumerate(CALC6R6_TABLES):
+            o = f.c6r6_off[k] * WORD
+            got = fnv1a32(memoryview(f.payload)[o : o + f.c6r6_rows[k] * _C6R6_ROW_BYTES[k]])
+            if got != f.c6r6_hash[k] & _U32:
+                raise HashMismatch(f"calc6r6 table {tid}: fnv1a {got:#010x} != directory {f.c6r6_hash[k] & _U32:#010x}")
     if f.hd_rows >= 0:
         o = f.hd_off * WORD
         got = fnv1a32(memoryview(f.payload)[o : o + f.hd_rows * _HD_ROW_BYTES])
@@ -771,7 +830,7 @@ def verify_table_hashes(f: Frame) -> None:
 # --------------------------------------------------------------------------- message framing
 
 
-def read_message(stream: IO[bytes], max_bytes: int = MAX_FRAME_BYTES_CALC6) -> bytearray | None:
+def read_message(stream: IO[bytes], max_bytes: int = MAX_FRAME_BYTES_CALC6R6) -> bytearray | None:
     """Read exactly one length-prefixed message from a binary stream.
 
     Returns the payload, or ``None`` on a clean EOF at a message boundary. Raises
@@ -1368,6 +1427,38 @@ def calc6_problems(f: Frame) -> list[str]:
         ):
             if (t6[:, col] < 0).any():
                 out.append(f"TURN_CALC6: negative {col.name}")
+    return out
+
+
+def calc6r6_problems(f: Frame) -> list[str]:
+    """Invariants of Calc6r6 Tables 32-33 (CALC6R6_RUN, FOE_CALC6R6)."""
+    r6, f6 = f.calc6r6_run, f.foe_calc6r6
+    assert r6 is not None and f6 is not None, "frame without Calc6r6 trailers"
+    out: list[str] = []
+    if r6.shape[0] > 1:
+        out.append(f"CALC6R6_RUN: expected <= 1 row, got {r6.shape[0]}")
+    if r6.shape[0] == 1:
+        row = r6[0]
+        if (int(row[Calc6r6RunCol.FLAGS]) & ~CALC6R6_RUN_FLAG_VALID_MASK) != 0:
+            out.append("CALC6R6_RUN: unknown FLAGS bits")
+        if int(row[Calc6r6RunCol.POTION_REWARD_ODDS]) < 0:
+            out.append("CALC6R6_RUN: negative POTION_REWARD_ODDS")
+        if int(row[Calc6r6RunCol.TENDER_BLOCK_DELTA]) < 0:
+            out.append("CALC6R6_RUN: negative TENDER_BLOCK_DELTA")
+        cr = int(row[Calc6r6RunCol.PUBLIC_CARD_RARITY_OFFSET])
+        if cr != CALC6R6_CARD_RARITY_MASKED_SENTINEL and not (-5000 <= cr <= 10000):
+            out.append(f"CALC6R6_RUN: unexpected PUBLIC_CARD_RARITY_OFFSET={cr}")
+    n_cre = f.table(Table.CREATURES).shape[0]
+    if f6.shape[0]:
+        cr = f6[:, FoeCalc6r6Col.OWNER_ROW]
+        if f6.shape[0] > 1 and not (cr[1:] > cr[:-1]).all():
+            out.append("FOE_CALC6R6 not strictly ascending by OWNER_ROW")
+        if ((cr < 0) | (cr >= n_cre)).any():
+            out.append("FOE_CALC6R6: OWNER_ROW outside CREATURES")
+        if ((f6[:, FoeCalc6r6Col.FLAGS] & ~FOE_CALC6R6_FLAG_VALID_MASK) != 0).any():
+            out.append("FOE_CALC6R6: unknown FLAGS bits")
+        if (f6[:, FoeCalc6r6Col.FLUTTER_AMT : FoeCalc6r6Col.TENDER_DMG_DELTA + 1] < 0).any():
+            out.append("FOE_CALC6R6: negative numeric column")
     return out
 
 

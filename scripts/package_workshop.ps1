@@ -22,7 +22,7 @@ param(
     [switch]$NoBuild,
     [ValidateSet("zh", "en", "both")][string]$DescriptionLang = "zh",
     [ValidateSet("unchanged", "private", "friends_only", "public", "unlisted")][string]$Visibility = "unchanged",
-    [string]$ChangeNote = "v1.7.4: Add native-styled real-time win-rate indicator to the left of the run timer in the top bar (toggleable in F11 Settings via show_topbar_winrate, ON by default, works even when F8 hides the main HUD)."
+    [string]$ChangeNote = "v1.8.0: Add Calc6r6 (reset_flags=268434203, 34 tables) encoder & pure-Python inference modules with 100% Calc6r4 (134216475) dynamic backward compatibility; fix Dread-mode auto-restart switching back to Standard A10 and add F11 Restart Mode setting (Follow Last / Standard / Dread) with rotating Dread support; fix Standard A10 vs Dread mode-aware auto model selection; cross-PyTorch & fair-localization-eng.json parity verified; preserves all v1.7.5 parity, live-sync, and UXGuard fixes."
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,6 +61,17 @@ $requiredDistFiles = @(
     'vocab\v01131\removal-ratings.json',
     'server\advisor_server.py',
     'server\infer.py',
+    'server\explainer.py',
+    'server\rules\__init__.py',
+    'server\rules\defect_policy.py',
+    'server\rules\character_policies.py',
+    'server\rules\names.json',
+    'server\rules\defect_tiers.json',
+    'server\rules\silent_tiers.json',
+    'server\rules\ironclad_tiers.json',
+    'server\rules\regent_tiers.json',
+    'server\rules\necrobinder_tiers.json',
+    'server\rules\fool_tiers.json',
     'server\mirror_probe.py',
     'server\protocol.py',
     'server\ux_guard.py',
@@ -76,9 +87,15 @@ $requiredDistFiles = @(
     'server\spire\class_deck_mech.py',
     'server\spire\combat_tactical_v2.py',
     'server\spire\pile_forecast_v1.py',
+    'server\spire\pile_forecast_v2.py',
     'server\spire\macro_obs_v1.py',
+    'server\spire\macro_pubrun_fix_v1.py',
     'server\spire\calc5_inputs.py',
     'server\spire\calc6_inputs.py',
+    'server\spire\calc6r6_inputs_v1.py',
+    'server\spire\draw_top_select_v1.py',
+    'server\spire\dominated_and_power_first_v1.py',
+    'server\spire\enchant_select_v1.py',
     'server\spire\orb_control_v1.py',
     'server\spire\fool_control_v1.py',
     'server\spire\defect_detail_v1.py',

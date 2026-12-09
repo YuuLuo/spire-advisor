@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -10,7 +12,9 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Logging;
@@ -19,6 +23,8 @@ using MegaCrit.Sts2.Core.Models.Enchantments;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Random;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using SpireHost.Driver;
 
@@ -73,7 +79,7 @@ internal static class SpireNetInstrumentation
 {
     private const string HarmonyId = "sts2.modelib.spirenet";
     private const string DrawHarmonyId = "sts2.modelib.spirenet.draw";
-    public const int ExpectedDrawPatchCount = 14;
+    public const int ExpectedDrawPatchCount = 15;
 
     private static readonly object Gate = new object();
     private static bool _installed;
@@ -188,7 +194,21 @@ internal static class SpireNetInstrumentation
             return;
         }
         _lastInstrumentedRun = new WeakReference<IRunState>(run);
-        ResetTransientState();
+        // Prune prompts from previous runs only, keeping any live SelectionPrompt already opened for this run.
+        for (int i = _openPrompts.Count - 1; i >= 0; i--)
+        {
+            SelectionPrompt p = _openPrompts[i];
+            if (!p.IsOpen || !ReferenceEquals(p.Player?.RunState, run))
+            {
+                _openPrompts.RemoveAt(i);
+            }
+        }
+        if (_actedState != null && !ReferenceEquals(_actedState.RunState, run))
+        {
+            _actedEnemies.Clear();
+            _actedState = null;
+            _actedRound = -1;
+        }
         DrawPileKnowledge dk = SharedDrawKnowledge.GetOrCreateValue(run);
         if (!_drawHooksFullyInstalled)
         {
@@ -560,12 +580,83 @@ internal static class SpireNetInstrumentation
         SetSelContext(p, context, null);
     }
 
+    private static Dictionary<Type, AbstractModel>? _modelsByType;
+
+    private static Dictionary<Type, AbstractModel> ModelsByType()
+    {
+        if (_modelsByType != null)
+        {
+            return _modelsByType;
+        }
+        var map = new Dictionary<Type, AbstractModel>();
+        foreach (AbstractModel m in ModelDb.All)
+        {
+            if (m is RelicModel or EventModel or CardModel or PowerModel or PotionModel)
+            {
+                map.TryAdd(m.GetType(), m);
+            }
+        }
+        _modelsByType = map;
+        return map;
+    }
+
+    private static AbstractModel? InferDeckSourceModel(Player? player, AbstractModel? hint = null)
+    {
+        if (hint != null)
+        {
+            return hint;
+        }
+        try
+        {
+            Dictionary<Type, AbstractModel> models = ModelsByType();
+            StackFrame[] frames = new StackTrace(false).GetFrames();
+            for (int i = 0; i < frames.Length; i++)
+            {
+                Type? t = frames[i].GetMethod()?.DeclaringType;
+                if (t == null)
+                {
+                    continue;
+                }
+                while (t.DeclaringType != null)
+                {
+                    t = t.DeclaringType;
+                }
+                if (t == typeof(SpireNetInstrumentation) || t == typeof(CardSelectCmd))
+                {
+                    continue;
+                }
+                if (typeof(RestSiteOption).IsAssignableFrom(t) || typeof(MerchantEntry).IsAssignableFrom(t) || typeof(Reward).IsAssignableFrom(t))
+                {
+                    return null;
+                }
+                if (models.TryGetValue(t, out AbstractModel? found))
+                {
+                    return found;
+                }
+            }
+            if (player?.RunState?.CurrentRoom is EventRoom)
+            {
+                EventModel? ev = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(player);
+                if (ev != null)
+                {
+                    return ev;
+                }
+            }
+        }
+        catch
+        {
+            // Never disrupt a selection prompt if stack/event inspection fails.
+        }
+        return null;
+    }
+
     private static void PreDeckForUpgrade(Player player, CardSelectorPrefs prefs, out SelectionScope __state)
     {
         SelectionPrompt p = EnterSel(CardSelectEntry.DeckForUpgrade, player, out __state);
         p.Kind = CardSelectKind.DeckUpgrade;
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         SetSelPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
     }
 
     private static void PreDeckForTransformation(Player player, CardSelectorPrefs prefs, Func<CardModel, CardTransformation>? cardToTransformation, out SelectionScope __state)
@@ -575,6 +666,7 @@ internal static class SpireNetInstrumentation
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         p.CardToTransformation = cardToTransformation;
         SetSelPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player, cardToTransformation?.Target as AbstractModel);
     }
 
     private static void PreDeckForEnchantment(Player player, EnchantmentModel enchantment, int amount, CardSelectorPrefs prefs, out SelectionScope __state)
@@ -585,6 +677,7 @@ internal static class SpireNetInstrumentation
         p.Enchantment = enchantment;
         p.EnchantmentAmount = amount;
         SetSelPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player) ?? enchantment;
         p.AwaitingInner = CardSelectEntry.DeckForEnchantmentFiltered;
     }
 
@@ -597,6 +690,7 @@ internal static class SpireNetInstrumentation
         p.EnchantmentAmount = amount;
         p.HasFilter = additionalFilter != null;
         SetSelPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player) ?? enchantment;
         p.AwaitingInner = CardSelectEntry.DeckForEnchantmentCards;
     }
 
@@ -610,6 +704,7 @@ internal static class SpireNetInstrumentation
         p.EnchantmentAmount = amount;
         p.GivenCards = cards;
         SetSelPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(owner) ?? enchantment;
     }
 
     private static void PreDeckForRemoval(Player player, CardSelectorPrefs prefs, Func<CardModel, bool>? filter, out SelectionScope __state)
@@ -619,6 +714,7 @@ internal static class SpireNetInstrumentation
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         p.HasFilter = filter != null;
         SetSelPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
         p.AwaitingInner = CardSelectEntry.DeckGeneric;
     }
 
@@ -634,6 +730,7 @@ internal static class SpireNetInstrumentation
         p.SortingOrder = sortingOrder;
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         SetSelPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
     }
 
     private static void PreHand(PlayerChoiceContext context, Player player, CardSelectorPrefs prefs, Func<CardModel, bool>? filter, AbstractModel source, out SelectionScope __state)
@@ -767,6 +864,10 @@ internal static class SpireNetInstrumentation
 
         PatchDraw(h, typeof(Hook), nameof(Hook.AfterCardDrawn),
             new[] { typeof(ICombatState), typeof(PlayerChoiceContext), typeof(CardModel), typeof(bool) },
+            prefix: nameof(ClearDrawOpPrefix), postfix: nameof(ClearDrawOpPostfix));
+
+        PatchDraw(h, typeof(Hook), nameof(Hook.AfterShuffle),
+            new[] { typeof(ICombatState), typeof(PlayerChoiceContext), typeof(Player) },
             prefix: nameof(ClearDrawOpPrefix), postfix: nameof(ClearDrawOpPostfix));
 
         PatchDraw(h, typeof(CardPileCmd), nameof(CardPileCmd.AutoPlayFromDrawPile),
@@ -944,7 +1045,7 @@ internal static class SpireNetInstrumentation
         k.PendingShuffleTopUnordered = pendingTopUnordered;
     }
 
-    private static void CmdAddPrefix(IEnumerable<CardModel> cards, CardPile newPile, CardPilePosition position, bool skipVisuals, out DrawOpContext? __state)
+    private static void CmdAddPrefix(ref IEnumerable<CardModel> cards, CardPile newPile, CardPilePosition position, bool skipVisuals, out DrawOpContext? __state)
     {
         DrawOpContext? prev = _drawOp.Value;
         __state = prev;
@@ -955,6 +1056,12 @@ internal static class SpireNetInstrumentation
 
         if (newPile.Type == PileType.Draw)
         {
+            // Materialize deferred LINQ / iterator sequences once via ref before iterating so any
+            // side effects or RNG draws inside a lazy Select(...) are never executed twice.
+            if (cards is not ICollection<CardModel> and not IReadOnlyCollection<CardModel>)
+            {
+                cards = cards.ToArray();
+            }
             Player? owner = null;
             int validCount = 0;
             int fromSameDrawCount = 0;
@@ -1062,12 +1169,21 @@ internal static class SpireNetInstrumentation
 
     private static void ClearDrawOpPostfix(DrawOpContext? __state) => _drawOp.Value = __state;
 
-    private static void TransformPrefix(IEnumerable<CardTransformation> transformations, out DrawOpContext? __state)
+    private static void TransformPrefix(ref IEnumerable<CardTransformation> transformations, out DrawOpContext? __state)
     {
         __state = _drawOp.Value;
-        if (transformations == null)
+        // DrawPileKnowledge only tracks in-combat DrawPile slots. Skip out-of-combat deck transforms
+        // (e.g. Pandora's Box passes a lazy Select(...) calling PlayerRng.Transformations) and
+        // materialize deferred IEnumerables once via ref before iterating so RNG is never drawn twice.
+        if (transformations == null
+            || CombatManager.Instance?.IsInProgress != true
+            || CombatManager.Instance.IsEnding)
         {
             return;
+        }
+        if (transformations is not ICollection<CardTransformation> and not IReadOnlyCollection<CardTransformation>)
+        {
+            transformations = transformations.ToArray();
         }
         List<TransformEntry>? entries = null;
         foreach (CardTransformation t in transformations)
@@ -1316,12 +1432,18 @@ internal static class SpireNetInstrumentation
         ResolveDrawKnowledge(card.Owner)?.GetOrCreate(card.Owner).OnMoveToBottom(card);
     }
 
-    private static void UpgradePrefix(IEnumerable<CardModel> cards, out List<UpgradeSnapshot>? __state)
+    private static void UpgradePrefix(ref IEnumerable<CardModel> cards, out List<UpgradeSnapshot>? __state)
     {
         __state = null;
-        if (cards == null || CombatManager.Instance.IsEnding)
+        if (cards == null
+            || CombatManager.Instance?.IsInProgress != true
+            || CombatManager.Instance.IsEnding)
         {
             return;
+        }
+        if (cards is not ICollection<CardModel> and not IReadOnlyCollection<CardModel>)
+        {
+            cards = cards.ToArray();
         }
         foreach (CardModel c in cards)
         {

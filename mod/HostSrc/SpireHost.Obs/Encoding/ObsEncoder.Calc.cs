@@ -3206,6 +3206,11 @@ public sealed partial class ObsEncoder
         Span<int> calc6FoeIncFlipped = stackalloc int[Options.Calc6Truth ? SchemaX1.FoeMaxRows : 0];
         Span<bool> calc6FoePartnerEnr = stackalloc bool[Options.Calc6Truth ? SchemaX1.FoeMaxRows : 0];
         Span<int> calc6FoePartnerStr = stackalloc int[Options.Calc6Truth ? SchemaX1.FoeMaxRows : 0];
+        Calc6r5Context calc6r5Ctx = default;
+        Span<int> calc6r5ImpMy = stackalloc int[Options.UseCalc6r5 ? SchemaX1.FoeMaxRows : 0];
+        Span<int> calc6r5ImpHc = stackalloc int[Options.UseCalc6r5 ? SchemaX1.FoeMaxRows : 0];
+        Span<bool> calc6r5ImpAny = stackalloc bool[Options.UseCalc6r5 ? SchemaX1.FoeMaxRows : 0];
+        Span<Calc6r5CardInfo> calc6r5CardInfo = stackalloc Calc6r5CardInfo[Options.UseCalc6r5 ? Calc6r5MaxHand : 0];
         if (Options.Calc6Truth)
         {
             int baseLossMinPreCalc6 = lossMin;
@@ -3267,6 +3272,38 @@ public sealed partial class ObsEncoder
             if (summonHpLossMin < lossMin)
             {
                 lossMin = summonHpLossMin;
+            }
+            if (Options.UseCalc6r5 && playerSide)
+            {
+                ScanCalc6r5Context(s, player, nCand, nFoe, nHittable, arrows, foeCanDie,
+                    out calc6r5Ctx, calc6r5ImpMy, calc6r5ImpHc, calc6r5ImpAny, calc6r5CardInfo);
+                if (calc6r5Ctx.HasBlockFeature && !useJointBlock && !needOstySplit && !blockCapped)
+                {
+                    SolveCalc6r5Block(
+                        player, nCand, nFoe, nHittable, energy, stars, arrows, in limits, in onceBlk, useStretchBonus,
+                        hp, block, endBlock, plating, frostBlock, cloakClasp, rippleBasin, attacksPlayedTurn,
+                        orichalcum, fakeOrichalcum, shadowmeldAmt, csFrostEff, handCount,
+                        wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers,
+                        thorns, reflect, effFlameBarrier, effPlayerDoom, nHits,
+                        foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, guarded, deathGuarded, foeSlippery,
+                        in calc6r5Ctx, calc6r5ImpMy, calc6r5ImpHc, calc6r5ImpAny, calc6r5CardInfo,
+                        ref blockReachable, ref lossMin);
+                }
+            }
+            bool calc6r6HasTender = Options.Calc6r6Truth && playerSide && FindPowerFast<TenderPower>(player.Creature) != null;
+            if (Options.Calc6r6Truth)
+            {
+                _calc6r6HasCalcData = true;
+                _calc6r6HasTender = calc6r6HasTender;
+                if (calc6r6HasTender)
+                {
+                    SolveCalc6r6TenderBlock(
+                        player, nCand, energy, stars, arrows, in limits, in onceBlk, useStretchBonus,
+                        hp, block, endBlock, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers,
+                        thorns, reflect, effFlameBarrier, effPlayerDoom, nHits, nFoe,
+                        foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, artifact,
+                        ref blockReachable, ref lossMin);
+                }
             }
             int aBestCalc6 = Math.Max(aNow, block + endBlock + blockReachable);
             SolveCalc6Surrounded(
@@ -3446,7 +3483,8 @@ public sealed partial class ObsEncoder
         tr[TurnC.BlockReachable] = blockReachable;
         tr[TurnC.HpLossMin] = lossMin;
         tr[TurnC.Flags] = (lossNow >= hp ? TurnFlag.LethalNow : 0) | (lossMin >= hp ? TurnFlag.LethalUnavoidable : 0)
-            | (unknownIncoming ? TurnFlag.UnknownIncoming : 0) | (reduced ? TurnFlag.Reduced : 0) | (blockCapped ? TurnFlag.Capped : 0);
+            | (unknownIncoming ? TurnFlag.UnknownIncoming : 0) | (reduced ? TurnFlag.Reduced : 0) | (blockCapped ? TurnFlag.Capped : 0)
+            | (Options.UseCalc6r5 && playerSide && calc6r5Ctx.YahArmed ? TurnFlag.YahPowerArmed : 0);
         Stats.CalcTurnRows++;
         Stats.CalcMaxima++;
         if (blockCapped)
@@ -3553,6 +3591,9 @@ public sealed partial class ObsEncoder
             _calcShivUpgInky!._owner = player;
         }
         bool allSandpitKillableBeforeAct = true;
+        int bestFlutterLossMin = lossMin;
+        bool calc6r6TenderSeat = Options.Calc6r6Truth && playerSide && FindPowerFast<TenderPower>(player.Creature) != null;
+        if (Options.Calc6r6Truth) { _calc6r6HasCalcData = true; _calc6r6HasTender = calc6r6TenderSeat; }
         if (Options.Calc5Truth)
         {
             BeginCalc5Snapshot(
@@ -3562,6 +3603,16 @@ public sealed partial class ObsEncoder
                 shadowmeldAmt, handCount, plating, frostBlock, csFrostEff, attacksPlayedTurn, chemXBonus,
                 playerSide, skipEnemyTurn, intangible, tungstenRod, orichalcum, fakeOrichalcum, cloakClasp, rippleBasin, hasNoDraw,
                 in limits, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive);
+            _calc5OnceDmgSkipMask = onceDmg.SkipMask;
+            _calc5MelodyBits = melodyBits;
+            _calc5OstyMissing = ostyMissing;
+            int tsCnt = 0;
+            IReadOnlyList<RelicModel> pRelsTs = player.Relics;
+            for (int rti = 0; rti < pRelsTs.Count; rti++)
+            {
+                if (pRelsTs[rti].Id.Entry == "THUMBSCREW") tsCnt++;
+            }
+            _calc5ThumbscrewCount = tsCnt;
         }
         try
         {
@@ -3645,9 +3696,46 @@ public sealed partial class ObsEncoder
                         {
                             dmg = calc6OrbCombDmgPerFoe[f];
                         }
+                        if (Options.UseCalc6r5 && playerSide && calc6r5Ctx.HasDmgFeature && !capped)
+                        {
+                            int eotPassF = enemy.HasPower<IntangiblePower>()
+                                ? (nEotAoeHits + (nHittable == 1 ? nEotSingleHits : 0) + (csDarkPerFoe[f] > 0 ? 1 : 0))
+                                : (Math.Max(0, aoePassive) + (nHittable == 1 ? Math.Max(0, lightningPassive + csSingleDmg) : 0) + Math.Max(0, csDarkPerFoe[f]));
+                            int dmg6r5 = SolveCalc6r5FoeDamage(
+                                player, enemy, f, nCand, nFoe, nHittable,
+                                energy, stars, arrows, in limits, in onceDmg, pbLiveAmt, chemXBonus,
+                                eotPassF, Math.Max(0, eBlock), hardenedShellRem[f],
+                                foeHpSpan, foeBlockSpan, foeCanDie, guarded, deathGuarded, foeSlippery,
+                                in calc6r5Ctx, calc6r5ImpMy, calc6r5ImpHc, calc6r5ImpAny, calc6r5CardInfo);
+                            if (dmg6r5 > dmg)
+                            {
+                                dmg = dmg6r5;
+                            }
+                        }
                         if (hardenedShellRem[f] != int.MaxValue)
                         {
                             dmg = Math.Min(dmg, eBlock + hardenedShellRem[f]);
+                        }
+                        if (Options.Calc6r6Truth)
+                        {
+                            int eotPassF66 = playerSide
+                                ? (enemy.HasPower<IntangiblePower>()
+                                    ? (nEotAoeHits + (nHittable == 1 ? nEotSingleHits : 0) + (csDarkPerFoe[f] > 0 ? 1 : 0))
+                                    : (Math.Max(0, aoePassive) + (nHittable == 1 ? Math.Max(0, lightningPassive + csSingleDmg) : 0) + Math.Max(0, csDarkPerFoe[f])))
+                                : 0;
+                            SolveCalc6r6Foe(
+                                player, enemy, e, f, hittable, playerSide, capped,
+                                nCand, nFoe, nHittable, energy, stars, arrows, in limits, in onceDmg, pbLiveAmt,
+                                eotPassF66, ehp, Math.Max(0, eBlock), hardenedShellRem[f], incomingFrom[f],
+                                ehp < 0, calc6r6TenderSeat, artifact,
+                                hp, block, endBlock, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers,
+                                thorns, reflect, effFlameBarrier, effPlayerDoom, nHits,
+                                foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive,
+                                lossMin, ref dmg, ref bestFlutterLossMin, out Calc6r6FoeData foe66Data);
+                            if (_calc6r6FoeCount < _calc6r6Foes.Length)
+                            {
+                                _calc6r6Foes[_calc6r6FoeCount++] = foe66Data;
+                            }
                         }
                         if (Options.Calc5Truth)
                         {
@@ -3909,6 +3997,25 @@ public sealed partial class ObsEncoder
                         deathBlowDmgFoe[f], sandpitAmtFoe[f], foeGuarded, foeNonSlipGuarded, foeDeathGuarded,
                         kill, killBeforeAct, diesToOrbAtEnd[f], diesBeforeEnemyActsNow[f], diesToDoomAtEnemyEnd[f], sandpitLethalFoe[f]);
                 }
+                if (Options.Calc6r6Truth && enemy != null && (_calc6r6FoeCount == 0 || _calc6r6Foes[_calc6r6FoeCount - 1].OwnerRow != e))
+                {
+                    int flAmt = ehp >= 0 && FindPowerFast<FlutterPower>(enemy) is { Amount: > 0 } fl ? fl.Amount : 0;
+                    if (flAmt > 0) _calc6r6HasAnyFlutter = true;
+                    if (_calc6r6FoeCount < _calc6r6Foes.Length)
+                    {
+                        _calc6r6Foes[_calc6r6FoeCount++] = new Calc6r6FoeData
+                        {
+                            OwnerRow = e,
+                            FlutterAmt = Math.Clamp(flAmt, 0, 99),
+                            FlutterHitsReachable = 0,
+                            FlutterHitsDeficit = Math.Clamp(flAmt, 0, 99),
+                            FlutterPostStunDmg = 0,
+                            FlutterCancelIncoming = 0,
+                            TenderDmgDelta = 0,
+                            Flags = (flAmt > 0 ? FoeCalc6r6Flag.HasFlutter : 0) | (calc6r6TenderSeat ? FoeCalc6r6Flag.HasTender : 0),
+                        };
+                    }
+                }
                 Span<int> fr = _w.AddCalcRow(FrameWriter.CalcFoe);
                 fr[FoeC.OwnerRow] = e;
                 fr[FoeC.ToKill] = toKill;
@@ -3917,6 +4024,14 @@ public sealed partial class ObsEncoder
                 fr[FoeC.Flags] = (kill ? FoeFlag.Kill : 0) | (foeGuarded ? FoeFlag.Guarded : 0)
                     | (ehp < 0 ? FoeFlag.HpHidden : 0) | (capped ? FoeFlag.Capped : 0) | (hittable ? 0 : FoeFlag.Unhittable);
                 Stats.CalcFoeRows++;
+            }
+            if (Options.Calc6r6Truth && bestFlutterLossMin < lossMin && !(sandpitLethalNow && !allSandpitKillableBeforeAct))
+            {
+                Span<int> trPatch66 = _w.CalcRow(FrameWriter.CalcTurn, turnRowIdx);
+                trPatch66[TurnC.HpLossMin] = bestFlutterLossMin;
+                if (Options.Calc5Truth) _calc5LossMin = bestFlutterLossMin;
+                if (bestFlutterLossMin >= hp) trPatch66[TurnC.Flags] |= TurnFlag.LethalUnavoidable;
+                else trPatch66[TurnC.Flags] &= ~TurnFlag.LethalUnavoidable;
             }
             if (sandpitLethalNow && !allSandpitKillableBeforeAct)
             {

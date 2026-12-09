@@ -1754,6 +1754,7 @@ public sealed partial class ObsEncoder
         Span<int> hitOverride = stackalloc int[Math.Max(1, _calc5NHits)];
         Span<bool> foeDeadOverride = stackalloc bool[Math.Max(1, nLivingFoes)];
         Span<int> extraExpHits = stackalloc int[Math.Max(1, nLivingFoes)];
+        Span<int> directPotHpDmg = stackalloc int[Math.Max(1, nLivingFoes)];
 
         // Calc6r4 (H4): precompute per-foe MinionPower (secondary), AdaptablePower, and stop-combat-end metadata once.
         Span<bool> foeIsSecondary = stackalloc bool[Options.Calc6Truth ? SchemaX1.FoeMaxRows : 0];
@@ -1917,6 +1918,7 @@ public sealed partial class ObsEncoder
             bool potKillsAllRequired = false;
             bool blockedByArtifact = false;
             bool deterministic = false;
+            directPotHpDmg.Clear();
 
             // ---- Classify and evaluate all 54 STS2 v0.114.0 potions ----
             if (pot is FirePotion || pot is PotionShapedRock)
@@ -1938,6 +1940,7 @@ public sealed partial class ObsEncoder
                     if (ei < 0 || ei >= enemies.Count) continue;
                     Creature enemy = enemies[ei];
                     int tot = CalcPotionHitDamage(player, enemy, dv.BaseValue, dv.Props, out int hpL);
+                    directPotHpDmg[f] = hpL;
                     int ehp = _w.Get(T.Creatures, er, CreatureC.Hp);
                     bool canDie = ehp >= 0 && !IsFoeDeathOrUnmodeledGuarded(enemy, allowAdaptable: Options.Calc6Truth) && Hook.ShouldDie(_run, _cs, enemy, out _);
                     bool dk = canDie && hpL >= ehp;
@@ -2048,6 +2051,7 @@ public sealed partial class ObsEncoder
                     if (ei < 0 || ei >= enemies.Count) continue;
                     Creature enemy = enemies[ei];
                     int tot = CalcPotionHitDamage(player, enemy, dv.BaseValue, dv.Props, out int hpL);
+                    directPotHpDmg[f] = hpL;
                     dmgAoe += tot;
                     if (tot > dmgSingle)
                     {
@@ -2758,6 +2762,47 @@ public sealed partial class ObsEncoder
                 {
                     hpLossMinWithPot = SimCalc5Loss(baseMidTurnBlock + bonusBlk, baseEndBlock, _calc5Intangible, _calc5Buffers, _calc5OstyHp, _calc5Thorns,
                         _calc5SkipEnemyTurn, default, default, 0, default);
+                }
+            }
+
+            if (Options.UseCalc6r5 && usable)
+            {
+                if (pot is EntropicBrew)
+                {
+                    bool hasSozu = player.GetRelic<Sozu>() != null;
+                    auxAmt = hasSozu ? 0 : Math.Max(0, player.PotionSlots.Count - Math.Max(0, heldCountBySeat[seat] - 1));
+                }
+                else if (pot is BottledSong)
+                {
+                    auxAmt = Math.Min(handFree, 3);
+                }
+                else if (isSeatCalc && (pot is Duplicator || pot is LiquidMemories || pot is DropletOfPrecognition || pot is TouchOfInsanity))
+                {
+                    Calc6r5EvalCardChoicePotion(
+                        player, pcs, seat, pot, nLivingFoes, foeRows,
+                        baseMidTurnBlock, baseEndBlock, baseBlockReach, curBlock, baseLossMin,
+                        baseFoeKills, baseReqKills, baseReqPassiveKills, reqTotalFoes,
+                        allReqCanEnd, usePrimaryRule, anySecondaryAttacking,
+                        foeIsSecondary, foeIsAdaptable, foeStopsCombatEnd,
+                        strGain, dexGain, handFree,
+                        ref bestTargetRow, ref dmgSingle, ref dmgAoe, ref blockGain, ref auxAmt,
+                        ref hpLossMinWithPot, ref foeKillsWithPot,
+                        ref lethalEnabling, ref killsAttacker, ref potKillsAllRequired);
+                }
+                int aimGain = pot is PrecisionPotion ? auxAmt : 0;
+                if (isSeatCalc && (strGain > 0 || aimGain > 0 || energyGain > 0))
+                {
+                    bool isDirectDmgPot = pot is FirePotion or PotionShapedRock or ExplosiveAmpoule or FoulPotion;
+                    Calc6r5EvalPotBuffAttack(
+                        player, pcs, isDirectDmgPot, energyGain, strGain, aimGain,
+                        nLivingFoes, foeRows, baseMidTurnBlock, baseEndBlock,
+                        baseFoeKills, baseReqKills, baseReqPassiveKills, reqTotalFoes,
+                        allReqCanEnd, usePrimaryRule, anySecondaryAttacking,
+                        foeIsSecondary, foeIsAdaptable, foeStopsCombatEnd,
+                        isDirectDmgPot ? directPotHpDmg[..nLivingFoes] : default,
+                        ref bestTargetRow, ref dmgSingle, ref dmgAoe,
+                        ref hpLossMinWithPot, ref foeKillsWithPot,
+                        ref lethalEnabling, ref killsAttacker, ref potKillsAllRequired);
                 }
             }
 

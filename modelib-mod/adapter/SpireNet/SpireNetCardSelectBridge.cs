@@ -398,23 +398,40 @@ internal static class SpireNetCardSelectBridge
                         remainingRefs.Add(cm);
                 }
 
-                var selectedNow = new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
-                for (int i = 0; i < Raw.Count; i++)
+                // When Modelib offers no SelectCard choices (e.g. Confirm-only once k == EffMax, or 0 selected),
+                // Raw \ remainingRefs would wrongly mark EVERY card in Raw as picked. Preserve existing _pickOrder
+                // when it matches modelibDecision.Selected (or clear when Selected == 0).
+                if (remainingRefs.Count == 0 && modelibDecision.Selected < Raw.Count)
                 {
-                    if (!remainingRefs.Contains(Raw[i]))
-                        selectedNow.Add(Raw[i]);
+                    if (modelibDecision.Selected <= 0)
+                    {
+                        _pickOrder.Clear();
+                    }
+                    else if (_pickOrder.Count > modelibDecision.Selected)
+                    {
+                        _pickOrder.RemoveRange(modelibDecision.Selected, _pickOrder.Count - modelibDecision.Selected);
+                    }
                 }
+                else
+                {
+                    var selectedNow = new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
+                    for (int i = 0; i < Raw.Count; i++)
+                    {
+                        if (!remainingRefs.Contains(Raw[i]))
+                            selectedNow.Add(Raw[i]);
+                    }
 
-                for (int i = _pickOrder.Count - 1; i >= 0; i--)
-                {
-                    if (!selectedNow.Contains(_pickOrder[i]))
-                        _pickOrder.RemoveAt(i);
-                }
-                for (int i = 0; i < Raw.Count; i++)
-                {
-                    CardModel c = Raw[i];
-                    if (selectedNow.Contains(c) && !_pickOrder.Contains(c))
-                        _pickOrder.Add(c);
+                    for (int i = _pickOrder.Count - 1; i >= 0; i--)
+                    {
+                        if (!selectedNow.Contains(_pickOrder[i]))
+                            _pickOrder.RemoveAt(i);
+                    }
+                    for (int i = 0; i < Raw.Count; i++)
+                    {
+                        CardModel c = Raw[i];
+                        if (selectedNow.Contains(c) && !_pickOrder.Contains(c))
+                            _pickOrder.Add(c);
+                    }
                 }
             }
 
@@ -435,7 +452,13 @@ internal static class SpireNetCardSelectBridge
             FillCombatFlags(Context, Prompt.Player);
 
             int k = Context.Picked.Count;
+            bool uiConfirmOnly = !Rules.NeedConfirm && k >= Rules.EffMax && k > 0;
             d.Reset(SpireDecisionKind.CardSelect, null, actingSeat: seat, subKind: (int)Context.Kind, context: Context);
+            if (uiConfirmOnly)
+            {
+                d.Add(Verb.ConfirmSelection, seat);
+                return;
+            }
             if (k < Rules.EffMax)
             {
                 for (int i = 0; i < Options.Count; i++)

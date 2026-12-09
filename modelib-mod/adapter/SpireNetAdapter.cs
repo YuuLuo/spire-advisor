@@ -22,7 +22,7 @@ namespace Modelib.Adapters;
 public sealed class SpireNetAdapter : IObservationAdapter
 {
     public const string AdapterId = "spirenet";
-    public const string AdapterVersion = "1.6.2";
+    public const string AdapterVersion = "1.6.3";
 
     public string Id => AdapterId;
     public string Version => AdapterVersion;
@@ -42,6 +42,8 @@ public sealed class SpireNetAdapter : IObservationAdapter
                 ["public_inputs_v2"] = SpireNetOptions.DefaultResetFlags,
                 ["calc3"] = SpireNetOptions.Calc3ResetFlags,
                 ["calc4"] = SpireNetOptions.Calc4ResetFlags,
+                ["calc5"] = SpireNetOptions.Calc5ResetFlags,
+                ["calc6"] = SpireNetOptions.Calc6ResetFlags,
             },
             ["parameters"] = SpireNetOptions.AllowedParameters,
         };
@@ -169,13 +171,16 @@ public sealed class SpireNetAdapter : IObservationAdapter
                 if (translated.UsedCardSelectFallback) flags |= SpireNetEnvelopeFlags.CardSelectFallback;
                 if (_attachedMidRunDrawPartial) flags |= SpireNetEnvelopeFlags.AttachedMidRunDrawPartial;
 
+                int effectiveFlags = drawHooksOk
+                    ? _options.ResetFlags
+                    : (_options.ResetFlags & ~ResetFlag.KnownDrawPositions);
                 var meta = new SpireNetEnvelopeMetadata
                 {
                     Version = SpireNetEnvelope.Version,
                     ModelibKind = decision.Kind.ToString(),
                     SpireKind = translated.Spire.Kind.ToString(),
                     SpireSubKind = translated.Spire.SubKind,
-                    ResetFlags = _options.ResetFlags,
+                    ResetFlags = effectiveFlags,
                     NModelibChoices = decision.Choices.Count,
                     NSpireActions = translated.Spire.Actions.Count,
                     SpireToModelib = translated.Mapping.SpireToModelib,
@@ -215,13 +220,16 @@ public sealed class SpireNetAdapter : IObservationAdapter
                 _encoder.EncodeBareTerminal(_episodeId, _stepId, autoSteps: 0, nSeats: 1);
             }
 
+            int termEffectiveFlags = SpireNetInstrumentation.DrawHooksFullyInstalled
+                ? _options.ResetFlags
+                : (_options.ResetFlags & ~ResetFlag.KnownDrawPositions);
             var meta = new SpireNetEnvelopeMetadata
             {
                 Version = SpireNetEnvelope.Version,
                 ModelibKind = decision.Kind.ToString(),
                 SpireKind = SpireHost.Driver.DecisionKind.Terminal.ToString(),
                 SpireSubKind = 0,
-                ResetFlags = _options.ResetFlags,
+                ResetFlags = termEffectiveFlags,
                 NModelibChoices = decision.Choices.Count,
                 NSpireActions = 0,
                 SpireToModelib = Array.Empty<int>(),

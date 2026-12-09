@@ -242,11 +242,18 @@ def optimizer_groups(
     class_deck_mech_lr_mult: float = 1.0,
     combat_tactical_v2_lr_mult: float = 1.0,
     pile_forecast_v1_lr_mult: float = 5.0,
+    pile_forecast_v2_lr_mult: float = 5.0,
     calc5_inputs_lr_mult: float = 5.0,
     calc6_inputs_lr_mult: float = 5.0,
+    calc6r6_inputs_v1_lr_mult: float = 5.0,
+    macro_pubrun_fix_v1_lr_mult: float = 1.0,
     macro_obs_v1_lr_mult: float = 5.0,
     crystal_mech_v2_lr_mult: float = 5.0,
     orb_control_v1_lr_mult: float = 5.0,
+    fool_control_v1_lr_mult: float = 1.0,
+    draw_top_select_v1_lr_mult: float = 1.0,
+    enchant_select_v1_lr_mult: float = 1.0,
+    dominated_and_power_first_v1_lr_mult: float = 5.0,
     depth_blocks_start: int = 0,
     depth_blocks_lr_mult: float = 1.0,
 ) -> list[dict[str, Any]]:
@@ -273,9 +280,16 @@ def optimizer_groups(
     pf1: list[nn.Parameter] = []
     c5: list[nn.Parameter] = []
     c6: list[nn.Parameter] = []
+    c6r6: list[nn.Parameter] = []
+    mpf1: list[nn.Parameter] = []
     mo1: list[nn.Parameter] = []
     cm2: list[nn.Parameter] = []
     oc1: list[nn.Parameter] = []
+    fc1: list[nn.Parameter] = []
+    dts1: list[nn.Parameter] = []
+    es1: list[nn.Parameter] = []
+    dp1: list[nn.Parameter] = []
+    pf2: list[nn.Parameter] = []
     db: list[nn.Parameter] = []
     for name, p in net.named_parameters():
         if id(p) in mine:
@@ -296,12 +310,26 @@ def optimizer_groups(
             c5.append(p)
         elif name.startswith("calc6_inputs."):
             c6.append(p)
+        elif name.startswith("calc6r6_inputs_v1."):
+            c6r6.append(p)
+        elif name.startswith("macro_obs_v1.pubrun_fix_v1."):
+            mpf1.append(p)
         elif name.startswith("macro_obs_v1."):
             mo1.append(p)
         elif name.startswith("crystal_mech_v2."):
             cm2.append(p)
         elif name.startswith("orb_control_v1."):
             oc1.append(p)
+        elif name.startswith("fool_control_v1."):
+            fc1.append(p)
+        elif name.startswith("draw_top_select_v1."):
+            dts1.append(p)
+        elif name.startswith("enchant_select_v1."):
+            es1.append(p)
+        elif name.startswith("dominated_and_power_first_v1."):
+            dp1.append(p)
+        elif name.startswith("pile_forecast_v2."):
+            pf2.append(p)
         elif _is_depth_block_param(name, depth_blocks_start):
             db.append(p)
         else:
@@ -330,6 +358,12 @@ def optimizer_groups(
     assert calc6_inputs_lr_mult in (1.0, 5.0) or bool(c6), (
         f"ppo.calc6_inputs_lr_mult={calc6_inputs_lr_mult} requires model.calc6_inputs = True"
     )
+    assert calc6r6_inputs_v1_lr_mult in (1.0, 5.0) or bool(c6r6), (
+        f"ppo.calc6r6_inputs_v1_lr_mult={calc6r6_inputs_v1_lr_mult} requires model.calc6r6_inputs_v1 = True"
+    )
+    assert macro_pubrun_fix_v1_lr_mult == 1.0 or bool(mpf1), (
+        f"ppo.macro_pubrun_fix_v1_lr_mult={macro_pubrun_fix_v1_lr_mult} requires model.macro_pubrun_fix_v1 = True"
+    )
     assert macro_obs_v1_lr_mult in (1.0, 5.0) or bool(mo1), (
         f"ppo.macro_obs_v1_lr_mult={macro_obs_v1_lr_mult} requires model.macro_obs_v1 = True"
     )
@@ -338,6 +372,21 @@ def optimizer_groups(
     )
     assert orb_control_v1_lr_mult in (1.0, 5.0) or bool(oc1), (
         f"ppo.orb_control_v1_lr_mult={orb_control_v1_lr_mult} requires model.orb_control_v1 = True"
+    )
+    assert fool_control_v1_lr_mult == 1.0 or bool(fc1), (
+        f"ppo.fool_control_v1_lr_mult={fool_control_v1_lr_mult} requires model.fool_control_v1 = True"
+    )
+    assert draw_top_select_v1_lr_mult == 1.0 or bool(dts1), (
+        f"ppo.draw_top_select_v1_lr_mult={draw_top_select_v1_lr_mult} requires model.draw_top_select_v1 = True"
+    )
+    assert enchant_select_v1_lr_mult == 1.0 or bool(es1), (
+        f"ppo.enchant_select_v1_lr_mult={enchant_select_v1_lr_mult} requires model.enchant_select_v1 = True"
+    )
+    assert dominated_and_power_first_v1_lr_mult in (1.0, 5.0) or bool(dp1), (
+        f"ppo.dominated_and_power_first_v1_lr_mult={dominated_and_power_first_v1_lr_mult} requires model.dominated_and_power_first_v1 = True"
+    )
+    assert pile_forecast_v2_lr_mult in (1.0, 5.0) or bool(pf2), (
+        f"ppo.pile_forecast_v2_lr_mult={pile_forecast_v2_lr_mult} requires model.pile_forecast_v2 = True"
     )
     assert depth_blocks_start == 0 or bool(db), (
         f"ppo.depth_blocks_start={depth_blocks_start} matched no blocks.{{i}}.* parameters"
@@ -380,6 +429,14 @@ def optimizer_groups(
         {**g, "lr_mult": float(calc6_inputs_lr_mult), "calc6_inputs": True}
         for g in _groups(c6, no_decay, weight_decay)
     ]
+    c6r6_groups = [
+        {**g, "lr_mult": float(calc6r6_inputs_v1_lr_mult), "calc6r6_inputs_v1": True}
+        for g in _groups(c6r6, no_decay, weight_decay)
+    ]
+    mpf1_groups = [
+        {**g, "lr_mult": float(macro_pubrun_fix_v1_lr_mult), "macro_pubrun_fix_v1": True}
+        for g in _groups(mpf1, no_decay, weight_decay)
+    ]
     mo1_groups = [
         {**g, "lr_mult": float(macro_obs_v1_lr_mult), "macro_obs_v1": True}
         for g in _groups(mo1, no_decay, weight_decay)
@@ -391,6 +448,26 @@ def optimizer_groups(
     oc1_groups = [
         {**g, "lr_mult": float(orb_control_v1_lr_mult), "orb_control_v1": True}
         for g in _groups(oc1, no_decay, weight_decay)
+    ]
+    fc1_groups = [
+        {**g, "lr_mult": float(fool_control_v1_lr_mult), "fool_control_v1": True}
+        for g in _groups(fc1, no_decay, weight_decay)
+    ]
+    dts1_groups = [
+        {**g, "lr_mult": float(draw_top_select_v1_lr_mult), "draw_top_select_v1": True}
+        for g in _groups(dts1, no_decay, weight_decay)
+    ]
+    es1_groups = [
+        {**g, "lr_mult": float(enchant_select_v1_lr_mult), "enchant_select_v1": True}
+        for g in _groups(es1, no_decay, weight_decay)
+    ]
+    dp1_groups = [
+        {**g, "lr_mult": float(dominated_and_power_first_v1_lr_mult), "dominated_and_power_first_v1": True}
+        for g in _groups(dp1, no_decay, weight_decay)
+    ]
+    pf2_groups = [
+        {**g, "lr_mult": float(pile_forecast_v2_lr_mult), "pile_forecast_v2": True}
+        for g in _groups(pf2, no_decay, weight_decay)
     ]
     db_groups = [
         {**g, "lr_mult": float(depth_blocks_lr_mult), "depth_blocks": True, "depth_blocks_start": int(depth_blocks_start)}
@@ -407,9 +484,16 @@ def optimizer_groups(
         + pf1_groups
         + c5_groups
         + c6_groups
+        + c6r6_groups
+        + mpf1_groups
         + mo1_groups
         + cm2_groups
         + oc1_groups
+        + fc1_groups
+        + dts1_groups
+        + es1_groups
+        + dp1_groups
+        + pf2_groups
         + db_groups
     )
 

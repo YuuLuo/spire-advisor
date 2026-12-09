@@ -117,6 +117,12 @@ internal static class SpireNetVocabLocator
                 throw new NotSupportedException($"目录 {resolved} 缺少 catalog.json 或 catalog_hash.json。");
             }
 
+            string locPath = Path.Combine(resolved, "fair-localization-eng.json");
+            if (File.Exists(locPath))
+            {
+                SpireHost.Driver.LocText.LoadEnglishBaseline(locPath);
+            }
+
             var loaded = new SpireNetVocabAssets
             {
                 Directory = resolved,

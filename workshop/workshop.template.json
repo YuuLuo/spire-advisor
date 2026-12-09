@@ -8,5 +8,5 @@
   ],
   "dependencies": [],
   "contentDescriptors": [],
-  "changeNote": "v1.7.3: Fix Pandora's Box RNG double-evaluation bug in DrawKnowledgeTracker (skip out-of-combat transforms/upgrades + Harmony ref single-materialization); includes all v1.7.0–v1.7.2 updates (full 6-role 1207 control modules: fool_control_v1 / defect_detail_v1 / ironclad,silent,regent,necro_control_v1+v2, Wave3Ult Calc6r4 & Dread orb_control_v1, Apple M1 MPS zero-int64-atomic fix, FoulPotion shop fix, Pandora's Box auto-confirm)."
+  "changeNote": "v1.8.0: Add Calc6r6 (reset_flags=268434203, 34 tables) encoder & pure-Python inference modules with 100% Calc6r4 (134216475) dynamic backward compatibility; fix Dread-mode auto-restart switching back to Standard A10 and add F11 Restart Mode setting (Follow Last / Standard / Dread) with rotating Dread support; fix Standard A10 vs Dread mode-aware auto model selection; cross-PyTorch & fair-localization-eng.json parity verified; includes all v1.7.4 top-bar win-rate & v1.7.5 parity/live-sync/UXGuard fixes."
 }

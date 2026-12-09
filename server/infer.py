@@ -4,6 +4,7 @@ auto model switching, and exact SpireNet single-frame forward."""
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import json
 import logging
 import math
@@ -32,11 +33,17 @@ from torch import Tensor
 import spire.schema as schema_mod
 from spire.cycle import CycleBan, CycleStatus
 from spire.history import PublicHistory
-from spire.model import ModelConfig, SpireNet, model_config_dict
+from spire.model import (
+    ModelConfig,
+    SpireNet,
+    batch_fast_flags_from_encoded,
+    compile_spire_net,
+    model_config_dict,
+)
 from spire.proto import Frame, parse_frame
 from spire.removal import TABLE_VERSION as REMOVAL_TABLE_VERSION, RemovalRule, load_rule
 from spire.rules import RULES_MODES
-from spire.schema import G, Kind, ResetFlag, SeatCol, Table, n_tables_for, reset_flags_for
+from spire.schema import ActDominionFlag, G, Kind, ResetFlag, SeatCol, Table, n_tables_for, reset_flags_for
 from spire.tokenize import (
     Ent,
     Sample,
@@ -120,8 +127,10 @@ _SERIES_CHAR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("NECROBINDER", re.compile(r"(?<![a-z0-9])s50(?:[a-z]|v\d+)?(?![a-z0-9])")),
     ("SILENT", re.compile(r"(?<![a-z0-9])s(?:25|34|35|54|59)(?:[a-z]|v\d+)?(?![a-z0-9])")),
 )
+_DREAD_TEXT_RE = re.compile(r"(?<![a-z])dread(?![a-z])|恐惧")
 _CKPT_CHAR_CACHE: dict[tuple[str, int, int], str | None] = {}
-_CKPT_PROBE_CACHE: dict[tuple[str, int, int], str | None] = {}
+_CKPT_DREAD_CACHE: dict[tuple[str, int, int], bool] = {}
+_CKPT_META_PROBE_CACHE: dict[tuple[str, int, int], tuple[str | None, bool]] = {}
 _FAILED_CKPT_COOLDOWN_S = 30.0
 _MAX_PKL_PROBE_BYTES = 4 * 1024 * 1024
 
@@ -138,6 +147,13 @@ def _file_stat_sig(path: Path) -> tuple[int, int] | None:
         return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
+
+
+def _path_cache_key(path: Path, sig: tuple[int, int]) -> tuple[str, int, int]:
+    try:
+        return (str(path.resolve()), sig[0], sig[1])
+    except OSError:
+        return (str(path), sig[0], sig[1])
 
 
 def _normalize_character_name(val: Any) -> str | None:
@@ -181,6 +197,30 @@ def _infer_character_from_text(text: Any) -> str | None:
     return None
 
 
+def _infer_is_dread_from_text(text: Any) -> bool:
+    """Return True if a filename stem or run label explicitly denotes a Dread-mode checkpoint."""
+    if not isinstance(text, str):
+        return False
+    s = text.strip()
+    if not s:
+        return False
+    return _DREAD_TEXT_RE.search(s.lower()) is not None
+
+
+def _parse_game_mode_is_dread(game_mode: Any) -> bool | None:
+    """Parse a GameMode string ('Dread' -> True, 'Standard'/'Daily'/'Blitz'/'Custom' -> False, else None)."""
+    if not isinstance(game_mode, str):
+        return None
+    low = game_mode.strip().lower()
+    if not low or low in ("none", "auto", "<pad>", "<unk>"):
+        return None
+    if low == "dread" or _DREAD_TEXT_RE.search(low) is not None:
+        return True
+    if low in ("standard", "daily", "blitz", "custom", "normal", "标准"):
+        return False
+    return None
+
+
 def extract_character_from_ckpt(ck: Mapping[str, Any]) -> str | None:
     """Extract canonical character name from checkpoint metadata if unambiguously present."""
     for section_key in ("extra", "config"):
@@ -210,19 +250,41 @@ def extract_character_from_ckpt(ck: Mapping[str, Any]) -> str | None:
     return None
 
 
-def probe_character_from_ckpt_file(path: Path) -> str | None:
-    """Fast, zero-execution metadata probe reading only ``data.pkl`` inside a PyTorch zip checkpoint (~1-3 ms)."""
+def extract_is_dread_from_ckpt(ck: Mapping[str, Any]) -> bool:
+    """Extract Dread-mode classification from checkpoint metadata (never misclassifies Standard calc5/orb_control)."""
+    sections: list[Mapping[str, Any]] = []
+    for section_key in ("extra", "config"):
+        sec = ck.get(section_key)
+        if isinstance(sec, Mapping):
+            sections.append(sec)
+            for sub_key in ("actor", "env"):
+                sub = sec.get(sub_key)
+                if isinstance(sub, Mapping):
+                    sections.append(sub)
+    for sec in sections:
+        if _parse_game_mode_is_dread(sec.get("game_mode")) is True:
+            return True
+        if sec.get("dread") is True or sec.get("dread_mode") is True:
+            return True
+        if _infer_is_dread_from_text(sec.get("run")):
+            return True
+    return False
+
+
+def _probe_ckpt_metadata(path: Path) -> tuple[str | None, bool]:
+    """Fast, zero-execution metadata probe reading only ``data.pkl`` inside a PyTorch zip checkpoint (~1-3 ms).
+
+    Returns ``(character_or_None, is_dread)`` in a single zip pass and caches by ``(resolved_path, mtime_ns, size)``.
+    """
     sig = _file_stat_sig(path)
     cache_key: tuple[str, int, int] | None = None
     if sig is not None:
-        try:
-            cache_key = (str(path.resolve()), sig[0], sig[1])
-        except OSError:
-            cache_key = (str(path), sig[0], sig[1])
-        if cache_key in _CKPT_PROBE_CACHE:
-            return _CKPT_PROBE_CACHE[cache_key]
+        cache_key = _path_cache_key(path, sig)
+        if cache_key in _CKPT_META_PROBE_CACHE:
+            return _CKPT_META_PROBE_CACHE[cache_key]
 
-    resolved: str | None = None
+    resolved_char: str | None = None
+    is_dread = False
     try:
         if zipfile.is_zipfile(path):
             with zipfile.ZipFile(path, "r") as zf:
@@ -234,8 +296,30 @@ def probe_character_from_ckpt_file(path: Path) -> str | None:
                     explicit_char: str | None = None
                     has_fool_mech = False
                     prev_str: str | None = None
+                    last_pushed_str: str | None = None
                     in_chars = False
                     cur_chars: list[str] = []
+                    str_memo: dict[int, str] = {}
+                    memo_next = 0
+
+                    def _handle_str(s: str) -> None:
+                        nonlocal explicit_char, is_dread, in_chars, cur_chars, prev_str
+                        if in_chars:
+                            cur_chars.append(s)
+                        elif prev_str == "character":
+                            ch = _normalize_character_name(s)
+                            if ch is not None and explicit_char is None:
+                                explicit_char = ch
+                        elif prev_str == "run":
+                            runs.append(s)
+                        elif prev_str == "game_mode":
+                            if _parse_game_mode_is_dread(s) is True:
+                                is_dread = True
+                        if s == "characters":
+                            in_chars = True
+                            cur_chars = []
+                        prev_str = s
+
                     for op, arg, _pos in pickletools.genops(raw):
                         name = op.name
                         if name in (
@@ -248,18 +332,23 @@ def probe_character_from_ckpt_file(path: Path) -> str | None:
                             "STRING",
                         ):
                             s = arg if isinstance(arg, str) else arg.decode("utf-8", "ignore")
-                            if in_chars:
-                                cur_chars.append(s)
-                            elif prev_str == "character":
-                                ch = _normalize_character_name(s)
-                                if ch is not None and explicit_char is None:
-                                    explicit_char = ch
-                            elif prev_str == "run":
-                                runs.append(s)
-                            if s == "characters":
-                                in_chars = True
-                                cur_chars = []
-                            prev_str = s
+                            last_pushed_str = s
+                            _handle_str(s)
+                        elif name in ("BINGET", "LONG_BINGET", "GET"):
+                            s = str_memo.get(int(arg)) if arg is not None else None
+                            if s is not None:
+                                last_pushed_str = s
+                                _handle_str(s)
+                            else:
+                                last_pushed_str = None
+                                prev_str = None
+                        elif name == "MEMOIZE":
+                            if last_pushed_str is not None:
+                                str_memo[memo_next] = last_pushed_str
+                            memo_next += 1
+                        elif name in ("BINPUT", "LONG_BINPUT", "PUT"):
+                            if last_pushed_str is not None and arg is not None:
+                                str_memo[int(arg)] = last_pushed_str
                         elif name in ("APPEND", "APPENDS", "TUPLE1", "TUPLE2", "TUPLE3", "TUPLE"):
                             if in_chars:
                                 if len(cur_chars) == 1:
@@ -268,34 +357,58 @@ def probe_character_from_ckpt_file(path: Path) -> str | None:
                                         chars_single.append(ch)
                                 in_chars = False
                             prev_str = None
+                            last_pushed_str = None
                         elif name in ("EMPTY_LIST", "MARK"):
                             prev_str = None
+                            last_pushed_str = None
                         elif name in ("NEWTRUE", "NEWFALSE"):
-                            if prev_str == "fool_mech" and name == "NEWTRUE":
-                                has_fool_mech = True
+                            if name == "NEWTRUE":
+                                if prev_str == "fool_mech":
+                                    has_fool_mech = True
+                                elif prev_str in ("dread", "dread_mode"):
+                                    is_dread = True
                             prev_str = None
-                        elif name not in ("MEMOIZE", "BINPUT", "LONG_BINPUT", "PUT"):
+                            last_pushed_str = None
+                        else:
                             in_chars = False
                             prev_str = None
+                            last_pushed_str = None
 
                     if explicit_char is not None:
-                        resolved = explicit_char
+                        resolved_char = explicit_char
                     elif chars_single:
-                        resolved = chars_single[0]
+                        resolved_char = chars_single[0]
                     else:
                         for r in runs:
                             ch = _infer_character_from_text(r)
                             if ch is not None:
-                                resolved = ch
+                                resolved_char = ch
                                 break
-                        if resolved is None and has_fool_mech:
-                            resolved = "FOOL"
+                        if resolved_char is None and has_fool_mech:
+                            resolved_char = "FOOL"
+                    if not is_dread:
+                        for r in runs:
+                            if _infer_is_dread_from_text(r):
+                                is_dread = True
+                                break
     except Exception:
-        resolved = None
+        resolved_char = None
+        is_dread = False
 
+    result = (resolved_char, is_dread)
     if cache_key is not None:
-        _CKPT_PROBE_CACHE[cache_key] = resolved
-    return resolved
+        _CKPT_META_PROBE_CACHE[cache_key] = result
+    return result
+
+
+def probe_character_from_ckpt_file(path: Path) -> str | None:
+    """Fast, zero-execution metadata probe reading only ``data.pkl`` inside a PyTorch zip checkpoint (~1-3 ms)."""
+    return _probe_ckpt_metadata(path)[0]
+
+
+def probe_is_dread_from_ckpt_file(path: Path) -> bool:
+    """Fast, zero-execution Dread-mode probe sharing the single ``data.pkl`` zip scan."""
+    return _probe_ckpt_metadata(path)[1]
 
 
 def cache_ckpt_character(path: Path, char: str | None) -> None:
@@ -303,21 +416,22 @@ def cache_ckpt_character(path: Path, char: str | None) -> None:
     sig = _file_stat_sig(path)
     if sig is None:
         return
-    try:
-        key = (str(path.resolve()), sig[0], sig[1])
-    except OSError:
-        key = (str(path), sig[0], sig[1])
-    _CKPT_CHAR_CACHE[key] = _normalize_character_name(char)
+    _CKPT_CHAR_CACHE[_path_cache_key(path, sig)] = _normalize_character_name(char)
+
+
+def cache_ckpt_is_dread(path: Path, is_dread: bool) -> None:
+    """Record resolved Dread-mode flag for ``path`` keyed by (resolved_path, mtime_ns, size)."""
+    sig = _file_stat_sig(path)
+    if sig is None:
+        return
+    _CKPT_DREAD_CACHE[_path_cache_key(path, sig)] = bool(is_dread)
 
 
 def infer_character_from_ckpt_name(path: Path, *, probe_file: bool = True) -> str | None:
     """Infer character key (e.g. 'SILENT', 'DEFECT', 'IRONCLAD', 'FOOL', 'REGENT', 'NECROBINDER') from cached metadata, filename, or fast zip metadata probe."""
     sig = _file_stat_sig(path)
     if sig is not None:
-        try:
-            key = (str(path.resolve()), sig[0], sig[1])
-        except OSError:
-            key = (str(path), sig[0], sig[1])
+        key = _path_cache_key(path, sig)
         if key in _CKPT_CHAR_CACHE:
             cached = _CKPT_CHAR_CACHE[key]
             if cached is not None:
@@ -328,6 +442,20 @@ def infer_character_from_ckpt_name(path: Path, *, probe_file: bool = True) -> st
     if probe_file and sig is not None:
         return probe_character_from_ckpt_file(path)
     return None
+
+
+def infer_is_dread_from_ckpt_name(path: Path, *, probe_file: bool = True) -> bool:
+    """Classify whether a checkpoint targets Dread mode via cached metadata, filename stem, or fast zip metadata probe."""
+    sig = _file_stat_sig(path)
+    if sig is not None:
+        key = _path_cache_key(path, sig)
+        if key in _CKPT_DREAD_CACHE:
+            return _CKPT_DREAD_CACHE[key]
+    if _infer_is_dread_from_text(path.stem):
+        return True
+    if probe_file and sig is not None:
+        return probe_is_dread_from_ckpt_file(path)
+    return False
 
 
 def resolve_models_dir(models_dir: Path | None = None) -> Path:
@@ -376,22 +504,49 @@ def _iter_model_files(
     return found
 
 
+def discover_character_ckpts_by_mode(
+    models_dir: Path | None = None,
+    *,
+    exclude: Iterable[Path] = (),
+    extra_models_dirs: Sequence[Path] = (),
+) -> tuple[dict[str, Path], dict[str, Path]]:
+    """Discover per-character .pt checkpoints split into ``(standard_preferred, dread_preferred)``.
+
+    - ``standard_preferred`` picks the highest natural-sorted non-dread ``.pt`` per character,
+      falling back to a dread ``.pt`` ONLY when no non-dread ``.pt`` exists for that character.
+    - ``dread_preferred`` picks the highest natural-sorted dread ``.pt`` per character,
+      falling back to a non-dread ``.pt`` ONLY when no dread ``.pt`` exists for that character.
+    """
+    excluded = {Path(p).resolve() for p in exclude}
+    std_only: dict[str, Path] = {}
+    dread_only: dict[str, Path] = {}
+    for rp in _iter_model_files(models_dir, extra_models_dirs=extra_models_dirs):
+        if rp in excluded:
+            continue
+        ch = infer_character_from_ckpt_name(rp)
+        if ch is None:
+            continue
+        if infer_is_dread_from_ckpt_name(rp):
+            dread_only[ch] = rp
+        else:
+            std_only[ch] = rp
+    all_chars = set(std_only) | set(dread_only)
+    char_ckpts = {ch: (std_only[ch] if ch in std_only else dread_only[ch]) for ch in all_chars}
+    dread_char_ckpts = {ch: (dread_only[ch] if ch in dread_only else std_only[ch]) for ch in all_chars}
+    return char_ckpts, dread_char_ckpts
+
+
 def discover_character_ckpts(
     models_dir: Path | None = None,
     *,
     exclude: Iterable[Path] = (),
     extra_models_dirs: Sequence[Path] = (),
 ) -> dict[str, Path]:
-    """Discover per-character .pt checkpoints in models/ (highest natural-sorted file wins per character)."""
-    excluded = {Path(p).resolve() for p in exclude}
-    found: dict[str, Path] = {}
-    for rp in _iter_model_files(models_dir, extra_models_dirs=extra_models_dirs):
-        if rp in excluded:
-            continue
-        ch = infer_character_from_ckpt_name(rp)
-        if ch is not None:
-            found[ch] = rp
-    return found
+    """Discover per-character .pt checkpoints in models/ (Standard/non-dread preferred; highest natural-sorted wins)."""
+    char_ckpts, _ = discover_character_ckpts_by_mode(
+        models_dir, exclude=exclude, extra_models_dirs=extra_models_dirs
+    )
+    return char_ckpts
 
 
 def candidate_ckpts(
@@ -400,7 +555,7 @@ def candidate_ckpts(
     *,
     extra_models_dirs: Sequence[Path] = (),
 ) -> list[Path]:
-    """Return ordered deduplicated candidate .pt checkpoints in models/ (highest natural-sorted first)."""
+    """Return ordered deduplicated candidate .pt checkpoints in models/ (Standard non-dread preferred, highest natural-sorted first)."""
     pts_desc = list(reversed(_iter_model_files(models_dir, extra_models_dirs=extra_models_dirs)))
     if not pts_desc:
         return []
@@ -415,9 +570,14 @@ def candidate_ckpts(
 
     if not sel or sel.lower() == "auto":
         char_map = discover_character_ckpts(models_dir, extra_models_dirs=extra_models_dirs)
-        if "SILENT" in char_map:
-            _add(char_map["SILENT"])
-        for ch in ("IRONCLAD", "DEFECT", "FOOL", "REGENT", "NECROBINDER"):
+        ordered_chars = ("SILENT", "IRONCLAD", "DEFECT", "FOOL", "REGENT", "NECROBINDER")
+        for ch in ordered_chars:
+            if ch in char_map and not infer_is_dread_from_ckpt_name(char_map[ch]):
+                _add(char_map[ch])
+        for p in pts_desc:
+            if not infer_is_dread_from_ckpt_name(p):
+                _add(p)
+        for ch in ordered_chars:
             if ch in char_map:
                 _add(char_map[ch])
         for p in pts_desc:
@@ -426,15 +586,24 @@ def candidate_ckpts(
 
     sel_up = sel.upper()
     sel_low = sel.lower()
+    want_dread_sel = _infer_is_dread_from_text(sel)
     for p in pts_desc:
         if p.name.lower() == sel_low or p.stem.lower() == sel_low:
             _add(p)
-    for p in pts_desc:
-        if infer_character_from_ckpt_name(p) == sel_up:
-            _add(p)
-    for p in pts_desc:
-        if sel_low in p.name.lower():
-            _add(p)
+    for prefer_non_dread in (True, False):
+        if want_dread_sel and prefer_non_dread:
+            continue
+        for p in pts_desc:
+            if infer_character_from_ckpt_name(p) == sel_up:
+                if not prefer_non_dread or not infer_is_dread_from_ckpt_name(p):
+                    _add(p)
+    for prefer_non_dread in (True, False):
+        if want_dread_sel and prefer_non_dread:
+            continue
+        for p in pts_desc:
+            if sel_low in p.name.lower():
+                if not prefer_non_dread or not infer_is_dread_from_ckpt_name(p):
+                    _add(p)
     return out
 
 
@@ -668,6 +837,25 @@ def resolve_removal_ratings(
     )
 
 
+def _resolve_compile_backend(backend: str, device: torch.device) -> str:
+    """Resolve ``compile_backend='auto'`` to ``'inductor'`` when Triton is available on CUDA, else ``'eager'``."""
+    b = (backend or "auto").strip()
+    if b != "auto":
+        return b
+    if device.type == "cuda" and importlib.util.find_spec("triton") is not None:
+        return "inductor"
+    return "eager"
+
+
+def _extract_state_pair(st: Any) -> tuple[PublicHistory | None, CycleBan | None]:
+    """Extract ``(PublicHistory | None, CycleBan | None)`` from None, a 2-tuple, or GameTrackers."""
+    if st is None:
+        return None, None
+    if isinstance(st, tuple) and len(st) == 2:
+        return st[0], st[1]
+    return getattr(st, "history", None), getattr(st, "cycle", None)
+
+
 @dataclass
 class LoadedModel:
     ckpt_path: Path
@@ -690,6 +878,8 @@ class LoadedModel:
     raw_score_box: list[Tensor | None]
     ckpt_reset_flags: int | None = None
     character: str | None = None
+    is_dread: bool = False
+    _compiled_cache: dict[tuple[str, str], Any] = dataclasses.field(default_factory=dict, repr=False)
 
     @property
     def effective_character(self) -> str | None:
@@ -702,6 +892,7 @@ class LoadedModel:
         tc = self.tok.config
         c5 = bool(getattr(tc, "calc5_inputs", False))
         c6 = bool(getattr(tc, "calc6_inputs", False))
+        c6r6 = bool(getattr(tc, "calc6r6_inputs", False))
         base = int(
             reset_flags_for(
                 tc.forecast,
@@ -711,9 +902,10 @@ class LoadedModel:
                 structured_obs=tc.structured_obs,
                 public_inputs_v2=tc.public_inputs_v2,
                 calc3=bool(tc.public_inputs_v2 and tc.calc),
-                calc4=bool(c5 or c6),
-                calc5=bool(c5 or c6),
-                calc6=c6,
+                calc4=bool(c5 or c6 or c6r6),
+                calc5=bool(c5 or c6 or c6r6),
+                calc6=bool(c6 or c6r6),
+                calc6r6=c6r6,
             )
         )
         if self.ckpt_reset_flags is not None:
@@ -725,6 +917,7 @@ class LoadedModel:
         tc = self.tok.config
         c5 = bool(getattr(tc, "calc5_inputs", False))
         c6 = bool(getattr(tc, "calc6_inputs", False))
+        c6r6 = bool(getattr(tc, "calc6r6_inputs", False))
         return int(
             n_tables_for(
                 tc.forecast,
@@ -734,6 +927,7 @@ class LoadedModel:
                 public_inputs_v2=tc.public_inputs_v2,
                 calc5_inputs=c5,
                 calc6_inputs=c6,
+                calc6r6_inputs=c6r6,
             )
         )
 
@@ -741,13 +935,192 @@ class LoadedModel:
     def allowed_n_tables(self) -> tuple[int, ...]:
         exact = self.expected_n_tables
         tc = self.tok.config
-        if getattr(tc, "calc5_inputs", False) or getattr(tc, "calc6_inputs", False):
+        if (
+            getattr(tc, "calc5_inputs", False)
+            or getattr(tc, "calc6_inputs", False)
+            or getattr(tc, "calc6r6_inputs", False)
+        ):
             return (exact,)
         if tc.public_inputs_v2:
             # Accept both 6-table r2 PubV2 frames (27/26) and 4-table r1 PubV2 frames (25/24),
             # while still rejecting stale 20/21 frames so auto-switch triggers reset_flags_mismatch.
             return (exact - 2, exact)
         return (exact,)
+
+    def make_trackers(self) -> "GameTrackers":
+        """Create fresh ``PublicHistory`` + ``CycleBan`` trackers matching this model's tokenizer config."""
+        tc = self.tok.config
+        hist = PublicHistory(self.tok.width) if tc.public_history else None
+        cyc_kw: dict[str, Any] = {}
+        if getattr(tc, "mask_dominated_potion_discard", False):
+            cyc_kw["mask_dominated_potion_discard"] = True
+        if getattr(tc, "mask_reward_relic_before_card", False):
+            cyc_kw["mask_reward_relic_before_card"] = True
+        cyc = (
+            CycleBan(self.vocab, commit_select=tc.commit_select, removal=self.removal, mode=tc.rules_mode, **cyc_kw)
+            if tc.cycle_ban
+            else None
+        )
+        return GameTrackers(history=hist, cycle=cyc)
+
+    def _get_compiled(self, *, backend: str = "auto", return_trunk: bool = True) -> Any:
+        del return_trunk
+        eff_backend = _resolve_compile_backend(backend, self.device)
+        key = (str(self.device), eff_backend)
+        comp = self._compiled_cache.get(key)
+        if comp is None:
+            comp = compile_spire_net(self.net, backend=eff_backend, return_trunk=True)
+            self._compiled_cache[key] = comp
+        return comp
+
+    def _forward_chunk_with_trunk(
+        self,
+        sub_frames: Sequence[Frame],
+        sub_states: Sequence[Any] | None,
+        *,
+        want_g: bool,
+        bf16: bool,
+        mutate_states: bool,
+        use_compile: bool,
+        compile_backend: str,
+    ) -> tuple[list[int], list[np.ndarray], np.ndarray, np.ndarray | None, list[Sample]]:
+        for idx, fr in enumerate(sub_frames):
+            if not fr.is_obs:
+                raise ValueError(f"frame[{idx}]: expected OBS frame (msg_type=1), got msg_type={fr.msg_type}")
+            if fr.elided:
+                raise ValueError(f"frame[{idx}]: elided tables {fr.elided} are not supported")
+            if fr.n_actions <= 0:
+                raise ValueError(f"frame[{idx}]: OBS frame has n_actions={fr.n_actions}, expected > 0")
+
+        enc = self.tok.encode_batch(sub_frames, sort=False)
+        samps = enc.samples()
+        if sub_states is not None:
+            for j, (fr, st) in enumerate(zip(sub_frames, sub_states)):
+                orig_hist, orig_cyc = _extract_state_pair(st)
+                hist = orig_hist if (mutate_states or orig_hist is None) else orig_hist.fork()
+                cyc = orig_cyc if (mutate_states or orig_cyc is None) else _snapshot_cycle(orig_cyc)
+                if hist is not None:
+                    obs_h = hist.observe(fr)
+                    enc.history[j] = obs_h
+                if cyc is not None:
+                    cyc.observe(fr, samps[j])
+
+        batch = self.tok.collate_encoded(enc, 0, len(sub_frames))
+        dev = self.device
+        captured_g: list[Tensor | None] = [None]
+        hook_handle = None
+        if want_g and not use_compile:
+            def _capture_trunk_g(_mod: Any, inp: tuple[Tensor, ...]) -> None:
+                captured_g[0] = inp[0]
+
+            hook_handle = self.net.aux_head.register_forward_pre_hook(_capture_trunk_g)
+
+        self.raw_score_box[0] = None
+        try:
+            with torch.inference_mode(), torch.autocast(
+                dev.type, dtype=torch.bfloat16, enabled=bf16
+            ):
+                dev_batch = batch_to(batch, dev, non_blocking=(dev.type == "cuda"))
+                if use_compile:
+                    flags = batch_fast_flags_from_encoded(enc, 0, len(sub_frames), self.tok.layout)
+                    compiled = self._get_compiled(backend=compile_backend)
+                    out = compiled(dev_batch, flags=flags)
+                    g_t = out.get("trunk_g") if want_g else None
+                else:
+                    out = self.net(dev_batch)
+                    g_t = captured_g[0] if want_g else None
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
+            self.raw_score_box[0] = None
+
+        g_np: np.ndarray | None = None
+        if want_g:
+            if g_t is None or g_t.ndim != 2 or int(g_t.shape[0]) != len(sub_frames):
+                raise RuntimeError(
+                    f"trunk feature capture failed: got {None if g_t is None else tuple(g_t.shape)}, "
+                    f"expected ({len(sub_frames)}, {self.net.config.d_model})"
+                )
+            g_np = np.ascontiguousarray(g_t.detach().float().cpu().numpy(), dtype=np.float32)
+
+        lg_np = out["logits"].detach().float().cpu().numpy()
+        pwin_t = torch.sigmoid(out["pwin_logit"].detach().float())
+        pwin_np = np.ascontiguousarray(pwin_t.cpu().numpy(), dtype=np.float32)
+        pwin_np = np.where(np.isfinite(pwin_np), pwin_np, np.float32(0.5))
+
+        acts: list[int] = []
+        logits_list: list[np.ndarray] = []
+        for j, fr in enumerate(sub_frames):
+            na = int(fr.n_actions)
+            lg = np.ascontiguousarray(lg_np[j, :na], dtype=np.float32)
+            finite = np.isfinite(lg)
+            act = int(np.argmax(np.where(finite, lg, -np.inf))) if bool(finite.any()) else 0
+            acts.append(act)
+            logits_list.append(lg)
+
+        return acts, logits_list, pwin_np, g_np, samps
+
+    def forward_batch_with_trunk(
+        self,
+        frames: Sequence[Frame],
+        states: Sequence[Any] | None = None,
+        *,
+        want_g: bool = True,
+        use_bf16: bool | None = None,
+        mutate_states: bool = False,
+        use_compile: bool = False,
+        compile_backend: str = "auto",
+        chunk_size: int = 256,
+        return_samples: bool = False,
+    ) -> (
+        tuple[list[int], list[np.ndarray], np.ndarray, np.ndarray | None]
+        | tuple[list[int], list[np.ndarray], np.ndarray, np.ndarray | None, list[Sample]]
+    ):
+        """Batched ``SpireNet`` inference returning ``(actions, logits, pwin, trunk_g_np)``
+        (plus ``samples`` when ``return_samples=True``)."""
+        if states is not None and len(states) != len(frames):
+            raise ValueError(f"states length ({len(states)}) != frames length ({len(frames)})")
+        step = max(1, int(chunk_size))
+        if not frames:
+            empty_pwin = np.zeros((0,), dtype=np.float32)
+            empty_g = np.zeros((0, int(self.net.config.d_model)), dtype=np.float32) if want_g else None
+            if return_samples:
+                return [], [], empty_pwin, empty_g, []
+            return [], [], empty_pwin, empty_g
+
+        bf16 = _bf16_autocast_enabled(self.device) if use_bf16 is None else bool(use_bf16)
+        acts_all: list[int] = []
+        logits_all: list[np.ndarray] = []
+        pwin_chunks: list[np.ndarray] = []
+        g_chunks: list[np.ndarray] = []
+        samps_all: list[Sample] = []
+
+        for lo in range(0, len(frames), step):
+            hi = min(len(frames), lo + step)
+            sub_frames = frames[lo:hi]
+            sub_states = None if states is None else states[lo:hi]
+            a, lgs, pw, g_np, ss = self._forward_chunk_with_trunk(
+                sub_frames,
+                sub_states,
+                want_g=want_g,
+                bf16=bf16,
+                mutate_states=mutate_states,
+                use_compile=use_compile,
+                compile_backend=compile_backend,
+            )
+            acts_all.extend(a)
+            logits_all.extend(lgs)
+            pwin_chunks.append(pw)
+            if want_g and g_np is not None:
+                g_chunks.append(g_np)
+            if return_samples:
+                samps_all.extend(ss)
+
+        pwin_all = np.concatenate(pwin_chunks, axis=0)
+        g_all = np.concatenate(g_chunks, axis=0) if want_g else None
+        if return_samples:
+            return acts_all, logits_all, pwin_all, g_all, samps_all
+        return acts_all, logits_all, pwin_all, g_all
 
     def summary(self) -> dict[str, Any]:
         tc = self.tok.config
@@ -757,6 +1130,7 @@ class LoadedModel:
             "name": self.ckpt_path.stem,
             "file": self.ckpt_path.name,
             "character": self.effective_character,
+            "is_dread": bool(self.is_dread),
             "version": self.version,
             "samples_seen": self.samples_seen,
             "model_config": mc_dict,
@@ -781,6 +1155,7 @@ class LoadedModel:
                 "public_inputs_v2": tc.public_inputs_v2,
                 "calc5_inputs": bool(getattr(tc, "calc5_inputs", False)),
                 "calc6_inputs": bool(getattr(tc, "calc6_inputs", False)),
+                "calc6r6_inputs": bool(getattr(tc, "calc6r6_inputs", False)),
                 "reset_flags": int(self.reset_flags),
             },
             "weights": self.weights,
@@ -788,13 +1163,14 @@ class LoadedModel:
 
 
 def attach_score_hook(net: SpireNet) -> list[Tensor | None]:
-    """Register forward hook on net.act_score to capture unmasked action logits before CycleBan masking."""
+    """Register forward hook on pre-mask action scores (including calc6r6 additive deltas) before CycleBan masking."""
     raw_score_box: list[Tensor | None] = [None]
 
     def _capture_act_score(_mod: Any, _inp: Any, out: Tensor) -> None:
         raw_score_box[0] = out
 
-    net.act_score.register_forward_hook(_capture_act_score)
+    target = getattr(net, "act_score_out", net.act_score)
+    target.register_forward_hook(_capture_act_score)
     return raw_score_box
 
 
@@ -863,6 +1239,9 @@ def load_model(
     meta_char = extract_character_from_ckpt(ck)
     if meta_char is not None:
         cache_ckpt_character(ckpt_path, meta_char)
+    meta_is_dread = extract_is_dread_from_ckpt(ck)
+    loaded_is_dread = bool(meta_is_dread or _infer_is_dread_from_text(ckpt_path.stem))
+    cache_ckpt_is_dread(ckpt_path, loaded_is_dread)
 
     vocab, vocab_path, catalog, catalog_path = resolve_vocab_and_catalog(ckpt_path, extra, vocab_dir)
 
@@ -909,12 +1288,25 @@ def load_model(
                 os.environ["SPIREHOST_LOCALIZATION"] = str(lp.resolve())
                 temp_loc_set = True
                 break
+    state_dict = ck[state_key]
+    relic_mech_v2: bool | None = None
+    if model_cfg.relic_mech and "relic_mech.global_in.weight" in state_dict:
+        relic_mech_v2 = int(state_dict["relic_mech.global_in.weight"].shape[1]) > 29
+    fool_control_v2: bool | None = None
+    if model_cfg.fool_control_v1:
+        fool_control_v2 = "fool_control_v1.hand_v2_out.weight" in state_dict
     try:
-        net = SpireNet(tok.layout, model_cfg, catalog)
+        net = SpireNet(
+            tok.layout,
+            model_cfg,
+            catalog,
+            relic_mech_v2=relic_mech_v2,
+            fool_control_v2=fool_control_v2,
+        )
     finally:
         if temp_loc_set:
             os.environ.pop("SPIREHOST_LOCALIZATION", None)
-    net.load_state_dict(ck[state_key], strict=True)
+    net.load_state_dict(state_dict, strict=True)
     net = net.to(device).eval().requires_grad_(False)
 
     raw_score_box = attach_score_hook(net)
@@ -970,6 +1362,7 @@ def load_model(
         raw_score_box=raw_score_box,
         ckpt_reset_flags=ckpt_reset_flags,
         character=loaded_char,
+        is_dread=loaded_is_dread,
     )
     warmup_model(loaded)
     return loaded
@@ -1028,6 +1421,7 @@ class AdvisorEngine:
         vocab_dir: Path | None = None,
         ux_guard: bool = True,
         char_ckpts: Mapping[str, Path] | None = None,
+        dread_char_ckpts: Mapping[str, Path] | None = None,
         auto_switch_models: bool = False,
         models_dir: Path | None = None,
         extra_models_dirs: Sequence[Path] = (),
@@ -1047,10 +1441,21 @@ class AdvisorEngine:
             self.selection_mode = selection_mode
             self.allow_auto_switch = (selection_mode == "auto")
         self.char_ckpts: dict[str, Path] = {k.upper(): Path(v).resolve() for k, v in (char_ckpts or {}).items()}
-        if self.models_dir is not None and not self.char_ckpts:
-            self.char_ckpts = discover_character_ckpts(
-                self.models_dir, extra_models_dirs=self.extra_models_dirs
-            )
+        self.dread_char_ckpts: dict[str, Path] = {
+            k.upper(): Path(v).resolve() for k, v in (dread_char_ckpts or {}).items()
+        }
+        if (self.models_dir is not None or self.extra_models_dirs) and (
+            not self.char_ckpts or dread_char_ckpts is None
+        ):
+            primary = self.models_dir if self.models_dir is not None else self.extra_models_dirs[0]
+            extras = self.extra_models_dirs if self.models_dir is not None else self.extra_models_dirs[1:]
+            disc_std, disc_dread = discover_character_ckpts_by_mode(primary, extra_models_dirs=extras)
+            if not self.char_ckpts:
+                self.char_ckpts = disc_std
+            if dread_char_ckpts is None:
+                self.dread_char_ckpts = disc_dread
+        elif dread_char_ckpts is None:
+            self.dread_char_ckpts = dict(self.char_ckpts)
         self._last_scan_ts: float = time.monotonic()
         self._last_dir_sig: tuple[tuple[str, int, tuple[tuple[str, int, int], ...]], ...] | None = (
             self._models_dir_signature()
@@ -1074,7 +1479,14 @@ class AdvisorEngine:
 
     @property
     def auto_switch_models(self) -> bool:
-        return bool(self.allow_auto_switch and (self.models_dir is not None or len(self.char_ckpts) > 1))
+        return bool(
+            self.allow_auto_switch
+            and (
+                self.models_dir is not None
+                or len(self.char_ckpts) > 1
+                or self.dread_char_ckpts != self.char_ckpts
+            )
+        )
 
     @classmethod
     def from_loaded_model(
@@ -1085,6 +1497,7 @@ class AdvisorEngine:
         models_dir: Path | None = None,
         extra_models_dirs: Sequence[Path] = (),
         char_ckpts: Mapping[str, Path] | None = None,
+        dread_char_ckpts: Mapping[str, Path] | None = None,
         allow_auto_switch: bool = False,
         selection_mode: Literal["auto", "manual"] | None = None,
     ) -> "AdvisorEngine":
@@ -1103,6 +1516,17 @@ class AdvisorEngine:
             inst.selection_mode = selection_mode
             inst.allow_auto_switch = (selection_mode == "auto")
         inst.char_ckpts = {k.upper(): Path(v).resolve() for k, v in (char_ckpts or {}).items()}
+        if dread_char_ckpts is not None:
+            inst.dread_char_ckpts = {k.upper(): Path(v).resolve() for k, v in dread_char_ckpts.items()}
+        elif inst.models_dir is not None or inst.extra_models_dirs:
+            primary = inst.models_dir if inst.models_dir is not None else inst.extra_models_dirs[0]
+            extras = inst.extra_models_dirs if inst.models_dir is not None else inst.extra_models_dirs[1:]
+            disc_std, disc_dread = discover_character_ckpts_by_mode(primary, extra_models_dirs=extras)
+            if not inst.char_ckpts:
+                inst.char_ckpts = disc_std
+            inst.dread_char_ckpts = disc_dread
+        else:
+            inst.dread_char_ckpts = dict(inst.char_ckpts)
         inst._last_scan_ts = 0.0
         inst._last_dir_sig = None
         inst._failed_ckpts = {}
@@ -1231,14 +1655,17 @@ class AdvisorEngine:
         rp = Path(path).resolve()
         self._failed_ckpts[rp] = time.monotonic() + cooldown_s
         self._failed_ckpt_sigs[rp] = _file_stat_sig(rp)
-        if self.models_dir is not None:
-            self.char_ckpts = discover_character_ckpts(
-                self.models_dir,
+        if self.models_dir is not None or self.extra_models_dirs:
+            primary = self.models_dir if self.models_dir is not None else self.extra_models_dirs[0]
+            extras = self.extra_models_dirs if self.models_dir is not None else self.extra_models_dirs[1:]
+            self.char_ckpts, self.dread_char_ckpts = discover_character_ckpts_by_mode(
+                primary,
                 exclude=self._active_failed_ckpts(),
-                extra_models_dirs=self.extra_models_dirs,
+                extra_models_dirs=extras,
             )
         else:
             self.char_ckpts = {k: v for k, v in self.char_ckpts.items() if v.resolve() != rp}
+            self.dread_char_ckpts = {k: v for k, v in self.dread_char_ckpts.items() if v.resolve() != rp}
 
     def refresh_character_ckpts(self, *, force: bool = False, min_interval: float = 2.0) -> bool:
         """Re-scan configured models directories when mtime/file listing changes (throttled unless force=True)."""
@@ -1255,11 +1682,22 @@ class AdvisorEngine:
         active_failed = self._active_failed_ckpts()
         primary = self.models_dir if self.models_dir is not None else self.extra_models_dirs[0]
         extras = self.extra_models_dirs if self.models_dir is not None else self.extra_models_dirs[1:]
-        new_map = discover_character_ckpts(primary, exclude=active_failed, extra_models_dirs=extras)
-        if new_map != self.char_ckpts:
-            self.char_ckpts = new_map
+        new_std, new_dread = discover_character_ckpts_by_mode(
+            primary, exclude=active_failed, extra_models_dirs=extras
+        )
+        if new_std != self.char_ckpts or new_dread != self.dread_char_ckpts:
+            self.char_ckpts = new_std
+            self.dread_char_ckpts = new_dread
             listing = ", ".join(f"{k}={p.name}" for k, p in sorted(self.char_ckpts.items()))
-            log.info("models/ rescanned: %s", listing or "(none)")
+            dread_diff = [
+                f"{k}={p.name}"
+                for k, p in sorted(self.dread_char_ckpts.items())
+                if self.char_ckpts.get(k) != p
+            ]
+            if dread_diff:
+                log.info("models/ rescanned: %s | dread: %s", listing or "(none)", ", ".join(dread_diff))
+            else:
+                log.info("models/ rescanned: %s", listing or "(none)")
             return True
         return False
 
@@ -1283,7 +1721,7 @@ class AdvisorEngine:
                 if rp not in seen:
                     seen.add(rp)
                     paths.append(rp)
-        for p in self.char_ckpts.values():
+        for p in (*self.char_ckpts.values(), *self.dread_char_ckpts.values()):
             rp = p.resolve()
             if rp not in seen and rp.is_file():
                 seen.add(rp)
@@ -1310,6 +1748,7 @@ class AdvisorEngine:
         for rp in paths:
             is_active = rp == active_rp
             ch = self.model.effective_character if is_active else infer_character_from_ckpt_name(rp)
+            is_dread = bool(self.model.is_dread) if is_active else infer_is_dread_from_ckpt_name(rp)
             items.append((
                 rp,
                 {
@@ -1317,6 +1756,7 @@ class AdvisorEngine:
                     "file": rp.name,
                     "stem": rp.stem,
                     "character": ch,
+                    "is_dread": is_dread,
                     "active": is_active,
                     "failed": rp in active_failed,
                 },
@@ -1324,6 +1764,7 @@ class AdvisorEngine:
         items.sort(
             key=lambda pair: (
                 _CHAR_DISPLAY_ORDER.get(pair[1]["character"] or "", 99),
+                1 if pair[1]["is_dread"] else 0,
                 _natural_sort_key(Path(pair[1]["file"])),
                 pair[1]["id"],
             )
@@ -1344,15 +1785,30 @@ class AdvisorEngine:
                 "selected_model": self.selected_model,
                 "model_file": m.ckpt_path.name,
                 "model_character": m.effective_character,
+                "model_is_dread": bool(m.is_dread),
                 "auto_switch_models": self.auto_switch_models,
                 "available_models": self.list_available_models(refresh=refresh),
                 "available_character_models": {k: p.name for k, p in sorted(self.char_ckpts.items())},
+                "available_dread_character_models": {k: p.name for k, p in sorted(self.dread_char_ckpts.items())},
             }
 
-    def select_model(self, selector: str, *, character: str | None = None) -> dict[str, Any]:
-        """Switch between automatic per-character matching ('auto') and a manually pinned .pt checkpoint."""
+    def _target_ckpt_for(self, char_name: str, is_dread: bool | None) -> Path | None:
+        if is_dread is True:
+            return self.dread_char_ckpts.get(char_name) or self.char_ckpts.get(char_name)
+        return self.char_ckpts.get(char_name)
+
+    def select_model(
+        self,
+        selector: str,
+        *,
+        character: str | None = None,
+        game_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Switch between automatic per-character/mode matching ('auto') and a manually pinned .pt checkpoint."""
         if not isinstance(selector, str):
             raise ValueError(f"'model' must be a string, got {selector!r}")
+        if game_mode is not None and not isinstance(game_mode, str):
+            raise ValueError(f"'game_mode' must be a string or None, got {game_mode!r}")
         sel = selector.strip()
         with self.lock:
             if not sel or sel.lower() == "auto":
@@ -1364,12 +1820,14 @@ class AdvisorEngine:
                 self._failed_ckpt_sigs.clear()
                 self.refresh_character_ckpts(force=True)
                 want_char = _normalize_character_name(character) if character else None
+                want_dread = _parse_game_mode_is_dread(game_mode)
                 if want_char is not None:
-                    target = self.char_ckpts.get(want_char)
+                    target = self._target_ckpt_for(want_char, want_dread)
                     if target is not None and target.resolve() != self.model.ckpt_path.resolve() and target.is_file():
                         log.info(
-                            "select_model('auto', character=%s): switching %s -> %s",
+                            "select_model('auto', character=%s, game_mode=%s): switching %s -> %s",
                             want_char,
+                            game_mode,
                             self.model.ckpt_path.name,
                             target.name,
                         )
@@ -1423,20 +1881,93 @@ class AdvisorEngine:
             self.ux_guard_enabled = bool(enabled)
 
     def _new_trackers(self) -> GameTrackers:
-        m = self.model
-        tc = m.tok.config
-        hist = PublicHistory(m.tok.width) if tc.public_history else None
-        cyc_kw: dict[str, Any] = {}
-        if getattr(tc, "mask_dominated_potion_discard", False):
-            cyc_kw["mask_dominated_potion_discard"] = True
-        if getattr(tc, "mask_reward_relic_before_card", False):
-            cyc_kw["mask_reward_relic_before_card"] = True
-        cyc = (
-            CycleBan(m.vocab, commit_select=tc.commit_select, removal=m.removal, mode=tc.rules_mode, **cyc_kw)
-            if tc.cycle_ban
-            else None
-        )
-        return GameTrackers(history=hist, cycle=cyc)
+        return self.model.make_trackers()
+
+    def forward_batch_with_trunk(
+        self,
+        frames: Sequence[Frame],
+        states: Sequence[Any] | None = None,
+        *,
+        want_g: bool = True,
+        use_bf16: bool | None = None,
+        mutate_states: bool = False,
+        use_compile: bool = False,
+        compile_backend: str = "auto",
+        chunk_size: int = 256,
+        return_samples: bool = False,
+    ) -> (
+        tuple[list[int], list[np.ndarray], np.ndarray, np.ndarray | None]
+        | tuple[list[int], list[np.ndarray], np.ndarray, np.ndarray | None, list[Sample]]
+    ):
+        """Thread-safe batched ``SpireNet`` + trunk ``g`` forward delegating to ``self.model``."""
+        if states is not None and len(states) != len(frames):
+            raise ValueError(f"states length ({len(states)}) != frames length ({len(frames)})")
+        step = max(1, int(chunk_size))
+        with self.lock:
+            m = self.model
+            if not frames:
+                return m.forward_batch_with_trunk(
+                    frames,
+                    states,
+                    want_g=want_g,
+                    use_bf16=use_bf16,
+                    mutate_states=mutate_states,
+                    use_compile=use_compile,
+                    compile_backend=compile_backend,
+                    chunk_size=step,
+                    return_samples=return_samples,
+                )
+
+        if len(frames) <= step:
+            with self.lock:
+                return m.forward_batch_with_trunk(
+                    frames,
+                    states,
+                    want_g=want_g,
+                    use_bf16=use_bf16,
+                    mutate_states=mutate_states,
+                    use_compile=use_compile,
+                    compile_backend=compile_backend,
+                    chunk_size=step,
+                    return_samples=return_samples,
+                )
+
+        acts_all: list[int] = []
+        logits_all: list[np.ndarray] = []
+        pwin_chunks: list[np.ndarray] = []
+        g_chunks: list[np.ndarray] = []
+        samps_all: list[Sample] = []
+        for lo in range(0, len(frames), step):
+            hi = min(len(frames), lo + step)
+            sub_frames = frames[lo:hi]
+            sub_states = None if states is None else states[lo:hi]
+            with self.lock:
+                res = m.forward_batch_with_trunk(
+                    sub_frames,
+                    sub_states,
+                    want_g=want_g,
+                    use_bf16=use_bf16,
+                    mutate_states=mutate_states,
+                    use_compile=use_compile,
+                    compile_backend=compile_backend,
+                    chunk_size=len(sub_frames),
+                    return_samples=return_samples,
+                )
+            if return_samples:
+                a, lgs, pw, g_np, ss = res  # type: ignore[misc]
+                samps_all.extend(ss)
+            else:
+                a, lgs, pw, g_np = res  # type: ignore[misc]
+            acts_all.extend(a)
+            logits_all.extend(lgs)
+            pwin_chunks.append(pw)
+            if want_g and g_np is not None:
+                g_chunks.append(g_np)
+        pwin_all = np.concatenate(pwin_chunks, axis=0)
+        g_all = np.concatenate(g_chunks, axis=0) if want_g else None
+        if return_samples:
+            return acts_all, logits_all, pwin_all, g_all, samps_all
+        return acts_all, logits_all, pwin_all, g_all
 
     def _get_game(self, key: str) -> GameTrackers:
         st = self.games.get(key)
@@ -1454,11 +1985,12 @@ class AdvisorEngine:
             return {
                 "ok": True,
                 "server": "advisor/1",
-                "server_version": "1.7.4",
+                "server_version": "1.8.0",
                 "reset_flags": int(m.reset_flags),
                 "model": m.summary(),
                 "model_file": m.ckpt_path.name,
                 "model_character": m.effective_character,
+                "model_is_dread": bool(m.is_dread),
                 "selection_mode": self.selection_mode,
                 "selected_model": self.selected_model,
                 "device": str(m.device),
@@ -1473,6 +2005,7 @@ class AdvisorEngine:
                 "auto_switch_models": self.auto_switch_models,
                 "auto_switch_error": self.last_auto_switch_error,
                 "available_character_models": {k: p.name for k, p in sorted(self.char_ckpts.items())},
+                "available_dread_character_models": {k: p.name for k, p in sorted(self.dread_char_ckpts.items())},
                 "available_models": avail_models,
             }
 
@@ -1555,41 +2088,67 @@ class AdvisorEngine:
             return None
         return _normalize_character_name(raw) or raw
 
-    def _maybe_auto_switch(self, frame: Frame) -> tuple[LoadedModel, str | None]:
-        """Hot-scan models_dir and switch checkpoint if a valid model exists for the acting character."""
+    @staticmethod
+    def _extract_frame_is_dread(
+        frame: Frame, vocab: Vocab, header_game_mode: str | None = None
+    ) -> bool | None:
+        gvals = frame.gvals
+        if len(gvals) > int(G.ACT_DOMINION_FLAGS):
+            if (int(gvals[int(G.ACT_DOMINION_FLAGS)]) & int(ActDominionFlag.IS_DREAD_RUN)) != 0:
+                return True
+        gm_cat = vocab.categories.get("enum:GameMode")
+        if gm_cat is not None and len(gvals) > int(G.GAME_MODE):
+            gm_id = int(gvals[int(G.GAME_MODE)])
+            if 0 <= gm_id < len(gm_cat.entries):
+                parsed = _parse_game_mode_is_dread(gm_cat.entries[gm_id])
+                if parsed is not None:
+                    return parsed
+        return _parse_game_mode_is_dread(header_game_mode)
+
+    def _maybe_auto_switch(
+        self, frame: Frame, game_mode: str | None = None
+    ) -> tuple[LoadedModel, str | None, bool | None]:
+        """Hot-scan models_dir and switch checkpoint if a valid model exists for the acting character & game mode."""
         m = self.model
         char_name = self._extract_frame_character(frame, m.vocab)
+        frame_is_dread = self._extract_frame_is_dread(frame, m.vocab, header_game_mode=game_mode)
         if not self.allow_auto_switch or char_name is None:
-            return m, char_name
+            return m, char_name, frame_is_dread
         self.refresh_character_ckpts(force=False)
 
-        target_ckpt = self.char_ckpts.get(char_name)
-        if target_ckpt is None and (self.models_dir is not None or self.extra_models_dirs):
-            # Unmatched character: immediately check if the user hot-added a checkpoint in models/.
-            self.refresh_character_ckpts(force=True)
-            target_ckpt = self.char_ckpts.get(char_name)
+        target_ckpt = self._target_ckpt_for(char_name, frame_is_dread)
+        if self.models_dir is not None or self.extra_models_dirs:
+            if target_ckpt is None:
+                # Unmatched character: immediately check if the user hot-added a checkpoint in models/.
+                self.refresh_character_ckpts(force=True)
+                target_ckpt = self._target_ckpt_for(char_name, frame_is_dread)
+            elif frame_is_dread is not None and infer_is_dread_from_ckpt_name(target_ckpt) != frame_is_dread:
+                # Mode mismatch (e.g. only Standard/Dread was found earlier): check cheaply if dir changed.
+                if self.refresh_character_ckpts(force=False, min_interval=0.0):
+                    target_ckpt = self._target_ckpt_for(char_name, frame_is_dread)
         if target_ckpt is None:
-            return m, char_name
+            return m, char_name, frame_is_dread
 
         target_res = target_ckpt.resolve()
         if target_res == m.ckpt_path.resolve():
             self.last_auto_switch_error = None
-            return m, char_name
+            return m, char_name, frame_is_dread
 
         if not target_res.is_file():
             log.warning("auto-switch target %s no longer exists; rescanning models/", target_res.name)
             self.refresh_character_ckpts(force=True)
-            return m, char_name
+            return m, char_name, frame_is_dread
 
         now = time.monotonic()
         cur_sig = _file_stat_sig(target_res)
         fail_until = self._failed_ckpts.get(target_res, 0.0)
         if now < fail_until and cur_sig == self._failed_ckpt_sigs.get(target_res):
-            return m, char_name
+            return m, char_name, frame_is_dread
 
         log.info(
-            "auto-switching checkpoint for %s: %s -> %s",
+            "auto-switching checkpoint for %s (mode=%s): %s -> %s",
             char_name,
+            "Dread" if frame_is_dread is True else ("Standard" if frame_is_dread is False else "default"),
             m.ckpt_path.name,
             target_res.name,
         )
@@ -1602,7 +2161,7 @@ class AdvisorEngine:
             self._failed_ckpts.pop(target_res, None)
             self._failed_ckpt_sigs.pop(target_res, None)
             self.last_auto_switch_error = None
-            return self.model, char_name
+            return self.model, char_name, frame_is_dread
         except Exception as e:
             self.last_auto_switch_error = f"{target_res.name}: {type(e).__name__}: {e}"
             log.warning(
@@ -1614,7 +2173,7 @@ class AdvisorEngine:
                 _FAILED_CKPT_COOLDOWN_S,
             )
             self.mark_failed_ckpt(target_res)
-            return m, char_name
+            return m, char_name, frame_is_dread
 
     def infer(
         self,
@@ -1623,8 +2182,11 @@ class AdvisorEngine:
         game: str,
         frame_bytes: bytes,
         prev_action: int = -1,
+        prev_step_id: int | None = None,
+        reset_flags: int | None = None,
         peek: bool = False,
         lang: str = "zh",
+        game_mode: str | None = None,
     ) -> dict[str, Any]:
         if isinstance(req_id, bool) or not isinstance(req_id, int):
             raise ValueError(f"'id' must be an int, got {req_id!r}")
@@ -1632,8 +2194,14 @@ class AdvisorEngine:
             raise ValueError("'game' must be a non-empty string")
         if isinstance(prev_action, bool) or not isinstance(prev_action, int):
             raise ValueError(f"'prev_action' must be an int, got {prev_action!r}")
+        if prev_step_id is not None and (isinstance(prev_step_id, bool) or not isinstance(prev_step_id, int)):
+            raise ValueError(f"'prev_step_id' must be an int or None, got {prev_step_id!r}")
+        if reset_flags is not None and (isinstance(reset_flags, bool) or not isinstance(reset_flags, int)):
+            raise ValueError(f"'reset_flags' must be an int or None, got {reset_flags!r}")
         if not isinstance(peek, bool):
             raise ValueError(f"'peek' must be a bool, got {peek!r}")
+        if game_mode is not None and not isinstance(game_mode, str):
+            raise ValueError(f"'game_mode' must be a string or None, got {game_mode!r}")
         if not frame_bytes:
             raise ValueError("empty OBS frame payload")
 
@@ -1655,7 +2223,7 @@ class AdvisorEngine:
                     f"accepted: [{accepted_hex}]"
                 )
 
-            m, frame_char = self._maybe_auto_switch(frame)
+            m, frame_char, frame_is_dread = self._maybe_auto_switch(frame, game_mode=game_mode)
             if frame.vocab_hash not in m.accepted_vocab_hashes:
                 accepted_hex = ", ".join(sorted(hex32(h) for h in m.accepted_vocab_hashes))
                 raise ValueError(
@@ -1664,12 +2232,16 @@ class AdvisorEngine:
                 )
 
             model_char = m.effective_character
+            model_is_dread = bool(m.is_dread)
             char_mismatch = bool(frame_char and model_char and frame_char != model_char)
-            if not char_mismatch:
+            mode_mismatch = bool(frame_is_dread is not None and model_is_dread != frame_is_dread)
+            if not char_mismatch and not mode_mismatch:
                 self.last_auto_switch_error = None
 
             hdr_ntab = int(frame.header[8])  # H.N_TABLES
-            if hdr_ntab not in m.allowed_n_tables:
+            if hdr_ntab not in m.allowed_n_tables or (
+                reset_flags is not None and int(reset_flags) != int(m.reset_flags)
+            ):
                 return {
                     "ok": False,
                     "id": req_id,
@@ -1678,7 +2250,9 @@ class AdvisorEngine:
                     "model": m.summary(),
                     "model_file": m.ckpt_path.name,
                     "model_character": model_char,
+                    "model_is_dread": model_is_dread,
                     "frame_character": frame_char,
+                    "frame_is_dread": frame_is_dread,
                     "character_mismatch": char_mismatch,
                     "selection_mode": self.selection_mode,
                     "selected_model": self.selected_model,
@@ -1701,20 +2275,34 @@ class AdvisorEngine:
                     "id": req_id,
                     "model_file": m.ckpt_path.name,
                     "model_character": model_char,
+                    "model_is_dread": model_is_dread,
                     "frame_character": frame_char,
+                    "frame_is_dread": frame_is_dread,
                     "character_mismatch": char_mismatch,
                     "selection_mode": self.selection_mode,
                     "selected_model": self.selected_model,
                     "auto_switch_error": self.last_auto_switch_error,
                 }
 
+            # Same-step re-score (e.g. select_model kept same checkpoint and cleared last_response):
+            # preserve live trackers and score via non-mutating snapshot instead of wiping room history.
+            same_step_rescore = (
+                not peek
+                and state.pending_frame is not None
+                and state.last_response is None
+                and key == (state.pending_frame.episode_id, state.pending_frame.step_id)
+                and prev_action < 0
+            )
+
             trackers_reset = False
-            if not peek and state.pending_frame is not None:
+            if not peek and not same_step_rescore and state.pending_frame is not None:
                 pf = state.pending_frame
                 ps = state.pending_sample
                 assert ps is not None
+                step_match = (prev_step_id is None) or (int(prev_step_id) == int(pf.step_id))
                 valid_prev = (
-                    0 <= prev_action < pf.n_actions
+                    step_match
+                    and 0 <= prev_action < pf.n_actions
                     and (state.cycle is None or prev_action not in state.cycle.active_bans)
                 )
                 if valid_prev:
@@ -1733,17 +2321,8 @@ class AdvisorEngine:
                 cur_floor = int(frame.gvals[G.TOTAL_FLOOR])
                 if frame.episode_id != pf.episode_id or cur_floor < pf_floor:
                     self.ux_guard.reset_env(game)
-                elif 0 <= prev_action < pf.n_actions:
+                elif step_match and 0 <= prev_action < pf.n_actions:
                     self.ux_guard.observe_action(game, pf, prev_action)
-                elif (
-                    state.pending_recommended is not None
-                    and cur_floor == pf_floor
-                    and (
-                        (pf.kind == Kind.REWARD and frame.kind == Kind.CARD_REWARD)
-                        or (pf.kind == Kind.CARD_REWARD and frame.kind == Kind.REWARD)
-                    )
-                ):
-                    self.ux_guard.observe_action(game, pf, state.pending_recommended)
 
                 state.pending_frame = None
                 state.pending_sample = None
@@ -1754,7 +2333,7 @@ class AdvisorEngine:
             samples = enc.samples()
             sample = samples[0]
 
-            if peek:
+            if peek or same_step_rescore:
                 hist = None if state.history is None else state.history.fork()
                 cyc = _snapshot_cycle(state.cycle)
             else:
@@ -1762,7 +2341,10 @@ class AdvisorEngine:
                 cyc = state.cycle
 
             try:
-                if hist is not None:
+                if same_step_rescore:
+                    if state.history is not None:
+                        enc.history[0] = state.history.data.copy()
+                elif hist is not None:
                     enc.history[0] = hist.observe(frame)
                 if cyc is not None:
                     cyc_status = cyc.observe(frame, sample)
@@ -1798,6 +2380,7 @@ class AdvisorEngine:
                         cpu_dev = torch.device("cpu")
                         m.net = m.net.to(cpu_dev).eval().requires_grad_(False)
                         m.device = cpu_dev
+                        m._compiled_cache.clear()
                         self.device = cpu_dev
                         _clear_accelerator_cache(prev_dev)
                         with torch.inference_mode():
@@ -1857,7 +2440,7 @@ class AdvisorEngine:
                         frame,
                         zm_base,
                         orig_action=orig_action,
-                        peek=peek,
+                        peek=(peek or same_step_rescore),
                         observe=False,
                         preinfer_fn=_preinfer_card_reward,
                     )
@@ -1891,15 +2474,17 @@ class AdvisorEngine:
                 z_max = _finite_float(float(z_max_f32), 0.0)
                 actions = []
                 if ux_res.event == "poison_lethal":
+                    chosen_z = _finite_float(float(raw_logits[ux_res.chosen]), 0.0) if 0 <= ux_res.chosen < n_act else z_max
                     for row in range(n_act):
                         is_banned = not bool(eff_legal[row])
                         z = _finite_float(float(raw_logits[row]), 0.0)
                         p = 1.0 if row == ux_res.chosen else 0.0
+                        dl = 0.0 if row == ux_res.chosen else _finite_float(float(z - chosen_z), 0.0)
                         actions.append({
                             "row": row,
                             "prob": p,
                             "logit": z,
-                            "delta_logit": _finite_float(float(z - z_max), 0.0),
+                            "delta_logit": dl,
                             "banned": is_banned,
                         })
                     actions.sort(
@@ -1925,17 +2510,23 @@ class AdvisorEngine:
                         })
                     actions.sort(key=lambda item: (item["banned"], -item["prob"], -item["logit"], item["row"]))
 
-                try:
-                    explain_meta = self.explainer.explain(
-                        frame,
-                        actions,
-                        frame_char=frame_char or model_char,
-                        lang=eff_lang,
-                        ux_guard_event=ux_res.event,
-                    )
-                except Exception as e:
-                    log.warning("explainer skipped (%s: %s)", type(e).__name__, e)
-                    explain_meta = {"domain": "other", "source": "error", "rule_agrees": None, "rule_top_row": None, "summary": ""}
+                explain_meta = None
+                if (
+                    int(frame.gvals[G.ASCENSION]) == 10
+                    and frame_is_dread is not True
+                    and not model_is_dread
+                    and not char_mismatch
+                ):
+                    try:
+                        explain_meta = self.explainer.explain(
+                            frame,
+                            actions,
+                            frame_char=frame_char or model_char,
+                            lang=eff_lang,
+                            ux_guard_event=ux_res.event,
+                        )
+                    except Exception:
+                        log.exception("Could not explain decision")
 
                 resp: dict[str, Any] = {
                     "ok": True,
@@ -1969,7 +2560,9 @@ class AdvisorEngine:
                     "model": m.ckpt_path.stem,
                     "model_file": m.ckpt_path.name,
                     "model_character": model_char,
+                    "model_is_dread": model_is_dread,
                     "frame_character": frame_char,
+                    "frame_is_dread": frame_is_dread,
                     "character_mismatch": char_mismatch,
                     "selection_mode": self.selection_mode,
                     "selected_model": self.selected_model,
@@ -1979,9 +2572,10 @@ class AdvisorEngine:
                 }
 
                 if not peek:
-                    state.pending_frame = frame
-                    state.pending_sample = sample
-                    state.pending_recommended = ux_res.chosen
+                    if not same_step_rescore:
+                        state.pending_frame = frame
+                        state.pending_sample = sample
+                        state.pending_recommended = ux_res.chosen
                     state.last_key = key
                     state.last_response = resp
 
@@ -1989,7 +2583,7 @@ class AdvisorEngine:
             except Exception:
                 # Roll back live trackers on any mid-infer failure so the next call does not
                 # hit CycleBan/PublicHistory 'record before observing again' and brick the session.
-                if not peek:
+                if not peek and not same_step_rescore:
                     if state.cycle is not None:
                         state.cycle.clear()
                     if state.history is not None:
@@ -2015,8 +2609,11 @@ class AdvisorEngine:
                 game=header["game"],
                 frame_bytes=frame_bytes,
                 prev_action=header.get("prev_action", -1),
+                prev_step_id=header.get("prev_step_id"),
+                reset_flags=header.get("reset_flags"),
                 peek=header.get("peek", False),
                 lang=header.get("lang", "zh"),
+                game_mode=header.get("game_mode"),
             )
         if op == "list_models":
             if frame_bytes:
@@ -2027,7 +2624,11 @@ class AdvisorEngine:
                 raise ValueError(f"op 'select_model' takes no frame bytes, got {len(frame_bytes)}")
             if "model" not in header:
                 raise ValueError("op 'select_model' requires 'model'")
-            return self.select_model(header["model"], character=header.get("character"))
+            return self.select_model(
+                header["model"],
+                character=header.get("character"),
+                game_mode=header.get("game_mode"),
+            )
         if op == "reload":
             if frame_bytes:
                 raise ValueError(f"op 'reload' takes no frame bytes, got {len(frame_bytes)}")

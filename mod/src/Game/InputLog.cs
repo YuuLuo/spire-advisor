@@ -4,10 +4,12 @@ using System.Reflection;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
@@ -17,6 +19,7 @@ using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
+using SpireAdvisor.Decisions;
 using SpireHost.Driver;
 
 namespace SpireAdvisor.Game;
@@ -120,9 +123,42 @@ public static class InputLog
 
     private static void PreRestOption(int index) => Add(Verb.ChooseOption, typeof(MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption), null, index);
 
-    private static void PrePurchase(MerchantEntry entry) => Add(Verb.ChooseOption, entry);
+    private static void PrePurchase(MerchantEntry entry)
+    {
+        if (entry == null || !entry.IsStocked || !entry.EnoughGold)
+        {
+            return;
+        }
+        RunState? run = RunManager.Instance?.DebugOnlyGetState();
+        if (run != null && run.Players.Count == 1)
+        {
+            Player player = run.Players[0];
+            if (entry is MerchantPotionEntry pe
+                && (pe.Model == null || !player.HasOpenPotionSlots || !Hook.ShouldProcurePotion(run, player.Creature.CombatState, pe.Model, player)))
+            {
+                return;
+            }
+            if (entry is MerchantCardRemovalEntry && !RoomDecisions.AnyDeckCard(player, upgradable: false))
+            {
+                return;
+            }
+        }
+        Add(Verb.ChooseOption, entry);
+    }
 
-    private static void PreReward(Reward reward) => Add(Verb.ChooseOption, reward);
+    private static void PreReward(Reward reward)
+    {
+        if (reward == null || reward.SuccessfullySelected)
+        {
+            return;
+        }
+        RunState? run = RunManager.Instance?.DebugOnlyGetState();
+        if (run != null && run.Players.Count == 1 && !RoomDecisions.IsTakeEffective(reward, run.Players[0], run))
+        {
+            return;
+        }
+        Add(Verb.ChooseOption, reward);
+    }
 
     private static void PreRelic(int? index) => Add(index.HasValue ? Verb.ChooseOption : Verb.Skip, typeof(RelicModel), null, index ?? -1);
 
@@ -177,6 +213,18 @@ public static class InputLog
         if (__instance._mainMenuNode == null)
         {
             Add(Verb.ChooseOption, typeof(ConfirmContext), null, 1);
+        }
+    }
+
+    /// <summary>Drops stale no-op events that do not match any legal action of the unchanged asked frame.</summary>
+    public static void PruneUnmatched(List<LegalAction> actions)
+    {
+        for (int i = Events.Count - 1; i >= 0; i--)
+        {
+            if (MatchOne(actions, Events[i]) < 0)
+            {
+                Events.RemoveAt(i);
+            }
         }
     }
 

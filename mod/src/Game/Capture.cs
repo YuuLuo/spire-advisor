@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,9 +10,14 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
 using SpireHost.Driver;
 
 namespace SpireAdvisor.Game;
@@ -89,6 +95,23 @@ public static class SelectionCapture
     }
 
     public static void Clear() => _open.Clear();
+
+    /// <summary>Drops prompts belonging to another run (or all prompts when <paramref name="run"/> is null) without discarding an already-open prompt of the new run.</summary>
+    public static void PruneForRun(RunState? run)
+    {
+        if (run == null)
+        {
+            _open.Clear();
+            return;
+        }
+        for (int i = _open.Count - 1; i >= 0; i--)
+        {
+            if (!_open[i].IsOpen || !ReferenceEquals(_open[i].Player?.RunState, run))
+            {
+                _open.RemoveAt(i);
+            }
+        }
+    }
 
     public static void Install(Harmony h)
     {
@@ -302,12 +325,88 @@ public static class SelectionCapture
         SetContext(p, context, null);
     }
 
+    private static Dictionary<Type, AbstractModel>? _modelsByType;
+
+    private static Dictionary<Type, AbstractModel> ModelsByType()
+    {
+        if (_modelsByType != null)
+        {
+            return _modelsByType;
+        }
+        Dictionary<Type, AbstractModel> map = new Dictionary<Type, AbstractModel>();
+        foreach (AbstractModel m in ModelDb.All)
+        {
+            if (m is RelicModel or EventModel or CardModel or PowerModel or PotionModel)
+            {
+                map.TryAdd(m.GetType(), m);
+            }
+        }
+        _modelsByType = map;
+        return map;
+    }
+
+    /// <summary>
+    /// Best-effort source model attribution for FromDeck* overloads (exact port of host SelectionCapture.cs:454-502):
+    /// walks the live call stack unwrapping compiler-generated async/closure types to find the calling Relic/Event/Card/Power/Potion,
+    /// stopping early at RestSiteOption / MerchantEntry / Reward, with a final fallback to the active EventRoom's EventModel.
+    /// </summary>
+    private static AbstractModel? InferDeckSourceModel(Player? player, AbstractModel? hint = null)
+    {
+        if (hint != null)
+        {
+            return hint;
+        }
+        try
+        {
+            Dictionary<Type, AbstractModel> models = ModelsByType();
+            StackFrame[] frames = new StackTrace(false).GetFrames();
+            for (int i = 0; i < frames.Length; i++)
+            {
+                Type? t = frames[i].GetMethod()?.DeclaringType;
+                if (t == null)
+                {
+                    continue;
+                }
+                while (t.DeclaringType != null)
+                {
+                    t = t.DeclaringType;
+                }
+                if (t == typeof(SelectionCapture) || t == typeof(CardSelectCmd))
+                {
+                    continue;
+                }
+                if (typeof(RestSiteOption).IsAssignableFrom(t) || typeof(MerchantEntry).IsAssignableFrom(t) || typeof(Reward).IsAssignableFrom(t))
+                {
+                    return null;
+                }
+                if (models.TryGetValue(t, out AbstractModel? found))
+                {
+                    return found;
+                }
+            }
+            if (player?.RunState?.CurrentRoom is EventRoom)
+            {
+                EventModel? ev = RunManager.Instance?.EventSynchronizer?.GetEventForPlayer(player);
+                if (ev != null)
+                {
+                    return ev;
+                }
+            }
+        }
+        catch
+        {
+            // Never disrupt a selection prompt if stack/event inspection fails.
+        }
+        return null;
+    }
+
     private static void PreDeckForUpgrade(Player player, CardSelectorPrefs prefs, out SelectionScope __state)
     {
         SelectionPrompt p = Enter(CardSelectEntry.DeckForUpgrade, player, out __state);
         p.Kind = CardSelectKind.DeckUpgrade;
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
     }
 
     private static void PreDeckForTransformation(Player player, CardSelectorPrefs prefs, Func<CardModel, CardTransformation>? cardToTransformation, out SelectionScope __state)
@@ -317,6 +416,7 @@ public static class SelectionCapture
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         p.CardToTransformation = cardToTransformation;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player, cardToTransformation?.Target as AbstractModel);
     }
 
     private static void PreDeckForEnchantment(Player player, EnchantmentModel enchantment, int amount, CardSelectorPrefs prefs, out SelectionScope __state)
@@ -327,6 +427,7 @@ public static class SelectionCapture
         p.Enchantment = enchantment;
         p.EnchantmentAmount = amount;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player) ?? enchantment;
         p.AwaitingInner = CardSelectEntry.DeckForEnchantmentFiltered;
     }
 
@@ -339,6 +440,7 @@ public static class SelectionCapture
         p.EnchantmentAmount = amount;
         p.HasFilter = additionalFilter != null;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player) ?? enchantment;
         p.AwaitingInner = CardSelectEntry.DeckForEnchantmentCards;
     }
 
@@ -352,6 +454,7 @@ public static class SelectionCapture
         p.EnchantmentAmount = amount;
         p.GivenCards = cards;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(owner) ?? enchantment;
     }
 
     private static void PreDeckForRemoval(Player player, CardSelectorPrefs prefs, Func<CardModel, bool>? filter, out SelectionScope __state)
@@ -361,6 +464,7 @@ public static class SelectionCapture
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         p.HasFilter = filter != null;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
         p.AwaitingInner = CardSelectEntry.DeckGeneric;
     }
 
@@ -376,6 +480,7 @@ public static class SelectionCapture
         p.SortingOrder = sortingOrder;
         p.PileType = MegaCrit.Sts2.Core.Entities.Cards.PileType.Deck;
         SetPrefs(p, prefs);
+        p.SourceModel ??= InferDeckSourceModel(player);
     }
 
     private static void PreHand(PlayerChoiceContext context, Player player, CardSelectorPrefs prefs, Func<CardModel, bool>? filter, AbstractModel source, out SelectionScope __state)
@@ -461,5 +566,180 @@ public static class IntentTracker
             }
         }
         return false;
+    }
+}
+
+/// <summary>
+/// Isolates throwaway upgrade/enchant preview clones created by <see cref="SpireHost.Obs.Encoding.ObsEncoder"/> so
+/// <see cref="CardModel.DeepCloneFields"/> never invokes copied live UI delegates (e.g. NCard.OnEnchantmentChanged /
+/// OnAfflictionChanged / CombatStateTracker). Ported from Modelib.SpireNet SpireNetInstrumentation.
+/// </summary>
+public static class PreviewCloneGuard
+{
+    private static readonly FieldInfo[] CardDelegateFields = DiscoverCardDelegateFields();
+    [ThreadStatic] private static bool _active;
+    [ThreadStatic] private static HashSet<CardModel>? _liveCards;
+
+    public static void Install(Harmony h)
+    {
+        MethodInfo? target = AccessTools.Method(typeof(CardModel), "DeepCloneFields");
+        if (target == null)
+        {
+            Log.Warn("PreviewCloneGuard skipped missing CardModel.DeepCloneFields");
+            return;
+        }
+        h.Patch(target, prefix: new HarmonyMethod(typeof(PreviewCloneGuard).GetMethod(nameof(BeforeDeepCloneFields), BindingFlags.NonPublic | BindingFlags.Static)));
+    }
+
+    public readonly struct Scope : IDisposable
+    {
+        private readonly bool _prevActive;
+        private readonly HashSet<CardModel>? _prevLive;
+
+        public Scope(HashSet<CardModel> liveCards)
+        {
+            _prevActive = _active;
+            _prevLive = _liveCards;
+            _active = true;
+            _liveCards = liveCards;
+        }
+
+        public void Dispose()
+        {
+            _active = _prevActive;
+            _liveCards = _prevLive;
+        }
+    }
+
+    public static Scope Enter(Decision d)
+    {
+        HashSet<CardModel> live = new HashSet<CardModel>(ReferenceEqualityComparer.Instance);
+        RunState? run = d.Episode?.Run;
+        if (run != null)
+        {
+            for (int i = 0; i < run.Players.Count; i++)
+            {
+                Player p = run.Players[i];
+                if (p.Deck != null)
+                {
+                    foreach (CardModel c in p.Deck.Cards) live.Add(c);
+                }
+                if (p.PlayerCombatState != null)
+                {
+                    foreach (CardModel c in p.PlayerCombatState.AllCards) live.Add(c);
+                }
+            }
+        }
+        return new Scope(live);
+    }
+
+    private static FieldInfo[] DiscoverCardDelegateFields()
+    {
+        List<FieldInfo> list = new List<FieldInfo>();
+        Type? cur = typeof(CardModel);
+        while (cur != null && cur != typeof(object))
+        {
+            foreach (FieldInfo fi in cur.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                if (typeof(MulticastDelegate).IsAssignableFrom(fi.FieldType))
+                {
+                    list.Add(fi);
+                }
+            }
+            cur = cur.BaseType;
+        }
+        return list.ToArray();
+    }
+
+    private static void BeforeDeepCloneFields(CardModel __instance)
+    {
+        if (!_active || (_liveCards != null && _liveCards.Contains(__instance)))
+        {
+            return;
+        }
+        for (int i = 0; i < CardDelegateFields.Length; i++)
+        {
+            CardDelegateFields[i].SetValue(__instance, null);
+        }
+    }
+}
+
+/// <summary>
+/// Tracks in-flight async <see cref="RelicCmd.Obtain(RelicModel, Player, int)"/> and
+/// <see cref="RewardsSetSynchronizer.SelectLocalReward"/> tasks so <see cref="Decisions.Scanner"/> never emits
+/// premature Treasure Proceed or half-mutated Reward frames while an async reward / AfterObtained() is running.
+/// Read-only postfix instrumentation.
+/// </summary>
+public static class AsyncActivityTracker
+{
+    private static readonly List<Task> _relicObtains = new List<Task>(4);
+    private static readonly List<(Reward Reward, Task Task)> _rewardSelects = new List<(Reward, Task)>(4);
+
+    public static void Install(Harmony h)
+    {
+        MethodInfo? obtain = AccessTools.Method(typeof(RelicCmd), nameof(RelicCmd.Obtain),
+            new[] { typeof(RelicModel), typeof(Player), typeof(int) });
+        if (obtain != null)
+        {
+            h.Patch(obtain, postfix: new HarmonyMethod(typeof(AsyncActivityTracker).GetMethod(nameof(AfterRelicObtain), BindingFlags.NonPublic | BindingFlags.Static)));
+        }
+        MethodInfo? selRew = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Multiplayer.Game.RewardsSetSynchronizer),
+            nameof(MegaCrit.Sts2.Core.Multiplayer.Game.RewardsSetSynchronizer.SelectLocalReward),
+            new[] { typeof(Reward) });
+        if (selRew != null)
+        {
+            h.Patch(selRew, postfix: new HarmonyMethod(typeof(AsyncActivityTracker).GetMethod(nameof(AfterSelectReward), BindingFlags.NonPublic | BindingFlags.Static)));
+        }
+    }
+
+    private static void AfterRelicObtain(Task<RelicModel>? __result)
+    {
+        if (__result != null && !__result.IsCompleted)
+        {
+            _relicObtains.Add(__result);
+        }
+    }
+
+    private static void AfterSelectReward(Reward reward, Task<bool>? __result)
+    {
+        if (reward != null && __result != null && !__result.IsCompleted)
+        {
+            _rewardSelects.Add((reward, __result));
+        }
+    }
+
+    public static bool HasPendingRelicObtain()
+    {
+        for (int i = _relicObtains.Count - 1; i >= 0; i--)
+        {
+            if (_relicObtains[i].IsCompleted)
+            {
+                _relicObtains.RemoveAt(i);
+            }
+        }
+        return _relicObtains.Count > 0;
+    }
+
+    public static bool HasPendingRewardInSet(RewardsSet set)
+    {
+        bool pending = false;
+        for (int i = _rewardSelects.Count - 1; i >= 0; i--)
+        {
+            if (_rewardSelects[i].Task.IsCompleted)
+            {
+                _rewardSelects.RemoveAt(i);
+            }
+            else if (set.Rewards.Contains(_rewardSelects[i].Reward))
+            {
+                pending = true;
+            }
+        }
+        return pending;
+    }
+
+    public static void Clear()
+    {
+        _relicObtains.Clear();
+        _rewardSelects.Clear();
     }
 }
