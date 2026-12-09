@@ -157,17 +157,23 @@ class ExplainerTests(unittest.TestCase):
         meta = self.explainer.explain(frame, acts_agree, frame_char="DEFECT", lang="zh")
         self.assertEqual(meta["source"], "defect_rules")
         self.assertTrue(meta["rule_agrees"])
-        self.assertIn("一致", meta["summary"])
+        # Layer 1 (Top-level principle) in summary, zero "规则" jargon
+        self.assertIn("顶层规律", meta["summary"])
+        self.assertNotIn("规则", meta["summary"])
         # Plan 1: Premise dashboard present & readable
         self.assertIn("产冰", meta["premise"])
         self.assertIn("集中", meta["premise"])
         self.assertIn("牌厚", meta["premise"])
+        # Layer 2 (Positive situational adjustments on #1; #2 has no screen capsule)
         self.assertTrue(acts_agree[0]["rule_top"])
+        self.assertIn("情境加分", acts_agree[0]["reason"])
         self.assertIn("升级", acts_agree[0]["reason"])
         self.assertIn("产冰", acts_agree[0]["reason"])
-        self.assertTrue(0 < len(acts_agree[0]["reason_short"]) <= 18)
-        # De-jargoned: no abstract letter tiers or ML terms
-        for bad in ("logit", "beta", "ablation", "A级", "S级", "B级", "C级", "D级"):
+        self.assertTrue(0 < len(acts_agree[0]["reason_short"]) <= 10)
+        self.assertEqual(acts_agree[1]["reason_short"], "")
+        self.assertEqual(acts_agree[2]["reason_short"], "")
+        # De-jargoned: no abstract letter tiers, ML terms, or internal "规则"
+        for bad in ("logit", "beta", "ablation", "A级", "S级", "B级", "C级", "D级", "规则"):
             self.assertNotIn(bad.lower(), acts_agree[0]["reason"].lower())
         # Plan 2: Thinking card detail present & structured
         det = acts_agree[0]["detail"]
@@ -178,24 +184,30 @@ class ExplainerTests(unittest.TestCase):
         self.assertGreaterEqual(len(det["factors"]), 2)
         self.assertTrue(all(0.0 < f["impact"] <= 1.0 for f in det["factors"]))
         self.assertTrue(len(det["counter"]) > 10)
+        self.assertNotIn("规则", det["verdict"])
 
-        # Test honest disagreement (AI picks Skip = row 2 while rules prefer Glacier+ = row 0)
+        # Uncertain mode (AI picks Skip = row 2 while underlying model prefers Glacier+ = row 0):
+        # Stay honestly quiet — zero "规则", zero contradictory tags, empty screen badges
         acts_dis = self._make_actions([(2, 0.72, 2.0), (0, 0.25, 0.9), (1, 0.03, -1.0)])
         meta_dis = self.explainer.explain(frame, acts_dis, frame_char="DEFECT", lang="zh")
-        self.assertFalse(meta_dis["rule_agrees"])
-        self.assertEqual(meta_dis["rule_top_row"], 0)
-        self.assertIn("分歧", meta_dis["summary"])
-        self.assertIn("冰川", meta_dis["summary"])
-        self.assertIn("分歧", acts_dis[0]["reason"])
-        self.assertIn("规则首选", acts_dis[1]["reason"])
-        self.assertEqual(acts_dis[0]["detail"]["verdict_tone"], "disagree")
-        self.assertEqual(acts_dis[1]["detail"]["verdict_tone"], "disagree")
-        self.assertIn("冰川", acts_dis[0]["detail"]["counter"])
+        self.assertIsNone(meta_dis["rule_agrees"])
+        self.assertIsNone(meta_dis["rule_top_row"])
+        self.assertIn("暂不确定", meta_dis["summary"])
+        self.assertNotIn("规则", meta_dis["summary"])
+        self.assertNotIn("分歧", meta_dis["summary"])
+        for a in acts_dis:
+            self.assertEqual(a["reason"], "")
+            self.assertEqual(a["reason_short"], "")
+            self.assertFalse(a["rule_top"])
+        self.assertIsNotNone(acts_dis[0]["detail"])
+        self.assertEqual(acts_dis[0]["detail"]["verdict_tone"], "neutral")
+        self.assertNotIn("规则", acts_dis[0]["detail"]["verdict"])
+        self.assertIsNone(acts_dis[1]["detail"])
 
         # English mode
         acts_en = self._make_actions([(0, 0.85, 3.0), (2, 0.10, 0.9), (1, 0.05, 0.2)])
         meta_en = self.explainer.explain(frame, acts_en, frame_char="DEFECT", lang="en")
-        self.assertIn("agree", meta_en["summary"].lower())
+        self.assertIn("top rule", meta_en["summary"].lower())
         self.assertIn("Frost", meta_en["premise"])
         self.assertIn("Frost", acts_en[0]["reason"])
         self.assertIsNotNone(acts_en[0]["detail"])
@@ -237,13 +249,13 @@ class ExplainerTests(unittest.TestCase):
         frame = parse_frame(raw)
         acts = self._make_actions([(0, 0.70, 2.5), (1, 0.25, 1.4), (2, 0.05, 0.0)])
         meta = self.explainer.explain(frame, acts, frame_char="DEFECT", lang="zh")
-        # Defragment should explicitly reference the player's Frost cards in deck ("冰川" / "寒流")
+        # Defragment (#1) should explicitly reference the player's Frost cards in deck ("冰川")
         self.assertIn("冰川", acts[0]["reason"])
         self.assertIn("冰川", acts[0]["detail"]["premise"])
-        # Flak Cannon should explicitly reference status maker "内核加速" in deck
-        self.assertIn("内核加速", acts[1]["reason"])
         # Premise dashboard should show 3/4 Frost progress
         self.assertIn("3/4", meta["premise"])
+        # #2 should NOT clutter the screen with a badge
+        self.assertEqual(acts[1]["reason_short"], "")
 
     def test_defect_map_bfs_fallback_and_hp_thresholds(self) -> None:
         """Map explanation works even without Table.ROUTE via BFS fallback."""
@@ -312,12 +324,55 @@ class ExplainerTests(unittest.TestCase):
         self.assertEqual(meta["source"], "defect_rules")
         self.assertTrue(meta["rule_agrees"])
         self.assertIn("87%", meta["premise"])
-        self.assertIn("精英安全线", meta["premise"])
+        self.assertIn("够打精英", meta["premise"])
+        self.assertIn("顶层规律", meta["summary"])
+        self.assertNotIn("规则", meta["summary"])
         self.assertIn("87%", acts[0]["reason"])
         self.assertIn("精英", acts[0]["reason"])
+        self.assertEqual(acts[1]["reason_short"], "")
         self.assertIsNotNone(acts[0]["detail"])
         self.assertGreaterEqual(len(acts[0]["detail"]["factors"]), 1)
         self.assertIn("精英", acts[0]["detail"]["counter"])
+
+    def test_single_path_max_elites_dp_never_inflates_subgraph(self) -> None:
+        """Diamond DAG with 3 elites across two branches must report max 2 elites per single path."""
+        pt_elite = self.vocab.id("enum:MapPointType", "Elite")
+        pt_rest = self.vocab.id("enum:MapPointType", "RestSite")
+        pt_monster = self.vocab.id("enum:MapPointType", "Monster")
+
+        # 5 nodes: 0(Monster,r1) -> 1(Elite,r2), 2(Elite,r2) -> 3(Elite,r3) -> 4(Rest,r4)
+        # Subgraph from node 0 contains 3 distinct elites (1, 2, 3),
+        # but ANY single path from 0 visits at most 2 elites (0->1->3->4 or 0->2->3->4)!
+        class _DummyFrame:
+            def __init__(self) -> None:
+                self._nodes = np.zeros((5, max(int(c) for c in S.MapNodeCol) + 1), dtype=np.int32)
+                for i, (r, c, pt) in enumerate([
+                    (1, 0, pt_monster),
+                    (2, 0, pt_elite),
+                    (2, 1, pt_elite),
+                    (3, 0, pt_elite),
+                    (4, 0, pt_rest),
+                ]):
+                    self._nodes[i, int(S.MapNodeCol.ROW)] = r
+                    self._nodes[i, int(S.MapNodeCol.COL)] = c
+                    self._nodes[i, int(S.MapNodeCol.POINT_TYPE)] = pt
+                self._edges = np.array([[0, 1], [0, 2], [1, 3], [2, 3], [3, 4]], dtype=np.int32)
+
+            def table(self, t):
+                if t == S.Table.MAP_NODES:
+                    return self._nodes
+                if t == S.Table.MAP_EDGES:
+                    return self._edges
+                return np.zeros((0, 0), dtype=np.int32)
+
+        df = _DummyFrame()
+        routes = self.explainer.extractor._compute_route_fallback(df)
+        pmax = self.explainer.extractor._compute_single_path_max(df)
+        # Subgraph count stays 3 (for calibrated rule math parity)
+        self.assertEqual(routes[0]["n_elite"], 3)
+        # Single-path display max is strictly 2 elites and 1 rest!
+        self.assertEqual(pmax[0]["elites"], 2)
+        self.assertEqual(pmax[0]["rests"], 1)
 
     def test_unknown_char_generic_and_ux_guard(self) -> None:
         glacier_id = self.vocab.id("card", "GLACIER")

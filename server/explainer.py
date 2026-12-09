@@ -313,7 +313,7 @@ class FrameFeatureExtractor:
             return {}
         adj: list[list[int]] = [[] for _ in range(n_nodes)]
         for e in edges:
-            u, v = int(e[MapEdgeCol.FROM_NODE]), int(e[MapEdgeCol.TO_NODE])
+            u, v = int(e[MapEdgeCol.FROM_NODE_ROW]), int(e[MapEdgeCol.TO_NODE_ROW])
             if 0 <= u < n_nodes and 0 <= v < n_nodes:
                 adj[u].append(v)
         max_row = int(nodes[:, M.ROW].max())
@@ -403,6 +403,40 @@ class FrameFeatureExtractor:
             }
         return out
 
+    def _compute_single_path_max(self, frame: Frame) -> dict[int, dict[str, int]]:
+        """DAG DP for true single-path maximum elites and campfires reachable from each map node.
+
+        Unlike Table.ROUTE's n_elite/n_rest (which sums all distinct nodes across the entire
+        reachable subgraph), this returns the maximum a player can actually visit on ONE path.
+        """
+        nodes = frame.table(Table.MAP_NODES)
+        edges = frame.table(Table.MAP_EDGES)
+        n_nodes = len(nodes)
+        if n_nodes == 0 or len(edges) == 0:
+            return {}
+        adj: list[list[int]] = [[] for _ in range(n_nodes)]
+        for e in edges:
+            u, v = int(e[MapEdgeCol.FROM_NODE_ROW]), int(e[MapEdgeCol.TO_NODE_ROW])
+            if 0 <= u < n_nodes and 0 <= v < n_nodes and int(nodes[v, M.ROW]) > int(nodes[u, M.ROW]):
+                adj[u].append(v)
+        pt_elite = self.pt_ids["elite"]
+        pt_rest = self.pt_ids["rest"]
+        order = sorted(range(n_nodes), key=lambda u: int(nodes[u, M.ROW]))
+        max_e: dict[int, int] = {}
+        max_r: dict[int, int] = {}
+        for u in reversed(order):
+            pt = int(nodes[u, M.POINT_TYPE])
+            is_e = 1 if pt == pt_elite else 0
+            is_r = 1 if pt == pt_rest else 0
+            outs = adj[u]
+            if not outs:
+                max_e[u] = is_e
+                max_r[u] = is_r
+            else:
+                max_e[u] = is_e + max(max_e[v] for v in outs)
+                max_r[u] = is_r + max(max_r[v] for v in outs)
+        return {u: {"elites": max_e[u], "rests": max_r[u]} for u in range(n_nodes)}
+
     def map_routes(self, frame: Frame) -> dict[int, dict[str, int]]:
         routes = frame.route
         if routes is not None and len(routes) > 0:
@@ -412,10 +446,16 @@ class FrameFeatureExtractor:
             }
         return self._compute_route_fallback(frame)
 
-    def map_candidate(self, frame: Frame, src: int, routes: Mapping[int, dict[str, int]]) -> dict[str, Any]:
+    def map_candidate(
+        self,
+        frame: Frame,
+        src: int,
+        routes: Mapping[int, dict[str, int]],
+        path_max: Mapping[int, dict[str, int]] | None = None,
+    ) -> dict[str, Any]:
         nodes = frame.table(Table.MAP_NODES)
         if not (0 <= src < len(nodes)):
-            return dict(kind="travel", row=-1, col=-1, point_type=None, route=routes.get(src))
+            return dict(kind="travel", row=-1, col=-1, point_type=None, route=routes.get(src), path_max=None)
         node = nodes[src]
         return dict(
             kind="travel",
@@ -423,6 +463,7 @@ class FrameFeatureExtractor:
             col=int(node[M.COL]),
             point_type=self.name("enum:MapPointType", int(node[M.POINT_TYPE])),
             route=routes.get(src),
+            path_max=(path_max or {}).get(src),
         )
 
     def card_candidate(self, frame: Frame, src: int, deck_counts: Mapping[str, int]) -> dict[str, Any]:
@@ -513,8 +554,10 @@ class FrameFeatureExtractor:
         state = self.state(frame)
         obs: dict[str, Any] = dict(domain=domain, **state)
         routes: dict[int, dict[str, int]] = {}
+        path_max: dict[int, dict[str, int]] = {}
         if domain == "map":
             routes = self.map_routes(frame)
+            path_max = self._compute_single_path_max(frame)
         obs.update(self.deck(frame))
         if sub_domain:
             obs["sub_domain"] = sub_domain
@@ -534,7 +577,7 @@ class FrameFeatureExtractor:
             verb, src = Verb(int(action[A.VERB])), int(action[A.SRC_ROW])
             choice: dict[str, Any] = dict(action_idx=i, verb=verb.name, kind=verb.name.lower())
             if domain == "map" and verb == Verb.TRAVEL:
-                choice.update(self.map_candidate(frame, src, routes))
+                choice.update(self.map_candidate(frame, src, routes, path_max))
             elif domain == "card_reward" and verb == Verb.PICK_OFFER_CARD:
                 choice.update(self.card_candidate(frame, src, obs["deck_counts"]))
             elif verb == Verb.CHOOSE_OPTION and int(action[A.SRC_TABLE]) == int(Table.OPTIONS) and 0 <= src < len(options_tab):
@@ -774,6 +817,16 @@ def _relic_strength_text(
     )
 
 
+def _path_counts(cand: Mapping[str, Any] | None) -> tuple[int | None, int | None]:
+    """Return true single-path maximum (elites, rests) for display, never subgraph totals."""
+    if not cand:
+        return None, None
+    pm = cand.get("path_max")
+    if isinstance(pm, Mapping) and "elites" in pm and "rests" in pm:
+        return int(pm["elites"]), int(pm["rests"])
+    return None, None
+
+
 class DecisionExplainer:
     """Produces per-action human explanations, premise dashboards, and Thinking Card breakdowns."""
 
@@ -930,15 +983,20 @@ class DecisionExplainer:
             base_line = float(pack.tiers.get("map", {}).get("thresholds", {}).get("elite_health", 0.56))
             eff_line = base_line - 0.07 * pots
             eff_pct = int(round(eff_line * 100))
-            shop_gold = int(pack.tiers.get("map", {}).get("thresholds", {}).get("shop_gold", 155))
-            cmp_sym = "≥" if hp_frac >= eff_line else "<"
+            shop_gold = max(180, int(pack.tiers.get("map", {}).get("thresholds", {}).get("shop_gold", 155)))
+            near_shop = any(
+                c.get("point_type") == "Shop" or int((c.get("route") or {}).get("shop_dist", -1)) in (0, 1, 2)
+                for c in obs.get("candidates", ())
+            )
             if zh:
-                pot_txt = f"({pots}药放宽)" if pots > 0 else "(无药)"
-                gold_txt = f"金币 {gold}(够进店)" if gold >= shop_gold else f"金币 {gold}(进店线{shop_gold})"
-                return f"血量 {hp_pct}% {cmp_sym} 精英安全线 {eff_pct}%{pot_txt} · {gold_txt}"
-            pot_txt = f" ({pots} pot)" if pots > 0 else " (0 pot)"
-            gold_txt = f"Gold {gold} (shop ≥{shop_gold})"
-            return f"HP {hp_pct}% {cmp_sym} Elite line {eff_pct}%{pot_txt} · {gold_txt}"
+                pot_txt = f"，含{pots}药" if pots > 0 else ""
+                hp_state = f"够打精英，红线{eff_pct}%{pot_txt}" if hp_frac >= eff_line else f"偏低，先找火堆，红线{eff_pct}%{pot_txt}"
+                gold_txt = f" · 金币 {gold}(前方近店)" if (near_shop and gold >= shop_gold) else f" · 金币 {gold}"
+                return f"血量 {hp_pct}%（{hp_state}）{gold_txt}"
+            pot_txt = f", {pots} pot" if pots > 0 else ""
+            hp_state = f"safe for elites ≥{eff_pct}%{pot_txt}" if hp_frac >= eff_line else f"low HP <{eff_pct}%{pot_txt}"
+            gold_txt = f" · Gold {gold} (shop ahead)" if (near_shop and gold >= shop_gold) else f" · Gold {gold}"
+            return f"HP {hp_pct}% ({hp_state}){gold_txt}"
 
         if sub == "shop_relic":
             curses = int(obs.get("curse_status_count", 0))
@@ -970,7 +1028,7 @@ class DecisionExplainer:
         return f"Act {act_idx + 1} · HP {hp_pct}% · Deck {deck_size} · Gold {gold}{boss_part}"
 
     # ------------------------------------------------------------------
-    # DEFECT PPL-TSC rule explanations (Plan 1 + Plan 4 + Plan 2)
+    # Two-layer explanations: Top-level principle + Situational adjustments
     # ------------------------------------------------------------------
     def _explain_defect(
         self,
@@ -993,44 +1051,51 @@ class DecisionExplainer:
         rule_agrees = ai_top_row == rule_top_row
 
         ai_second_row = next((int(a["row"]) for a in unbanned[1:] if int(a["row"]) in evals), None)
-        ref_for_top = rule_top_row if (not rule_agrees) else ai_second_row
-
         by_row = {int(a["row"]): a for a in actions}
+
+        # When our explainability model disagrees with AI's #1 choice, stay honestly silent:
+        # never expose internal "rules vs AI" jargon and never stick contradictory negative tags on #1.
+        if not rule_agrees:
+            top_item = by_row.get(ai_top_row)
+            if top_item is not None and ai_top_row in evals:
+                top_item["detail"] = self._build_uncertain_detail(
+                    obs=obs,
+                    top_ev=evals[ai_top_row],
+                    ref_ev=evals.get(ai_second_row) if ai_second_row is not None else None,
+                    prob=float(top_item.get("prob", 0.0)),
+                    pack=pack,
+                    lang=lang,
+                )
+            return {
+                "domain": obs.get("sub_domain") or domain,
+                "source": f"{pack.character.lower()}_rules",
+                "rule_agrees": None,
+                "rule_top_row": None,
+                "premise": self._build_defect_premise(obs, pack, lang),
+                "summary": ("原因暂不确定（AI 综合全局判断）" if zh else "Uncertain reason (AI holistic read)"),
+            }
+
+        top_ev = evals[ai_top_row]
+        ref_for_top_ev = evals.get(ai_second_row) if ai_second_row is not None else None
+        top_principle = self._build_top_principle(obs, top_ev, ref_for_top_ev, pack, lang)
+
         for row, ev in evals.items():
             item = by_row.get(row)
             if item is None:
                 continue
-            item["rule_top"] = row == rule_top_row
             is_ai_top = row == ai_top_row
-            ref_row = ref_for_top if is_ai_top else (ai_top_row if ai_top_row in evals else rule_top_row)
+            item["rule_top"] = is_ai_top
+            ref_row = ai_second_row if is_ai_top else ai_top_row
             ref_ev = evals.get(ref_row) if ref_row is not None and ref_row != row else None
 
-            if domain == "map":
-                reason, short = self._defect_map_reason(obs, ev, ref_ev, pack, is_ai_top, lang)
-            elif domain == "card_reward":
-                reason, short = self._defect_card_reason(obs, ev, evals, pack, is_ai_top, lang)
+            if is_ai_top:
+                reason, short = self._build_top1_situational_reason(obs, ev, ref_ev, pack, lang)
             else:
-                reason, short = self._defect_relic_reason(obs, ev, ref_ev, evals, pack, is_ai_top, lang)
-
-            if not rule_agrees:
-                if is_ai_top:
-                    r_rank = rank_of_row.get(rule_top_row, 2)
-                    r_lbl = _cand_short_label(domain, evals[rule_top_row]["candidate"], lang)
-                    tag = (
-                        f"AI与规则分歧(规则偏向#{r_rank} {r_lbl})"
-                        if zh
-                        else f"Differs from rules (rules prefer #{r_rank} {r_lbl})"
-                    )
-                    reason = _join([reason, tag], limit=3)
-                    if not short:
-                        short = f"AI偏向·规则#{r_rank}" if zh else f"AI pick (rule #{r_rank})"
-                elif row == rule_top_row:
-                    prefix = "【规则首选】" if zh else "[Rule #1] "
-                    reason = prefix + reason if reason else prefix.strip()
-                    short = ("规则首选·" + short if short else "规则首选") if zh else ("Rule#1·" + short if short else "Rule #1")
+                reason = self._build_runnerup_drawback(obs, ev, ref_ev, pack, lang)
+                short = ""
 
             item["reason"] = reason
-            item["reason_short"] = short[:24] if not zh else short[:18]
+            item["reason_short"] = (short[:16] if not zh else short[:10]) if is_ai_top else ""
             item["detail"] = self._build_defect_detail(
                 obs=obs,
                 row=row,
@@ -1040,35 +1105,600 @@ class DecisionExplainer:
                 evals=evals,
                 ai_top_row=ai_top_row,
                 rule_top_row=rule_top_row,
-                rule_agrees=rule_agrees,
+                rule_agrees=True,
                 rank_of_row=rank_of_row,
                 prob=float(item.get("prob", 0.0)),
                 pack=pack,
                 lang=lang,
+                top_principle=top_principle,
             )
-
-        ai_lbl = _cand_short_label(domain, evals[ai_top_row]["candidate"], lang) if ai_top_row in evals else ""
-        r_lbl = _cand_short_label(domain, evals[rule_top_row]["candidate"], lang)
-        r_rank = rank_of_row.get(rule_top_row, 2)
-        if rule_agrees:
-            top_short = by_row[ai_top_row]["reason_short"]
-            if zh:
-                summary = f"✓ 规则与AI一致 · {ai_lbl}" + (f"（{top_short}）" if top_short else "")
-            else:
-                summary = f"✓ Rules agree with AI · {ai_lbl}" + (f" ({top_short})" if top_short else "")
-        else:
-            if zh:
-                summary = f"⚡ AI与规则分歧 · 规则更偏向 #{r_rank}「{r_lbl}」"
-            else:
-                summary = f"⚡ AI vs Rules · rules prefer #{r_rank} {r_lbl}"
 
         return {
             "domain": obs.get("sub_domain") or domain,
             "source": f"{pack.character.lower()}_rules",
-            "rule_agrees": rule_agrees,
-            "rule_top_row": rule_top_row,
+            "rule_agrees": True,
+            "rule_top_row": ai_top_row,
             "premise": self._build_defect_premise(obs, pack, lang),
-            "summary": summary,
+            "summary": top_principle,
+        }
+
+    def _build_top_principle(
+        self,
+        obs: Mapping[str, Any],
+        top_ev: Mapping[str, Any],
+        ref_ev: Mapping[str, Any] | None,
+        pack: CharacterRulePack,
+        lang: str,
+    ) -> str:
+        """Layer 1: Concise top-level principle (顶层规律) shown in the HUD banner."""
+        zh = lang == "zh"
+        domain = obs["domain"]
+        sub = obs.get("sub_domain") or domain
+        cand = top_ev["candidate"]
+        act_idx = int(obs.get("act_index", 0))
+        hp_frac = float(obs.get("hp_frac") or 0.0)
+        gold = int(obs.get("gold", 0))
+
+        if domain == "map":
+            pt = cand.get("point_type") or ""
+            pots = min(2, int(obs.get("potion_count", 0)))
+            eff_line = float(pack.tiers.get("map", {}).get("thresholds", {}).get("elite_health", 0.56)) - 0.07 * pots
+            shop_gold = max(180, int(pack.tiers.get("map", {}).get("thresholds", {}).get("shop_gold", 155)))
+            if pt == "Elite" and hp_frac >= eff_line:
+                return "顶层规律：血够优先打精英吃遗物滚雪球" if zh else "Top rule: fight Elites when healthy to snowball relics"
+            if hp_frac < eff_line:
+                return "顶层规律：血量偏紧，优先近火堆、少打战保血" if zh else "Top rule: prioritize nearby Rest & fewer fights at low HP"
+            if pt == "Shop" and gold >= shop_gold:
+                return "顶层规律：金币充裕，顺路进店转化战力" if zh else "Top rule: visit Shop when gold is ample"
+            if pt == "RestSite":
+                return "顶层规律：优先进火堆回血或升级核心牌" if zh else "Top rule: take Rest for healing or key upgrades"
+            return "顶层规律：血够优先多精英高发育路线，避低收益房间" if zh else "Top rule: favor higher-elite routes while healthy"
+
+        if domain == "card_reward":
+            if cand.get("alt") == "SKIP":
+                act_floor = int(obs.get("act_floor", 0))
+                early_line = getattr(pack.policy, "early_skip_line", 11)
+                deck_line = early_line if (act_idx == 0 and act_floor >= 4) else int(
+                    pack.tiers.get("card_reward", {}).get("thresholds", {}).get("deck_line", 18)
+                )
+                return (
+                    f"顶层规律：牌厚到 {deck_line} 张控厚线，不够强直接跳过"
+                    if zh
+                    else f"Top rule: past {deck_line} cards, skip mediocre offers"
+                )
+            cname = cand.get("card_name")
+            cdisp = _cand_short_label(domain, cand, lang)
+            pct = pack.top_percentile("card_reward", act_idx, cname)
+            _, life_short, _ = pack.card_lifecycle(cname, act_idx, lang)
+            base_diff = (top_ev["beta"] + top_ev["offset"]) - ((ref_ev["beta"] + ref_ev["offset"]) if ref_ev else 0.0)
+            if pct is not None and pct <= 35:
+                tag = f"（{life_short}）" if life_short else ""
+                return (
+                    f"顶层规律：{_q(cdisp, zh)}本幕单卡排前 {pct}%{tag}"
+                    if zh
+                    else f"Top rule: {_q(cdisp, zh)} is top {pct}% this act"
+                )
+            if base_diff < 0.25:
+                return (
+                    f"顶层规律：{_q(cdisp, zh)}裸卡接近，靠当前构筑配合反超"
+                    if zh
+                    else f"Top rule: {_q(cdisp, zh)} wins via current deck synergy"
+                )
+            return (
+                f"顶层规律：{_q(cdisp, zh)}本幕单卡强度领先其他选项"
+                if zh
+                else f"Top rule: {_q(cdisp, zh)} has stronger act base value"
+            )
+
+        if sub != "shop_relic":
+            rname = cand.get("relic_name")
+            rdisp = _cand_short_label(domain, cand, lang)
+            pct = pack.top_percentile("ancient_event", act_idx, rname)
+            _, r_short, _ = _relic_strength_text(pack, "ancient_event", act_idx, rname, lang)
+            if pct is not None and pct <= 35:
+                return (
+                    f"顶层规律：{_q(rdisp, zh)}是本幕{r_short or '强力赠礼'}（前 {pct}%）"
+                    if zh
+                    else f"Top rule: {_q(rdisp, zh)} is top {pct}% ancient gift"
+                )
+            return (
+                f"顶层规律：{_q(rdisp, zh)}本幕综合强度领先另外两项"
+                if zh
+                else f"Top rule: {_q(rdisp, zh)} leads in act relic value"
+            )
+
+        kind = cand.get("kind", "")
+        if kind == "shop_removal":
+            return "顶层规律：商店优先低价删诅咒/基础牌提纯牌库" if zh else "Top rule: purge curses/basics when cheap"
+        if kind == "proceed":
+            return "顶层规律：货架性价比不够，留钱等下个商店更赚" if zh else "Top rule: save gold when shop offers are weak"
+        if kind == "shop_potion":
+            return "顶层规律：血量偏紧时优先买药水托底过精英" if zh else "Top rule: buy safety potions at low HP"
+        return "顶层规律：优先把金币花在核心遗物或高价值强卡上" if zh else "Top rule: spend gold on core relics or top cards"
+
+    def _build_top1_situational_reason(
+        self,
+        obs: Mapping[str, Any],
+        ev: Mapping[str, Any],
+        ref_ev: Mapping[str, Any] | None,
+        pack: CharacterRulePack,
+        lang: str,
+    ) -> tuple[str, str]:
+        """Layer 2 for AI #1: strictly POSITIVE situational adjustments over #2 (never negative tags)."""
+        zh = lang == "zh"
+        domain = obs["domain"]
+        sub = obs.get("sub_domain") or domain
+        cand = ev["candidate"]
+        ref_cand = ref_ev["candidate"] if ref_ev else None
+        ref_contribs = ref_ev["contribs"] if ref_ev else {}
+        act_idx = int(obs.get("act_index", 0))
+        hp_frac = float(obs.get("hp_frac") or 0.0)
+        hp_pct = int(round(hp_frac * 100))
+        gold = int(obs.get("gold", 0))
+        deck_size = int(obs.get("deck_size", 0))
+
+        # Collect strictly positive situational diffs (ev > ref_ev)
+        pos_notes: list[tuple[float, str, str]] = []
+        for fn, _ in pack.policy.TERMS[domain]:
+            tname = fn.__name__
+            diff = float(ev["contribs"].get(tname, 0.0)) - float(ref_contribs.get(tname, 0.0))
+            if diff <= 0.16:
+                continue
+            note, short = self._positive_term_phrase(domain, tname, obs, cand, ref_cand, pack, lang)
+            if note:
+                pos_notes.append((diff, note, short))
+        pos_notes.sort(key=lambda x: -x[0])
+
+        if domain == "map":
+            if pos_notes:
+                parts = [n for _, n, _ in pos_notes[:2]]
+                short = pos_notes[0][2]
+                return ("情境加分：" + " · ".join(parts) if zh else "Why here: " + " · ".join(parts)), short
+            pe, pr = _path_counts(cand)
+            if pe is not None:
+                return (
+                    f"情境：本线最多可打{pe}精英/{pr}火堆" if zh else f"Path max: {pe} elites / {pr} rests",
+                    f"最多{pe}精英" if (zh and pe > 0) else (f"{pe}E/{pr}R" if not zh else ""),
+                )
+            return "", ""
+
+        if domain == "card_reward":
+            if cand.get("alt") == "SKIP":
+                best_ev = self._best_offered_card_ev({k: v for k, v in ((0, ref_ev),) if v is not None}) if ref_ev else None
+                weak_note = ""
+                if best_ev is not None:
+                    b_grade = pack.grade("card_reward", act_idx, best_ev["candidate"].get("card_name"))
+                    if b_grade in ("C", "D"):
+                        weak_note = "，且候选偏弱" if zh else " & offers weak"
+                return (
+                    f"情境加分：牌库已{deck_size}张偏厚{weak_note}，跳过防稀释抽牌"
+                    if zh
+                    else f"Deck {deck_size} is thick{weak_note}; skip protects draw",
+                    "牌厚宜跳过" if zh else "Skip bloat",
+                )
+            if pos_notes:
+                parts = [n for _, n, _ in pos_notes[:2]]
+                short = pos_notes[0][2]
+                return ("情境加分：" + " · ".join(parts) if zh else "Synergy: " + " · ".join(parts)), short
+            # Pure top-level base-tier winner (no major situational bonus)
+            _, life_short, _ = pack.card_lifecycle(cand.get("card_name"), act_idx, lang)
+            return (
+                "裸卡强度明显领先另外两张（无特殊情境加减）" if zh else "Pure base card strength leads clearly",
+                life_short or ("本幕强卡" if zh else "Top card"),
+            )
+
+        if sub != "shop_relic":
+            if pos_notes:
+                parts = [n for _, n, _ in pos_notes[:2]]
+                return ("情境加分：" + " · ".join(parts) if zh else "Why here: " + " · ".join(parts)), pos_notes[0][2]
+            _, r_short, _ = _relic_strength_text(pack, "ancient_event", act_idx, cand.get("relic_name"), lang)
+            return (
+                "单件强度明显领先另外两项（无特殊情境加减）" if zh else "Base relic strength leads clearly",
+                r_short or ("强先古礼" if zh else "Top gift"),
+            )
+
+        # Shop #1
+        kind = cand.get("kind", "")
+        price = int(cand.get("price", 0))
+        if kind == "shop_removal":
+            curses = int(obs.get("curse_status_count", 0))
+            c_names, _ = _format_card_counter(obs.get("curse_status_cards") or {}, lang)
+            if curses > 0:
+                return (
+                    f"情境加分：{price}金删掉{c_names or f'{curses}张诅咒'}，收益最高" if zh else f"Purge curses for {price}g",
+                    f"{price}金删诅咒" if zh else f"Purge {price}g",
+                )
+            return (
+                f"情境加分：{price}金精简基础牌，提纯抽牌质量" if zh else f"Trim basics for {price}g",
+                f"{price}金删牌" if zh else f"Trim {price}g",
+            )
+        if kind == "proceed":
+            return (
+                f"情境加分：货架性价比偏低，留{gold}金等下个商店" if zh else f"Save {gold}g for next shop",
+                f"留{gold}金" if zh else f"Save {gold}g",
+            )
+        if pos_notes:
+            parts = [n for _, n, _ in pos_notes[:2]]
+            p_tag = f"（{price}金）" if (zh and price > 0 and f"{price}" not in parts[0]) else ""
+            return ("情境加分：" + " · ".join(parts) + p_tag if zh else "Why here: " + " · ".join(parts)), pos_notes[0][2]
+        if price > 0:
+            return (
+                f"单件性价比领先其他货架（{price}金）" if zh else f"Best gold value in shop ({price}g)",
+                f"{price}金最值" if zh else f"Best {price}g",
+            )
+        return ("当前货架最优选择" if zh else "Best shop option"), ("最值" if zh else "Best")
+
+    def _positive_term_phrase(
+        self,
+        domain: str,
+        tname: str,
+        obs: Mapping[str, Any],
+        cand: Mapping[str, Any],
+        ref_cand: Mapping[str, Any] | None,
+        pack: CharacterRulePack,
+        lang: str,
+    ) -> tuple[str, str]:
+        """Short, positive-polarity situational phrase for #1 (used only when diff > 0)."""
+        zh = lang == "zh"
+        hp_pct = int(round(float(obs.get("hp_frac") or 0.0) * 100))
+        gold = int(obs.get("gold", 0))
+        deck_size = int(obs.get("deck_size", 0))
+
+        if domain == "map":
+            rt = cand.get("route") or {}
+            ref_rt = (ref_cand.get("route") or {}) if ref_cand else {}
+            pe, pr = _path_counts(cand)
+            rpe, rpr = _path_counts(ref_cand)
+            pots = min(2, int(obs.get("potion_count", 0)))
+            eff_pct = int(round((float(pack.tiers.get("map", {}).get("thresholds", {}).get("elite_health", 0.56)) - 0.07 * pots) * 100))
+            if tname == "elite":
+                if cand.get("point_type") == "Elite":
+                    return (
+                        f"血量{hp_pct}%够打精英" if zh else f"HP {hp_pct}% ≥ {eff_pct}% elite line",
+                        "血够打精英" if zh else "Fight Elite",
+                    )
+                return (
+                    f"血量{hp_pct}%偏低，避开直接硬打精英" if zh else f"HP {hp_pct}% low: skip Elite",
+                    "低血避精英" if zh else "Avoid Elite",
+                )
+            if tname == "route_elites":
+                if pe is not None and rpe is not None and pe > rpe:
+                    d = pe - rpe
+                    return (
+                        f"本线最多打{pe}精英（多{d}个）" if zh else f"Up to {pe} elites (+{d})",
+                        f"多{d}个精英" if zh else f"+{d} Elites",
+                    )
+                if pe is not None and pe > 0:
+                    return (
+                        f"本线最多可打{pe}个精英" if zh else f"Up to {pe} elites on path",
+                        f"最多{pe}精英" if zh else f"{pe} Elites",
+                    )
+                return ("后续精英机会更多" if zh else "More elite opportunities", "精英更多" if zh else "More elites")
+            if tname == "rest_distance":
+                rd = int(rt.get("rest_dist", -1))
+                if rd == 0:
+                    return ("直接进火堆回复/升级" if zh else "Immediate Rest site", "进火堆稳血" if zh else "Rest now")
+                if rd > 0:
+                    return (
+                        f"{rd}步内就到火堆稳血" if zh else f"Rest in {rd} steps",
+                        f"{rd}步到火堆" if zh else f"Rest in {rd}",
+                    )
+                return ("离火堆更近" if zh else "Closer to Rest", "近火堆" if zh else "Near Rest")
+            if tname == "route_rests":
+                if pr is not None and rpr is not None and pr > rpr:
+                    return (
+                        f"本线最多{pr}个火堆（多{pr - rpr}个）" if zh else f"Up to {pr} rests (+{pr - rpr})",
+                        f"多{pr - rpr}火堆" if zh else f"+{pr - rpr} Rest",
+                    )
+                if pr is not None and pr > 0:
+                    return (f"本线最多{pr}个火堆容错" if zh else f"Up to {pr} rests ahead", f"{pr}火堆" if zh else f"{pr} Rests")
+                return ("后续火堆更多" if zh else "More rests ahead", "火堆更多" if zh else "More rests")
+            if tname == "funded_shop":
+                sd = int(rt.get("shop_dist", -1))
+                if cand.get("point_type") == "Shop":
+                    return (f"手握{gold}金进店买货/删牌" if zh else f"{gold}g Shop visit", f"{gold}金进店" if zh else "Shop now")
+                return (f"手握{gold}金，{sd}步内进店" if zh else f"{gold}g, Shop in {sd}", "顺路进商店" if zh else "Near Shop")
+            if tname == "early_fight":
+                return ("避开前5层高战损小怪战" if zh else "Avoids early combat HP drain", "避前期小怪" if zh else "Skip fight")
+            if tname == "unknown_room":
+                return ("避开高波动问号房" if zh else "Avoids volatile ? room", "避问号波动" if zh else "Skip ?")
+            if tname == "elite_safety":
+                return ("到火堆前不用硬顶精英" if zh else "Safer path before Rest", "稳血进火堆" if zh else "Safe path")
+            if tname == "boss_pressure":
+                fb, rfb = int(rt.get("fights_to_boss", -1)), int(ref_rt.get("fights_to_boss", -1))
+                if fb >= 0 and rfb > fb:
+                    return (
+                        f"见Boss前少打{rfb - fb}战省血" if zh else f"{rfb - fb} fewer fights to Boss",
+                        f"少打{rfb - fb}战" if zh else f"-{rfb - fb} fights",
+                    )
+                return ("见Boss前战斗更少更省血" if zh else "Fewer fights to Boss", "少战省血" if zh else "Less fights")
+            return "", ""
+
+        if domain == "card_reward":
+            is_defect = pack.character == "DEFECT"
+            groups = getattr(pack.policy, "groups", None) or {}
+            cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+            syn_terms = cmeta.get("synergy_terms", {})
+            if tname == "upgraded":
+                return ("自带升级省1次火堆" if zh else "Pre-upgraded (saves Smith)", "自带升级" if zh else "Upgraded")
+            if tname == "duplicates":
+                return ("牌库尚未重复，不卡抽牌" if zh else "Fresh copy (no duplicate)", "无重复" if zh else "No dup")
+            if tname == "frost_gap":
+                _, fc = _deck_group_names(obs, defect_policy.FROST, lang)
+                return (f"补产冰防线（目前{fc}张）" if zh else f"Builds Frost block ({fc}/4)", "补产冰防线" if zh else "Need Frost")
+            if tname == "focus_engine":
+                fnm, _ = _deck_group_names(obs, defect_policy.FROST, lang)
+                return (
+                    f"配手里{fnm or '产冰牌'}放大格挡" if zh else f"Boosts your {fnm or 'Frost'}",
+                    "配冰补集中" if zh else "Focus+Frost",
+                )
+            if tname in ("orb_engine", "frost_payoff"):
+                onm, _ = _deck_group_names(obs, defect_policy.FROST | defect_policy.FOCUS, lang)
+                return (
+                    f"配手里{onm or '球系牌'}触发联动" if zh else f"Synergy with {onm or 'orb cards'}",
+                    "球系联动" if zh else "Orb syn",
+                )
+            if tname == "damage_gap":
+                tgrp = defect_policy.EARLY_TEMPO if is_defect else groups.get("EARLY_TEMPO", frozenset())
+                _, tc = _deck_group_names(obs, tgrp, lang)
+                return (f"第1幕缺前期输出（仅{tc}张）" if zh else f"Needs Act 1 tempo ({tc}/4)", "补前期输出" if zh else "A1 tempo")
+            if tname == "block_gap":
+                return (
+                    f"血量{hp_pct}%偏低，补即时格挡" if (zh and hp_pct < 65) else ("附带即时格挡稳血" if zh else "Adds immediate Block"),
+                    "补即时格挡" if zh else "Adds Block",
+                )
+            if tname == "draw_gap":
+                return ("牌库缺过牌，补运转防鬼抽" if zh else "Fills draw gap", "补过牌" if zh else "Adds Draw")
+            if tname == "costly_curve":
+                return ("牌库高费偏多，这张更顺手/补费" if zh else "Smooths high-cost curve", "润滑费用" if zh else "Smooth cost")
+            if tname == "status_engine":
+                aeon = "AEONGLASS_BOSS" in (obs.get("boss_name"), obs.get("second_boss_name"))
+                mnm, _ = _deck_group_names(obs, defect_policy.STATUS_MAKERS, lang)
+                if aeon:
+                    bzh = display_name("encounter", "AEONGLASS_BOSS", lang)
+                    return (f"克制本幕关底{_q(bzh, zh)}" if zh else f"Counters {bzh}", f"克{bzh}" if zh else "Boss counter")
+                return (f"配手里{mnm or '状态牌'}打联动" if zh else f"Synergy with {mnm or 'statuses'}", "状态联动" if zh else "Status syn")
+            if tname in ("skip_thick", "early_skip"):
+                if cand.get("alt") == "SKIP":
+                    return (f"牌库已{deck_size}张偏厚，跳过防卡手" if zh else f"Thick deck ({deck_size}): skip", "牌厚宜跳过" if zh else "Skip bloat")
+                return "", ""
+            if tname in syn_terms:
+                m_key, m_zh, m_en, s_zh, s_en, _ = syn_terms[tname]
+                m_names, m_cnt = _deck_group_names(obs, groups.get(m_key, frozenset()), lang)
+                if tname.endswith("_gap"):
+                    return (f"补{m_zh}组件（目前{m_cnt}张）" if zh else f"Fills {m_en} gap ({m_cnt})", s_zh if zh else s_en)
+                return (
+                    f"配手里{m_names or f'{m_cnt}张{m_zh}'}联动放大" if zh else f"Synergy with {m_names or m_en}",
+                    s_zh if zh else s_en,
+                )
+            return "", ""
+
+        # Relic / Shop
+        price = int(cand.get("price", 0))
+        if tname == "ancient_health":
+            return (f"血量{hp_pct}%偏低，选回复/上限礼稳血" if zh else f"Low HP ({hp_pct}%): recovery gift", "低血回复礼" if zh else "Recovery")
+        if tname == "ancient_tempo":
+            return (f"牌库仅{deck_size}张，即战力礼前期很赚" if zh else f"Thin deck ({deck_size}): tempo gift", "薄牌即战力" if zh else "Tempo gift")
+        if tname == "shop_orb":
+            onm, _ = _deck_group_names(obs, defect_policy.FROST | defect_policy.FOCUS, lang)
+            return (f"强化手里{onm or '球系引擎'}" if zh else f"Boosts your {onm or 'orb engine'}", "球系核心" if zh else "Orb core")
+        if tname == "shop_synergy":
+            cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+            return (
+                cmeta.get("relic_synergy_zh" if zh else "relic_synergy_en", "职业核心联动遗物" if zh else "Core class relic"),
+                cmeta.get("relic_short_zh" if zh else "relic_short_en", "职业核心" if zh else "Class core"),
+            )
+        if tname == "shop_defense":
+            return (f"血量{hp_pct}%偏低，保命遗物很值" if zh else f"Low HP ({hp_pct}%): defense relic", "保命遗物" if zh else "Defense")
+        if tname == "shop_potion":
+            return (f"血量{hp_pct}%有空槽，{price}金买药救急" if zh else f"Low HP: safety potion ({price}g)", "买药救急" if zh else "Potion")
+        if tname == "shop_card_bargain":
+            return (f"{price}金买强卡性价比高" if zh else f"Strong card bargain ({price}g)", f"{price}金强卡" if zh else "Bargain")
+        if tname == "shop_price" and price > 0:
+            return (f"售价{price}金更划算" if zh else f"Better price ({price}g)", f"{price}金划算" if zh else f"{price}g")
+        return "", ""
+
+    def _build_runnerup_drawback(
+        self,
+        obs: Mapping[str, Any],
+        ev: Mapping[str, Any],
+        ref_ev: Mapping[str, Any] | None,
+        pack: CharacterRulePack,
+        lang: str,
+    ) -> str:
+        """Ultra-short drawback for #2/#3 vs #1 (≤16 chars), or empty if no sharp drawback."""
+        if ref_ev is None:
+            return ""
+        zh = lang == "zh"
+        domain = obs["domain"]
+        cand = ev["candidate"]
+        ref_cand = ref_ev["candidate"]
+        ref_lbl = _cand_short_label(domain, ref_cand, lang)
+        ref_contribs = ref_ev["contribs"]
+
+        # Check biggest negative situational diff first
+        neg_terms: list[tuple[float, str]] = []
+        for fn, _ in pack.policy.TERMS[domain]:
+            tname = fn.__name__
+            diff = float(ev["contribs"].get(tname, 0.0)) - float(ref_contribs.get(tname, 0.0))
+            if diff >= -0.25:
+                continue
+            neg_terms.append((diff, tname))
+        neg_terms.sort(key=lambda x: x[0])
+
+        base_diff = (ev["beta"] + ev["offset"]) - (ref_ev["beta"] + ref_ev["offset"])
+
+        if domain == "map":
+            if neg_terms:
+                tname = neg_terms[0][1]
+                rt = cand.get("route") or {}
+                ref_rt = ref_cand.get("route") or {}
+                pe, pr = _path_counts(cand)
+                rpe, rpr = _path_counts(ref_cand)
+                if tname == "route_elites" and pe is not None and rpe is not None and pe < rpe:
+                    return f"本线最多仅{pe}精英（少{rpe - pe}个）" if zh else f"Only {pe} elites max (-{rpe - pe})"
+                if tname == "elite":
+                    return (
+                        "血量偏低，硬打精英风险大" if cand.get("point_type") == "Elite" else "血够却错失精英机会"
+                    ) if zh else ("Too risky at low HP" if cand.get("point_type") == "Elite" else "Misses immediate Elite")
+                if tname == "rest_distance":
+                    rd = int(rt.get("rest_dist", -1))
+                    return f"离火堆更远（{rd}步）" if (zh and rd >= 0) else ("离火堆更远" if zh else "Further from Rest")
+                if tname == "boss_pressure":
+                    fb, rfb = int(rt.get("fights_to_boss", -1)), int(ref_rt.get("fights_to_boss", -1))
+                    if fb > rfb >= 0:
+                        return f"见Boss前多打{fb - rfb}战" if zh else f"+{fb - rfb} fights to Boss"
+                if tname == "early_fight":
+                    return "前5层打小怪易白耗血" if zh else "Early combat HP drain"
+                if tname == "unknown_room":
+                    return "问号房收益不稳定" if zh else "High-variance ? room"
+                if tname == "elite_safety":
+                    return "到火堆前精英压力更大" if zh else "Riskier path to Rest"
+                if tname == "funded_shop":
+                    return "有钱但离商店更远" if zh else "Further from Shop"
+                if tname == "route_rests" and pr is not None and rpr is not None and pr < rpr:
+                    return f"本线最多仅{pr}火堆" if zh else f"Only {pr} rests max"
+            return ""
+
+        if domain == "card_reward":
+            if cand.get("alt") == "SKIP":
+                return (
+                    f"候选有强卡{_q(ref_lbl, zh)}，不宜跳过" if zh else f"Strong offer {_q(ref_lbl, zh)} up"
+                ) if ref_cand.get("kind") == "pick" else ""
+            if neg_terms and neg_terms[0][0] <= base_diff:
+                tname = neg_terms[0][1]
+                copies = int(cand.get("copies_in_deck", 0))
+                if tname == "duplicates" and copies > 0:
+                    return f"已有{copies}张重复，再拿易卡手" if zh else f"Already {copies}x in deck"
+                if tname == "costly_curve":
+                    return "高费牌偏多，再拿易卡手" if zh else "Clunky high-cost curve"
+                if tname in ("skip_thick", "early_skip"):
+                    return f"牌库已{int(obs.get('deck_size', 0))}张，拿它易稀释抽牌" if zh else "Dilutes thick deck"
+                if tname == "upgraded":
+                    return f"未升级，不如{_q(ref_lbl, zh)}" if zh else "Unupgraded vs #1"
+            if base_diff <= -0.45:
+                return f"本幕单卡弱于{_q(ref_lbl, zh)}" if zh else f"Weaker base than {_q(ref_lbl, zh)}"
+            return ""
+
+        # Relic / Shop
+        price = int(cand.get("price", 0))
+        if neg_terms and neg_terms[0][1] == "shop_price" and price >= 180:
+            return f"售价{price}金偏贵" if zh else f"Expensive ({price}g)"
+        if base_diff <= -0.5:
+            return f"基础强度弱于{_q(ref_lbl, zh)}" if zh else f"Weaker than {_q(ref_lbl, zh)}"
+        return ""
+
+    def _build_uncertain_detail(
+        self,
+        *,
+        obs: Mapping[str, Any],
+        top_ev: Mapping[str, Any],
+        ref_ev: Mapping[str, Any] | None,
+        prob: float,
+        pack: CharacterRulePack,
+        lang: str,
+    ) -> dict[str, Any]:
+        """Neutral objective-facts Thinking Card when AI's reasoning is outside distilled laws."""
+        zh = lang == "zh"
+        domain = obs["domain"]
+        cand = top_ev["candidate"]
+        ref_cand = ref_ev["candidate"] if ref_ev else None
+        self_lbl = _cand_short_label(domain, cand, lang)
+        ref_lbl = _cand_short_label(domain, ref_cand, lang) if ref_cand else ""
+
+        factors: list[dict[str, Any]] = []
+        if domain == "map":
+            pe, pr = _path_counts(cand)
+            rpe, rpr = _path_counts(ref_cand)
+            rt = cand.get("route") or {}
+            ref_rt = (ref_cand.get("route") or {}) if ref_cand else {}
+            if pe is not None:
+                cmp_e = f"（对比线最多 {rpe} 精英）" if (zh and rpe is not None) else ""
+                factors.append({
+                    "label": (f"本线最多可打 {pe} 精英 / {pr} 火堆{cmp_e}" if zh else f"Path max: {pe} elites / {pr} rests"),
+                    "impact": min(1.0, max(0.3, pe / 4.0)),
+                    "strength": f"{pe}精/{pr}火" if zh else f"{pe}E/{pr}R",
+                    "positive": (rpe is None or pe >= rpe),
+                })
+            rd, rrd = int(rt.get("rest_dist", -1)), int(ref_rt.get("rest_dist", -1))
+            if rd >= 0:
+                cmp_r = f"（对比线 {rrd} 步）" if (zh and rrd >= 0) else ""
+                factors.append({
+                    "label": (f"距离最近火堆 {rd} 步{cmp_r}" if zh else f"Nearest Rest in {rd} steps"),
+                    "impact": 0.45,
+                    "strength": f"{rd}步" if zh else f"{rd} steps",
+                    "positive": (rrd < 0 or rd <= rrd),
+                })
+            fb, rfb = int(rt.get("fights_to_boss", -1)), int(ref_rt.get("fights_to_boss", -1))
+            if fb >= 0:
+                cmp_f = f"（对比线 {rfb} 战）" if (zh and rfb >= 0) else ""
+                factors.append({
+                    "label": (f"见 Boss 前最少需打 {fb} 战{cmp_f}" if zh else f"Min {fb} fights to Boss"),
+                    "impact": 0.4,
+                    "strength": f"{fb}战" if zh else f"{fb} fights",
+                    "positive": (rfb < 0 or fb <= rfb),
+                })
+        elif domain == "card_reward":
+            act_idx = int(obs.get("act_index", 0))
+            if cand.get("kind") == "pick":
+                pct = pack.top_percentile("card_reward", act_idx, cand.get("card_name"))
+                if pct is not None:
+                    factors.append({
+                        "label": (f"{_q(self_lbl, zh)} 本幕单卡排前 {pct}%" if zh else f"{_q(self_lbl, zh)} top {pct}% this act"),
+                        "impact": max(0.25, 1.0 - pct / 100.0),
+                        "strength": f"前{pct}%" if zh else f"Top {pct}%",
+                        "positive": pct <= 50,
+                    })
+                copies = int(cand.get("copies_in_deck", 0))
+                factors.append({
+                    "label": (f"牌库当前已有 {copies} 张同名卡 · 总牌厚 {obs.get('deck_size', 0)} 张" if zh else f"{copies}x in deck · {obs.get('deck_size', 0)} cards"),
+                    "impact": 0.4,
+                    "strength": f"{obs.get('deck_size', 0)}张" if zh else f"{obs.get('deck_size', 0)}",
+                    "positive": copies == 0,
+                })
+            if ref_cand and ref_cand.get("kind") == "pick":
+                rpct = pack.top_percentile("card_reward", act_idx, ref_cand.get("card_name"))
+                if rpct is not None:
+                    factors.append({
+                        "label": (f"次选 {_q(ref_lbl, zh)} 本幕单卡排前 {rpct}%" if zh else f"#2 {_q(ref_lbl, zh)} top {rpct}%"),
+                        "impact": 0.45,
+                        "strength": f"前{rpct}%" if zh else f"Top {rpct}%",
+                        "positive": False,
+                    })
+        else:
+            price = int(cand.get("price", 0))
+            if price > 0:
+                factors.append({
+                    "label": (f"售价 {price} 金（买后余 {max(0, int(obs.get('gold', 0)) - price)} 金）" if zh else f"Price {price}g"),
+                    "impact": 0.5,
+                    "strength": f"{price}金" if zh else f"{price}g",
+                    "positive": True,
+                })
+
+        if not factors:
+            factors.append({
+                "label": (f"AI 给此项 {prob * 100:.0f}% 推荐概率" if zh else f"AI assigns {prob * 100:.0f}%"),
+                "impact": max(0.3, prob),
+                "strength": f"{prob * 100:.0f}%",
+                "positive": True,
+            })
+
+        return {
+            "title": (f"为什么 AI 选{_q(self_lbl, zh)}？（暂无法确定）" if zh else f"Why AI picks {_q(self_lbl, zh)}? (Uncertain)"),
+            "verdict": (
+                f"AI 给出 {prob * 100:.0f}%，但这一手依赖更细的牌组/遗物联动或长线规划，超出常见规律覆盖范围。"
+                if zh
+                else f"AI gives {prob * 100:.0f}%, likely driven by nuanced deck/relic combos beyond simple heuristics."
+            ),
+            "verdict_tone": "neutral",
+            "premise": self._defect_detail_premise(obs, top_ev, pack, lang),
+            "compare_label": ("客观局面数据对比" if zh else "Objective comparison"),
+            "factors": factors[:4],
+            "counter": (
+                "这类局面往往涉及特定手牌/遗物配合或长线规划，可结合下方客观数据按自己对当前牌组的判断来选。"
+                if zh
+                else "Use the objective facts above and your own read of your deck/relics to decide."
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -1523,60 +2153,30 @@ class DecisionExplainer:
         prob: float,
         pack: CharacterRulePack,
         lang: str,
+        top_principle: str = "",
     ) -> dict[str, Any]:
         zh = lang == "zh"
         domain = obs["domain"]
-        sub = obs.get("sub_domain") or domain
         is_ai_top = row == ai_top_row
         self_lbl = _cand_short_label(domain, ev["candidate"], lang)
         ref_lbl = _cand_short_label(domain, ref_ev["candidate"], lang) if ref_ev else ""
         ai_lbl = _cand_short_label(domain, evals[ai_top_row]["candidate"], lang) if ai_top_row in evals else self_lbl
         rule_lbl = _cand_short_label(domain, evals[rule_top_row]["candidate"], lang)
-        rule_rank = rank_of_row.get(rule_top_row, 2)
         ref_rank = rank_of_row.get(ref_row, 2) if ref_row is not None else 2
 
-        cmeta = character_policies.CHARACTER_META.get(pack.character, {})
-        win_tag = "91%" if pack.character == "DEFECT" else cmeta.get("win_tag", "高胜率")
-        n_rules = sum(len(v) for v in pack.policy.TERMS.values())
-
-        # 1. Title & Verdict
+        # 1. Title & Verdict (two-layer framing: Top-level principle + Situational drivers; zero "规则" jargon)
         if is_ai_top:
-            if rule_agrees:
-                title = (
-                    f"为什么 AI 推荐{_q(self_lbl, zh)}" + (f"而不是{_q(ref_lbl, zh)}？" if ref_lbl else "？")
-                    if zh
-                    else f"Why AI picks {_q(self_lbl, zh)}" + (f" over {_q(ref_lbl, zh)}?" if ref_lbl else "?")
-                )
-                verdict = (
-                    f"✓ 规则与 AI 一致：{win_tag} 胜率 AI（{prob * 100:.0f}%）与 {n_rules} 条局外规则都将此项排在第 1"
-                    if zh
-                    else f"✓ Rules agree: both the {win_tag} AI ({prob * 100:.0f}%) and {n_rules} distilled rules rank this #1"
-                )
-                tone = "agree"
-            else:
-                title = (
-                    f"AI 选了{_q(self_lbl, zh)}，为什么和规则偏向的{_q(rule_lbl, zh)}不同？"
-                    if zh
-                    else f"AI picks {_q(self_lbl, zh)}, but rules prefer {_q(rule_lbl, zh)}"
-                )
-                verdict = (
-                    f"⚡ AI 与规则分歧：神经网络给出 {prob * 100:.0f}%，但 {n_rules} 条规则更偏向 #{rule_rank}{_q(rule_lbl, zh)}"
-                    if zh
-                    else f"⚡ Disagreement: AI gives {prob * 100:.0f}%, while {n_rules} rules prefer #{rule_rank} {_q(rule_lbl, zh)}"
-                )
-                tone = "disagree"
-        elif not rule_agrees and row == rule_top_row:
             title = (
-                f"为什么规则更偏向{_q(self_lbl, zh)}，而不是 AI 首选{_q(ai_lbl, zh)}？"
+                f"为什么 AI 选{_q(self_lbl, zh)}" + (f"而不是{_q(ref_lbl, zh)}？" if ref_lbl else "？")
                 if zh
-                else f"Why rules prefer {_q(self_lbl, zh)} over AI #1 {_q(ai_lbl, zh)}?"
+                else f"Why AI picks {_q(self_lbl, zh)}" + (f" over {_q(ref_lbl, zh)}?" if ref_lbl else "?")
             )
-            verdict = (
-                f"⚡ 规则首选：按 {n_rules} 条通用规则此项排第 1，而 AI（给本项 {prob * 100:.0f}%）更偏向 #1{_q(ai_lbl, zh)}"
+            verdict = top_principle or (
+                f"AI 推荐概率 {prob * 100:.0f}% · 综合单卡/路线基础分与本局情境排第 1"
                 if zh
-                else f"⚡ Rule #1: distilled rules rank this first (AI gave {prob * 100:.0f}% vs #1 {_q(ai_lbl, zh)})"
+                else f"AI probability {prob * 100:.0f}% · leads on base value + current situation"
             )
-            tone = "disagree"
+            tone = "agree"
         else:
             title = (
                 f"为什么{_q(self_lbl, zh)}排在{_q(ai_lbl, zh)}后面？"
@@ -1584,11 +2184,11 @@ class DecisionExplainer:
                 else f"Why {_q(self_lbl, zh)} ranks below {_q(ai_lbl, zh)}?"
             )
             verdict = (
-                f"AI 给出 {prob * 100:.0f}% · 规则视角下与 #1{_q(ai_lbl, zh)} 的主要差距如下"
+                f"AI 给出 {prob * 100:.0f}% · 相对 #1{_q(ai_lbl, zh)} 的主要差距拆解如下"
                 if zh
                 else f"AI probability {prob * 100:.0f}% · key differences vs #1 {_q(ai_lbl, zh)}"
             )
-            tone = "neutral" if rule_agrees else "disagree"
+            tone = "neutral"
 
         # 2. Premise paragraph (underlying assumption + concrete state of THIS run)
         premise = self._defect_detail_premise(obs, ev, pack, lang)
@@ -1596,12 +2196,12 @@ class DecisionExplainer:
         # 3. Exact per-term comparison factors
         if ref_ev is not None and ref_lbl:
             compare_label = (
-                f"相对 #{ref_rank}{_q(ref_lbl, zh)} 的关键拉分拆解"
+                f"基础分 + 情境加减分拆解（对比 #{ref_rank}{_q(ref_lbl, zh)}）"
                 if zh
-                else f"Key drivers vs #{ref_rank} {_q(ref_lbl, zh)}"
+                else f"Base + situational drivers vs #{ref_rank} {_q(ref_lbl, zh)}"
             )
         else:
-            compare_label = "本项关键评分拆解" if zh else "Key rule drivers"
+            compare_label = "基础分 + 情境加减分拆解" if zh else "Base + situational drivers"
         factors = self._defect_detail_factors(obs, ev, ref_ev, pack, lang)
 
         # 4. Grounded "When can you override AI?" guidance
@@ -1841,7 +2441,7 @@ class DecisionExplainer:
 
         if not top_items:
             return [{
-                "label": ("两项规则评分非常接近，属于可按个人手感决定的局面" if zh else "Rule scores are nearly tied; player preference"),
+                "label": ("两项综合评分非常接近，属于可按个人手感决定的局面" if zh else "Options are nearly tied; player preference"),
                 "impact": 0.25,
                 "strength": ("接近" if zh else "Close"),
                 "positive": True,
@@ -1893,24 +2493,34 @@ class DecisionExplainer:
                     else f"血量 {hp_pct}% 足够打精英，却放弃了立刻吃精英"
                 ) if zh else ("Too low HP for immediate Elite" if cand.get("point_type") == "Elite" else "Gives up immediate Elite while healthy")
             if tname == "route_elites":
-                ne, rne = int(rt.get("n_elite", 0)), int(ref_rt.get("n_elite", 0))
+                pe, _ = _path_counts(cand)
+                rpe, _ = _path_counts(ref_cand)
+                if pe is not None and rpe is not None:
+                    return (
+                        f"本线最多可打 {pe} 个精英（对比线最多 {rpe} 个），遗物发育更多"
+                        if pos
+                        else f"本线最多仅 {pe} 个精英（少于对比线的 {rpe} 个）"
+                    ) if zh else (f"Up to {pe} elites on path vs {rpe}" if pos else f"Fewer elites on path ({pe} vs {rpe})")
                 return (
-                    f"后续可达 {ne} 个精英（对比线 {rne} 个），遗物发育更多"
-                    if pos
-                    else f"后续仅 {ne} 个精英（少于对比线的 {rne} 个）"
-                ) if zh else (f"{ne} elites ahead vs {rne}" if pos else f"Fewer elites ahead ({ne} vs {rne})")
+                    "此分支精英机会更多，遗物发育更快" if pos else "此分支精英机会更少"
+                ) if zh else ("More elite opportunities ahead" if pos else "Fewer elite opportunities ahead")
             if tname == "rest_distance":
                 rd, rrd = int(rt.get("rest_dist", -1)), int(ref_rt.get("rest_dist", -1))
                 return (
                     f"离火堆更近（{rd} 步可达），低血稳血更快" if pos else f"离火堆更远（{rd} 步 vs {rrd} 步）"
                 ) if zh else (f"Closer to Rest ({rd} steps)" if pos else f"Further from Rest ({rd} vs {rrd})")
             if tname == "route_rests":
-                nr, rnr = int(rt.get("n_rest", 0)), int(ref_rt.get("n_rest", 0))
+                _, pr = _path_counts(cand)
+                _, rpr = _path_counts(ref_cand)
+                if pr is not None and rpr is not None:
+                    return (
+                        f"本线最多可达 {pr} 个火堆（对比线 {rpr} 个），容错与升级更多"
+                        if pos
+                        else f"本线火堆更少（最多 {pr} vs {rpr} 个）"
+                    ) if zh else (f"Up to {pr} Rest sites vs {rpr}" if pos else f"Fewer Rest sites ({pr} vs {rpr})")
                 return (
-                    f"后续可达 {nr} 个火堆（对比线 {rnr} 个），容错与升级更多"
-                    if pos
-                    else f"后续火堆更少（{nr} vs {rnr} 个）"
-                ) if zh else (f"More Rest sites ahead ({nr} vs {rnr})" if pos else f"Fewer Rest sites ({nr} vs {rnr})")
+                    "此分支火堆更多，容错与升级余地更大" if pos else "此分支火堆更少"
+                ) if zh else ("More Rest sites ahead" if pos else "Fewer Rest sites ahead")
             if tname == "funded_shop":
                 sd = int(rt.get("shop_dist", -1))
                 return (
@@ -1918,8 +2528,8 @@ class DecisionExplainer:
                 ) if zh else (f"Better shop timing with {gold}g (dist {sd})" if pos else f"Worse shop timing with {gold}g")
             if tname == "early_fight":
                 return (
-                    "避开第1幕前5层高战损小怪战" if pos else "第1幕前5层打普通怪战损高、规则扣分"
-                ) if zh else ("Avoids early Act 1 combat drain" if pos else "Early Act 1 combat penalty")
+                    "避开第1幕前5层高战损小怪战" if pos else "第1幕前5层打普通怪战损偏高"
+                ) if zh else ("Avoids early Act 1 combat drain" if pos else "Early Act 1 combat drain")
             if tname == "unknown_room":
                 return (
                     "避开高波动问号房，路线收益更稳定" if pos else "问号房波动大，不如高价值房稳定"
@@ -2194,7 +2804,7 @@ class DecisionExplainer:
             if pt in ("RestSite", "Monster", "Unknown"):
                 if is_ai_top:
                     return (
-                        "如果你手里有强力爆发药水或已成型核心 Combo，觉得稳吃精英不掉血，可以比规则更激进地冲精英线。"
+                        "如果你手里有强力爆发药水或已成型核心 Combo，觉得稳吃精英不掉血，可以更激进地冲精英线。"
                         if zh
                         else "If strong potions or a finished combo let you crush elites safely, you can route more aggressively."
                     )
@@ -2211,7 +2821,7 @@ class DecisionExplainer:
 
         if sub == "shop_relic":
             return (
-                "商店最考验多步全局规划——如果你后面几层马上还要进店、或正为特定关键遗物攒钱，规则未必算全多步攒钱收益，可以按自己节奏花钱或留钱。"
+                "商店最考验多步全局规划——如果你后面几层马上还要进店、或正为特定关键遗物攒钱，可以按自己节奏花钱或留钱。"
                 if zh
                 else "Shops involve multi-floor gold planning; override if you're saving for an upcoming shop/event or chasing a specific synergy."
             )
@@ -2272,18 +2882,19 @@ class DecisionExplainer:
             factors: list[dict[str, Any]] = []
             if domain == "map":
                 rt = cand.get("route") or {}
-                ne, nr = int(rt.get("n_elite", 0)), int(rt.get("n_rest", 0))
+                pe, pr = _path_counts(cand)
                 rd, sd = int(rt.get("rest_dist", -1)), int(rt.get("shop_dist", -1))
+                if pe is not None:
+                    parts.append(f"最多打{pe}精英/{pr}火堆" if zh else f"Max {pe} elites / {pr} rests")
+                    factors.append({"label": (f"本线最多可打 {pe} 个精英、{pr} 个火堆" if zh else f"Up to {pe} elites & {pr} rests on path"), "impact": min(1.0, max(0.25, (pe + pr) / 6.0)), "strength": (f"{pe}精/{pr}火" if zh else f"{pe}E/{pr}R"), "positive": True})
+                    short = f"最多{pe}精英" if (zh and pe > 0) else (f"{pe}E/{pr}R" if not zh else "")
                 if rt:
-                    parts.append(f"可达{ne}精英/{nr}火堆" if zh else f"{ne} elites / {nr} rests")
-                    factors.append({"label": (f"后续可达 {ne} 个精英、{nr} 个火堆" if zh else f"{ne} elites & {nr} rests ahead"), "impact": min(1.0, max(0.25, (ne + nr) / 6.0)), "strength": (f"{ne}精/{nr}火" if zh else f"{ne}E/{nr}R"), "positive": True})
                     if rd >= 0 and hp_pct < 65:
                         parts.append(f"{rd}步到火堆" if zh else f"Rest in {rd}")
                         factors.append({"label": (f"血量 {hp_pct}% 偏低，{rd} 步可达火堆" if zh else f"Low HP ({hp_pct}%), Rest in {rd}"), "impact": 0.6, "strength": (f"{rd}步" if zh else f"{rd} steps"), "positive": rd <= 2})
-                    if sd in (0, 1, 2) and gold >= 150:
+                    if sd in (0, 1, 2) and gold >= 180:
                         parts.append(f"{gold}金·{sd}步商店" if zh else f"{gold}g · Shop in {sd}")
                         factors.append({"label": (f"手握 {gold} 金，{sd} 步内有商店" if zh else f"{gold}g, Shop in {sd}"), "impact": 0.55, "strength": (f"{gold}金" if zh else f"{gold}g"), "positive": True})
-                    short = f"{ne}精英/{nr}火堆" if zh else f"{ne}E/{nr}R"
             elif domain == "card_reward":
                 if cand.get("kind") == "pick":
                     if int(cand.get("upgrade_level", 0)) > 0:
