@@ -118,6 +118,8 @@ public sealed class Hud
     private int _hoveredRow = -1;
     private int _pinnedRow = -1;
     private string _rowsSig = "";
+    private bool _resizeQueued;
+    private bool _detailResizeQueued;
 
     public bool Detailed { get; private set; }
 
@@ -160,7 +162,12 @@ public sealed class Hud
         Detailed = detailed;
         _layer = new CanvasLayer { Layer = 90, Name = "SpireAdvisorHud" };
         parent.AddChild(_layer);
-        _panel = new PanelContainer { Name = "Panel", MouseFilter = Control.MouseFilterEnum.Stop };
+        _panel = new PanelContainer
+        {
+            Name = "Panel",
+            MouseFilter = Control.MouseFilterEnum.Stop,
+            CustomMinimumSize = new Vector2(460 * scale, 0),
+        };
         StyleBoxFlat box = new StyleBoxFlat
         {
             BgColor = new Color(0.055f, 0.067f, 0.086f, 0.86f),
@@ -215,9 +222,11 @@ public sealed class Hud
         v.AddChild(_warningPanel);
         _warning = MakeLabel(_warningPanel, "", 13, Mid, bold: true);
         _warning.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _warning.CustomMinimumSize = new Vector2(420 * scale, 0);
 
         _status = MakeLabel(v, "", 14, Mid);
         _status.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _status.CustomMinimumSize = new Vector2(420 * scale, 0);
         _status.Visible = false;
 
         _actionBar = Row(v, 8);
@@ -257,12 +266,14 @@ public sealed class Hud
 
         _premiseLabel = MakeLabel(expV, "", 12, new Color(0.76f, 0.90f, 0.96f));
         _premiseLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _premiseLabel.CustomMinimumSize = new Vector2(420 * scale, 0);
         _premiseLabel.Visible = false;
 
         _explainRow = Row(expV, 6);
         _explainLabel = MakeLabel(_explainRow, "", 12, Good, bold: true);
         _explainLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         _explainLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _explainLabel.CustomMinimumSize = new Vector2(310 * scale, 0);
         _explainHint = MakeLabel(_explainRow, "", 11, Muted);
         _explainHint.Visible = false;
 
@@ -455,7 +466,32 @@ public sealed class Hud
 
     private void ResetSize()
     {
+        ApplyPanelFit();
+        if (!_resizeQueued)
+        {
+            _resizeQueued = true;
+            Callable.From(FitPanelDeferred).CallDeferred();
+        }
+    }
+
+    private void FitPanelDeferred()
+    {
+        _resizeQueued = false;
+        if (!GodotObject.IsInstanceValid(_panel))
+        {
+            return;
+        }
+        ApplyPanelFit();
+    }
+
+    private void ApplyPanelFit()
+    {
         _panel.ResetSize();
+        Vector2 minSz = _panel.GetCombinedMinimumSize();
+        if (minSz.Y > 0)
+        {
+            _panel.Size = new Vector2(Math.Max(_panel.Size.X, minSz.X), minSz.Y);
+        }
         Vector2 vp = _panel.GetViewportRect().Size;
         if (vp.X <= 0 || vp.Y <= 0)
         {
@@ -634,6 +670,7 @@ public sealed class Hud
         r.InfoBtn.MouseExited += () => OnRowHoverExit(idx);
         r.Reason = MakeLabel(rv, "", 12, new Color(0.76f, 0.84f, 0.90f));
         r.Reason.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        r.Reason.CustomMinimumSize = new Vector2(420 * _scale, 0);
         r.Reason.Visible = false;
         r.Root.Visible = false;
         return r;
@@ -834,12 +871,36 @@ public sealed class Hud
 
         _detailCard.Visible = true;
         PositionDetailCard(active);
+        if (!_detailResizeQueued)
+        {
+            _detailResizeQueued = true;
+            Callable.From(FitDetailDeferred).CallDeferred();
+        }
         RefreshRowHighlights();
+    }
+
+    private void FitDetailDeferred()
+    {
+        _detailResizeQueued = false;
+        if (!GodotObject.IsInstanceValid(_detailCard) || !_detailCard.Visible)
+        {
+            return;
+        }
+        int active = _pinnedRow >= 0 ? _pinnedRow : _hoveredRow;
+        if (active >= 0)
+        {
+            PositionDetailCard(active);
+        }
     }
 
     private void PositionDetailCard(int rowIndex)
     {
         _detailCard.ResetSize();
+        Vector2 minSz = _detailCard.GetCombinedMinimumSize();
+        if (minSz.Y > 0)
+        {
+            _detailCard.Size = new Vector2(Math.Max(_detailCard.Size.X, minSz.X), minSz.Y);
+        }
         Vector2 vp = _panel.GetViewportRect().Size;
         if (vp.X <= 0 || vp.Y <= 0)
         {
