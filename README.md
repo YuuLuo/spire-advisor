@@ -55,6 +55,8 @@
 ## Features / 核心功能
 
 - **Real-Time AI HUD (`F8` / `F7`)**: Ranked Top-8 legal actions (plus End Turn / Potions), run win probability `P(Win)`, value `V`, combat post-fight HP prediction, remaining floors estimate, and millisecond inference latency. Left-drag to move (position saved automatically).
+- **Live Action Telemetry (`F5`: `why` → `why+` → `why:off`, ON by default for non-combat decisions)**: Asynchronous zero-`infer`-latency model-attribution telemetry directly beneath the `#1` recommended row — and automatically beneath `#2` / `#3` whenever a runner-up holds at least `20%` (`1/5`) probability (non-combat ON & combat OFF by default via `explain_in_combat: false`, automatically paused during `F10` Auto-Play). Runs a single batched `torch.inference_mode()` full-network counterfactual forward pass (across all pre-Transformer domain modules, Self-Attention layers, action head, and Critic heads) to report pure weight-derived entity drivers (owned cards, relics, potions, orbs, combat powers, enemy intents, act boss) with zero human-authored coaching prose, plus bare-context standalone score margin (`base_gap_logit`), clearly grouped `+` / `-` support headers, and deterministic post-choice `P(win)` / `V` / `floors` / `CVaR20` shifts in `why+` (`explain_detailed: true`).
+- **Full 16-Language Localization (`language: "auto"`)**: Native localization across all 16 official Slay the Spire 2 / SpireNet languages (`eng`, `zhs`, `zht`, `kor`, `jpn`, `deu`, `fra`, `spa`/`esp`, `ptb`, `rus`, `pol`, `ita`, `tur`, `tha`, `ind`, `ara`) for HUD metrics, top-bar win rate, on-screen badges, action labels, and `F5` telemetry, with automatic CJK/Cyrillic/Thai/Arabic font substitution and live in-game language switching.
 - **In-Game Settings Menu (`F11` or HUD `⚙` button)**: Adjust all 12 timing/delay settings (combat card, end turn, card select, map travel, macro choices, shop open wait, auto-proceed, game-over pause, menu auto-start, scan interval, hover-tooltip auto-clear, anti-double-click guard) with sliders + `-`/`+` step buttons, 4 speed presets, quick toggles, live real-time application, automatic persistence, and one-click Reset Defaults.
 - **On-Screen Top-K UI Highlights (`F6`)**: Pulsing gold frame + percentage badge on the #1 recommended card, map node, potion, shop slot, event option, rest option, reward, or card selection (with red target marker on the targeted enemy), plus #2/#3 blue badges. Purely mouse-transparent.
 - **Single-Step Assist (`F9`, OFF by default)**: Enable via the in-game Settings menu (`F11`) or `"assist_click_enabled": true` in config to execute the #1 recommended action one click at a time.
@@ -157,6 +159,7 @@ server\start_server.ps1 -Weights online            # use online weights instead 
 
 | Key | Action (EN) | 作用（中文） |
 |---|---|---|
+| **F5** | Cycle live model telemetry (`why` compact → `why+` detailed → `why:off`) | 切换实时模型归因数值（精简 `解析` → 详细 `解析:详` → `解析:关`） |
 | **F6** | Toggle on-screen Top-K highlights (default ON) | 开 / 关游戏画面 Top-K 高亮框（默认开） |
 | **F7** | Toggle details (Δlogit, entropy, legal count, step, encode ms) | 展开 / 收起详情 |
 | **F8** | Show / hide HUD overlay | 显示 / 隐藏 HUD 面板 |
@@ -180,12 +183,13 @@ Most timing & behavior settings can be adjusted live in-game via **`F11`** (or t
 | `models_dir` | `""` (auto) | Custom directory for `.pt` checkpoints (empty = `%LOCALAPPDATA%\SpireAdvisor\models`) |
 | `selected_model` | `"auto"` | `"auto"` (auto-match by character) or a manually pinned `.pt` filename (changeable live in `F11` Settings) |
 | `server_device` / `server_python` | `"auto"` / `""` | Device (`auto`/`cuda`/`mps`/`cpu`) & optional explicit `python.exe`/`python3` override for managed server |
-| `language` | `"auto"` | `"auto"` (follow game language), `"zh"`, or `"en"` |
+| `language` | `"auto"` | `"auto"` (follow game language live) or any STS2 language code (`eng`, `zhs`, `zht`, `kor`, `jpn`, `deu`, `fra`, `spa`, `ptb`, `rus`, `pol`, `ita`, `tur`, `tha`, `ind`, `ara`) |
 | `scan_interval_ms` | `100` | Decision-point scan interval in ms |
 | `top_n` / `top_p` / `show_combat_extra_rows` | `8` / `1.0` / `true` | Max ranked actions, cumulative probability cutoff (always keeps #1), and combat End-Turn/Potion extra rows |
 | `custom_speed_presets` | `[]` | User-saved named timing templates (all 12 delay/scan values; managed in `F11` Settings) |
 | `hud_scale` / `hud_x` / `hud_y` / `start_visible` / `start_detailed` / `hud_collapsed` | `1.0` / `-1` / `132` / `true` / `false` / `false` | HUD scale (`0.65–1.80`), position, and initial / collapsed mini-pill state |
-| `highlight_key` / `detail_key` / `toggle_key` / `assist_key` / `autoplay_key` / `settings_key` | `F6` / `F7` / `F8` / `F9` / `F10` / `F11` | Hotkeys (Godot `Key` names) |
+| `explain_key` / `highlight_key` / `detail_key` / `toggle_key` / `assist_key` / `autoplay_key` / `settings_key` | `F5` / `F6` / `F7` / `F8` / `F9` / `F10` / `F11` | Hotkeys (Godot `Key` names) |
+| `explain_enabled` / `explain_detailed` / `explain_in_combat` | `true` / `false` / `false` | Live action telemetry (`F5` cycles compact / detailed / off) & opt-in combat telemetry (`F11` Settings) |
 | `highlight_enabled` / `highlight_top_k` | `true` / `3` | On-screen UI highlight toggle & count |
 | `assist_click_enabled` | `false` | Opt-in gate for `F9` single-step assist click |
 | `autoplay_enabled` | `false` | Start with auto-play enabled (`F10` toggles live) |

@@ -60,6 +60,7 @@ $requiredDistFiles = @(
     'runner\modelib_client.py',
     'runner\launch.ps1',
     'runner\launch.sh',
+    'runner\explain.py',
     'runner\infer.py',
     'runner\ux_guard.py',
     'runner\mirror_probe.py',

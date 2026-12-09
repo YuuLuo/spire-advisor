@@ -155,11 +155,11 @@ public static class Entry
             string version = ReleaseInfoManager.Instance?.ReleaseInfo?.Version ?? "unknown";
             Labels.Detect(Config.Language);
             FrameSource frames = new FrameSource(Path.Combine(ModDir, "vocab"), version);
-            Log.Info($"vocabulary 0x{frames.VocabHash:X8} catalog 0x{unchecked((uint)frames.CatalogHash):X8} for game {version}; language {(Labels.Chinese ? "zh" : "en")}; moddedModels={frames.ModdedModelCount}");
+            Log.Info($"vocabulary 0x{frames.VocabHash:X8} catalog 0x{unchecked((uint)frames.CatalogHash):X8} for game {version}; language {Labels.LangCode}; moddedModels={frames.ModdedModelCount}");
             tree ??= (SceneTree)Engine.GetMainLoop();
             string lang = LocManager.Instance?.Language ?? "";
-            TryLoadFonts(game, lang);
-            Log.Info($"fonts: game language {lang}, hud body {Ui.Hud.BodyFont?.ResourcePath ?? "-"}, bold {Ui.Hud.BoldFont?.ResourcePath ?? "-"}");
+            RefreshFonts(game);
+            Log.Info($"fonts: game language {lang}, ui language {Labels.LangCode}, hud body {Ui.Hud.BodyFont?.ResourcePath ?? "-"}, bold {Ui.Hud.BoldFont?.ResourcePath ?? "-"}");
             Loop = new AdvisorLoop(Config, configPath, frames, tree.Root, Server);
             Loop.Assist = Assist.Apply;
             tree.Root.TreeExiting += Shutdown;
@@ -173,41 +173,31 @@ public static class Entry
         }
     }
 
-    public static void EnsureFontsForCurrentLanguage()
-    {
-        try
-        {
-            NGame? game = NGame.Instance;
-            if (game == null)
-            {
-                return;
-            }
-            string lang = LocManager.Instance?.Language ?? "";
-            TryLoadFonts(game, lang);
-        }
-        catch (Exception fe)
-        {
-            Log.Warn("font refresh failed: " + fe.Message);
-        }
-    }
+    public static void EnsureFontsForCurrentLanguage() => RefreshFonts(null);
 
-    private static void TryLoadFonts(NGame game, string lang)
+    public static void RefreshFonts(NGame? game = null)
     {
         try
         {
-            if (Labels.Chinese || FontManager.NeedsFontSubstitution(lang))
+            game ??= NGame.Instance;
+            string gameLang = LocManager.Instance?.Language ?? "";
+            string uiLang = Labels.FontLangCode;
+            string? set = FontManager.NeedsFontSubstitution(uiLang) ? uiLang
+                : FontManager.NeedsFontSubstitution(gameLang) ? gameLang
+                : Labels.Chinese ? "zhs"
+                : null;
+            if (!string.IsNullOrEmpty(set))
             {
-                string set = Labels.Chinese
-                    ? (lang.StartsWith("zh", StringComparison.OrdinalIgnoreCase) && FontManager.NeedsFontSubstitution(lang) ? lang : "zhs")
-                    : lang;
-                Ui.Hud.BodyFont = set == "zhs" ? ResourceLoader.Load<Font>("res://themes/fonts/zhs/source_han_serif_sc_medium_shared.tres") : FontManager.GetSubstituteFont(set, FontType.Regular);
-                Ui.Hud.BoldFont = FontManager.GetSubstituteFont(set, FontType.Bold);
+                Ui.Hud.BodyFont = set == "zhs"
+                    ? ResourceLoader.Load<Font>("res://themes/fonts/zhs/source_han_serif_sc_medium_shared.tres")
+                    : FontManager.GetSubstituteFont(set!, FontType.Regular);
+                Ui.Hud.BoldFont = FontManager.GetSubstituteFont(set!, FontType.Bold);
             }
-            else
+            else if (game != null)
             {
                 Label? sample = Game.Assist.FindAll<Label>(game).Find(l => l.GetThemeFont("font")?.ResourcePath is { Length: > 0 });
                 Ui.Hud.BodyFont = sample?.GetThemeFont("font");
-                Ui.Hud.BoldFont = null;
+                Ui.Hud.BoldFont = Ui.Hud.BodyFont;
             }
         }
         catch (Exception fe)

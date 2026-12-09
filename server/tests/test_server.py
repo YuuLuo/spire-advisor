@@ -3896,5 +3896,279 @@ class TestDreadVsStandardModelSelection(unittest.TestCase):
                 server.server_close()
 
 
+class TestLiveActionExplain(unittest.TestCase):
+    def test_patch_frame_inplace_hash_integrity_with_calc6_trailers(self) -> None:
+        from explain import patch_frame_inplace
+
+        vocab = Vocab.load(_REPO_DIR / "vocab" / "vocab.json")
+        catalog = Catalog.load(_REPO_DIR / "vocab" / "catalog.json", vocab)
+        raw = _pack_obs_frame(
+            vocab_hash=vocab.hash,
+            catalog_hash=catalog.hash,
+            seats=[(0, vocab["character"].index["SILENT"], 10)],
+            cards=[
+                (int(S.Zone.HAND), 0, 1, vocab["card"].index["BLADE_DANCE"], 0),
+                (int(S.Zone.HAND), 1, 1, vocab["card"].index["DEFEND_SILENT"], 0),
+            ],
+            relics=[(int(S.ItemZone.OWNED), 0, vocab["relic"].index["SHURIKEN"], 0)],
+            powers=[(0, vocab["power"].index["ACCURACY_POWER"], 4)],
+            include_forecast=True,
+            include_calc=True,
+            include_struct_ref=True,
+            include_public_v2=True,
+            include_calc5=True,
+            include_calc6=True,
+        )
+        frame = parse_frame(raw, verify_hashes=True)
+        r_edit = frame.tables[int(S.Table.RELICS)].copy()
+        r_edit[0, int(S.RelicCol.RELIC_ID)] = 0
+        patched = patch_frame_inplace(
+            frame,
+            gvals_patch={int(S.G.TOTAL_FLOOR): 9},
+            v1_edits={int(S.Table.RELICS): r_edit},
+        )
+        # Re-parse with strict FNV-1a verification across all tables & trailers
+        reparsed = parse_frame(bytes(patched.payload), verify_hashes=True)
+        self.assertEqual(int(reparsed.gvals[int(S.G.TOTAL_FLOOR)]), 9)
+        self.assertEqual(int(reparsed.tables[int(S.Table.RELICS)][0, int(S.RelicCol.RELIC_ID)]), 0)
+        self.assertEqual(int(reparsed.header[int(S.H.N_TABLES)]), int(frame.header[int(S.H.N_TABLES)]))
+
+    def test_explain_zero_tracker_pollution_and_duplicate_card_dedup(self) -> None:
+        vocab = Vocab.load(_REPO_DIR / "vocab" / "vocab.json")
+        catalog = Catalog.load(_REPO_DIR / "vocab" / "catalog.json", vocab)
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "SILENT-S59-v100-ema.pt"
+            _save_synthetic_ckpt(
+                ckpt,
+                version=100,
+                forecast=True,
+                calc=True,
+                route_summary=True,
+                known_draw_positions=True,
+                structured_obs=True,
+                public_inputs_v2=True,
+                character="SILENT",
+                vocab=vocab,
+                catalog=catalog,
+            )
+            eng_a = AdvisorEngine(ckpt, device="cpu", weights="ema", rules_mode="mask")
+            eng_b = AdvisorEngine(ckpt, device="cpu", weights="ema", rules_mode="mask")
+
+            strike_id = vocab["card"].index["STRIKE_SILENT"]
+            defend_id = vocab["card"].index["DEFEND_SILENT"]
+            shuriken_id = vocab["relic"].index["SHURIKEN"]
+
+            # Two identical Strikes (rows 0, 1) + Defend (row 2) + EndTurn (row 3)
+            f_step0 = _pack_obs_frame(
+                vocab_hash=vocab.hash,
+                catalog_hash=catalog.hash,
+                step_id=0,
+                map_nodes=2,
+                seats=[(0, vocab["character"].index["SILENT"], 8)],
+                cards=[
+                    (int(S.Zone.HAND), 0, 1, strike_id, 0),
+                    (int(S.Zone.HAND), 1, 1, strike_id, 0),
+                    (int(S.Zone.HAND), 2, 1, defend_id, 0),
+                ],
+                relics=[(int(S.ItemZone.OWNED), 0, shuriken_id, 0)],
+                powers=[(0, vocab["power"].index["STRENGTH_POWER"], 2)],
+                actions=[
+                    (int(S.Verb.PLAY_CARD), 0, int(S.Table.CARDS)),
+                    (int(S.Verb.PLAY_CARD), 1, int(S.Table.CARDS)),
+                    (int(S.Verb.PLAY_CARD), 2, int(S.Table.CARDS)),
+                    (int(S.Verb.END_TURN), 0, -1),
+                ],
+                include_forecast=True,
+                include_calc=True,
+                include_struct_ref=True,
+                include_public_v2=True,
+            )
+            f_step1 = _pack_obs_frame(
+                vocab_hash=vocab.hash,
+                catalog_hash=catalog.hash,
+                step_id=1,
+                map_nodes=2,
+                seats=[(0, vocab["character"].index["SILENT"], 8)],
+                cards=[(int(S.Zone.HAND), 0, 1, defend_id, 0)],
+                relics=[(int(S.ItemZone.OWNED), 0, shuriken_id, 0)],
+                actions=[
+                    (int(S.Verb.PLAY_CARD), 0, int(S.Table.CARDS)),
+                    (int(S.Verb.END_TURN), 0, -1),
+                ],
+                include_forecast=True,
+                include_calc=True,
+                include_struct_ref=True,
+                include_public_v2=True,
+            )
+
+            r0_a = eng_a.infer(req_id=1, game="g1", frame_bytes=f_step0)
+            r0_b = eng_b.infer(req_id=1, game="g1", frame_bytes=f_step0)
+            self.assertEqual(r0_a["actions"], r0_b["actions"])
+
+            # Call explain multiple times on eng_b (both with frame_bytes and fallback pending_frame)
+            ex1 = eng_b.explain(req_id=1, game="g1", frame_bytes=f_step0, top_row=0, alt_row=-1)
+            ex2 = eng_b.explain(req_id=1, game="g1", frame_bytes=b"", top_row=0, alt_row=2)
+            self.assertTrue(ex1["ok"])
+            self.assertTrue(ex2["ok"])
+            self.assertEqual(ex1["engine"], "weight_attribution_v1")
+            # Duplicate Strike at row 1 must be skipped when top_row=0 and alt_row=-1
+            self.assertNotEqual(ex1["alt_row"], 1)
+            # Zero parameter requires_grad or .grad pollution after weight-attribution backward pass
+            for p in eng_b.model.net.parameters():
+                self.assertFalse(p.requires_grad)
+                self.assertIsNone(p.grad)
+
+            # Subsequent step_id=1 infer MUST match bit-identically (zero PublicHistory / CycleBan mutation)
+            r1_a = eng_a.infer(req_id=2, game="g1", frame_bytes=f_step1, prev_action=0)
+            r1_b = eng_b.infer(req_id=2, game="g1", frame_bytes=f_step1, prev_action=0)
+            self.assertEqual(r1_a["actions"], r1_b["actions"])
+            self.assertEqual(r1_a["pwin"], r1_b["pwin"])
+            self.assertEqual(r1_a["value"], r1_b["value"])
+
+    def test_explain_macro_outcome_and_tcp_protocol(self) -> None:
+        vocab = Vocab.load(_REPO_DIR / "vocab" / "vocab.json")
+        catalog = Catalog.load(_REPO_DIR / "vocab" / "catalog.json", vocab)
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "SILENT-S59-v101-ema.pt"
+            _save_synthetic_ckpt(ckpt, version=101, character="SILENT", vocab=vocab, catalog=catalog)
+            eng = AdvisorEngine(ckpt, device="cpu", weights="ema", rules_mode="mask")
+
+            adrenaline_id = vocab["card"].index["ADRENALINE"]
+            strike_id = vocab["card"].index["STRIKE_SILENT"]
+            skip_opt_id = vocab["card_reward_alt"].index["SKIP"]
+            f_cr = _pack_obs_frame(
+                vocab_hash=vocab.hash,
+                catalog_hash=catalog.hash,
+                kind=int(S.Kind.CARD_REWARD),
+                in_combat=False,
+                seats=[(0, vocab["character"].index["SILENT"], 0)],
+                cards=[
+                    (int(S.Zone.DECK), -1, 5, strike_id, 0),
+                    (int(S.Zone.OFFER), 0, 1, adrenaline_id, 0),
+                ],
+                options=[(int(S.OptionKind.CARD_REWARD_ALT), 0, skip_opt_id)],
+                actions=[
+                    (int(S.Verb.PICK_OFFER_CARD), 1, int(S.Table.CARDS)),
+                    (int(S.Verb.CHOOSE_OPTION), 0, int(S.Table.OPTIONS)),
+                ],
+            )
+
+            srv = AdvisorTCPServer(("127.0.0.1", 0), eng)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with AdvisorClient("127.0.0.1", port) as cli:
+                    hello = cli.hello()
+                    self.assertTrue(hello.get("supports_explain"))
+                    inf = cli.infer(10, "macro_g", f_cr)
+                    self.assertTrue(inf["ok"])
+                    exp = cli.explain(10, "macro_g", f_cr, top_row=0, alt_row=1, candidate_rows=[0, 1])
+                    self.assertTrue(exp["ok"])
+                    self.assertEqual(exp["op"], "explain")
+                    self.assertEqual(exp["engine"], "weight_attribution_v1")
+                    self.assertIsNotNone(exp["val_dist"])
+                    self.assertIn("cvar_low", exp["val_dist"])
+                    self.assertIn("cvar_high", exp["val_dist"])
+                    self.assertIsNotNone(exp["outcome"])
+                    self.assertIn("d_pwin", exp["outcome"])
+                    self.assertIn("d_cvar_low", exp["outcome"])
+                    self.assertIn("d_cvar_high", exp["outcome"])
+                    self.assertIn("d_floors", exp["outcome"])
+                    self.assertEqual(len(exp["candidates"]), 2)
+                    # Ensure strict JSON compliance (no NaN / Inf)
+                    encode_response(exp)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_spent_pickup_relics_and_unupgraded_starters_excluded_from_weight_factors(self) -> None:
+        vocab = Vocab.load(_REPO_DIR / "vocab" / "vocab.json")
+        catalog = Catalog.load(_REPO_DIR / "vocab" / "catalog.json", vocab)
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "SILENT-S59-v102-ema.pt"
+            _save_synthetic_ckpt(ckpt, version=102, character="SILENT", vocab=vocab, catalog=catalog)
+            eng = AdvisorEngine(ckpt, device="cpu", weights="ema", rules_mode="mask")
+
+            raw = _pack_obs_frame(
+                vocab_hash=vocab.hash,
+                catalog_hash=catalog.hash,
+                kind=int(S.Kind.CARD_REWARD),
+                in_combat=False,
+                seats=[(0, vocab["character"].index["SILENT"], 0)],
+                cards=[
+                    (int(S.Zone.DECK), -1, 4, vocab["card"].index["STRIKE_SILENT"], 0),
+                    (int(S.Zone.DECK), -1, 5, vocab["card"].index["DEFEND_SILENT"], 0),
+                    (int(S.Zone.DECK), -1, 1, vocab["card"].index["NEUTRALIZE"], 0),
+                    (int(S.Zone.DECK), -1, 1, vocab["card"].index["SURVIVOR"], 0),
+                    (int(S.Zone.DECK), -1, 1, vocab["card"].index["CLUMSY"], 0),
+                    (int(S.Zone.DECK), -1, 1, vocab["card"].index["SHAME"], 0),
+                    (int(S.Zone.DECK), -1, 2, vocab["card"].index["ACCURACY"], 1),
+                    (int(S.Zone.OFFER), 0, 1, vocab["card"].index["BLADE_DANCE"], 0),
+                    (int(S.Zone.OFFER), 1, 1, vocab["card"].index["BOUNCING_FLASK"], 0),
+                ],
+                relics=[
+                    (int(S.ItemZone.OWNED), 0, vocab["relic"].index["RING_OF_THE_SNAKE"], 0),
+                    (int(S.ItemZone.OWNED), 0, vocab["relic"].index["BURNING_BLOOD"], 0),
+                    (int(S.ItemZone.OWNED), 0, vocab["relic"].index["PANDORAS_BOX"], 0),
+                    (int(S.ItemZone.OWNED), 0, vocab["relic"].index["ASTROLABE"], 0),
+                    (int(S.ItemZone.OWNED), 0, vocab["relic"].index["SHURIKEN"], 0),
+                ],
+                options=[(int(S.OptionKind.CARD_REWARD_ALT), 0, vocab["card_reward_alt"].index["SKIP"])],
+                actions=[
+                    (int(S.Verb.PICK_OFFER_CARD), 7, int(S.Table.CARDS)),
+                    (int(S.Verb.PICK_OFFER_CARD), 8, int(S.Table.CARDS)),
+                    (int(S.Verb.CHOOSE_OPTION), 0, int(S.Table.OPTIONS)),
+                ],
+            )
+            exp = eng.explain(req_id=1, game="rel_filter", frame_bytes=raw, top_row=0, alt_row=1)
+            self.assertTrue(exp["ok"])
+            for cand in exp["candidates"]:
+                keys = {str(f.get("key")) for f in cand["factors"]}
+                self.assertTrue(keys.isdisjoint({"PANDORAS_BOX", "ASTROLABE", "RING_OF_THE_SNAKE", "BURNING_BLOOD"}))
+                self.assertTrue(keys.isdisjoint({"STRIKE_SILENT", "DEFEND_SILENT", "NEUTRALIZE", "SURVIVOR", "CLUMSY", "SHAME"}))
+
+    def test_close_probability_auto_selects_multiple_candidates_vs_dominant_single(self) -> None:
+        vocab = Vocab.load(_REPO_DIR / "vocab" / "vocab.json")
+        catalog = Catalog.load(_REPO_DIR / "vocab" / "catalog.json", vocab)
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "FOOL-S44-v103-ema.pt"
+            _save_synthetic_ckpt(ckpt, version=103, character="FOOL", vocab=vocab, catalog=catalog)
+            eng = AdvisorEngine(ckpt, device="cpu", weights="ema", rules_mode="mask")
+
+            raw = _pack_obs_frame(
+                vocab_hash=vocab.hash,
+                catalog_hash=catalog.hash,
+                kind=int(S.Kind.CARD_REWARD),
+                in_combat=False,
+                seats=[(0, vocab["character"].index["FOOL"], 0)],
+                cards=[
+                    (int(S.Zone.DECK), -1, 4, vocab["card"].index["STRIKE_FOOL"], 0),
+                    (int(S.Zone.OFFER), 0, 1, vocab["card"].index["RHYTHM_STRIKE"], 0),
+                    (int(S.Zone.OFFER), 1, 1, vocab["card"].index["MELODIC_SHOT"], 0),
+                    (int(S.Zone.OFFER), 2, 1, vocab["card"].index["CODA"], 0),
+                ],
+                actions=[
+                    (int(S.Verb.PICK_OFFER_CARD), 1, int(S.Table.CARDS)),
+                    (int(S.Verb.PICK_OFFER_CARD), 2, int(S.Table.CARDS)),
+                    (int(S.Verb.PICK_OFFER_CARD), 3, int(S.Table.CARDS)),
+                ],
+            )
+            # Small-init synthetic weights produce near-uniform ~33% probabilities across 3 offers -> 3 candidates!
+            with torch.no_grad():
+                for p in eng.model.net.act_score.parameters():
+                    p.mul_(0.01)
+            exp_close = eng.explain(req_id=1, game="close_g", frame_bytes=raw)
+            self.assertGreaterEqual(len(exp_close["candidates"]), 2)
+            self.assertLessEqual(len(exp_close["candidates"]), 3)
+            ranks = [c["rank"] for c in exp_close["candidates"]]
+            self.assertEqual(ranks, list(range(1, len(ranks) + 1)))
+
+            # Now force action 0 to dominate (>99% probability) via explicit candidate_rows=[0] or huge logit gap
+            exp_single = eng.explain(req_id=2, game="close_g", frame_bytes=raw, candidate_rows=[0])
+            self.assertEqual(len(exp_single["candidates"]), 1)
+            self.assertEqual(exp_single["candidates"][0]["row"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

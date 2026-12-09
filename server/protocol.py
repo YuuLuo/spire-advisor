@@ -151,6 +151,29 @@ class AdvisorClient:
             hdr["game_mode"] = game_mode
         return self.call(hdr, frame_bytes)
 
+    def explain(
+        self,
+        req_id: int,
+        game: str,
+        frame_bytes: bytes | bytearray | memoryview = b"",
+        *,
+        top_row: int = -1,
+        alt_row: int = -1,
+        candidate_rows: list[int] | None = None,
+        max_factors: int = 3,
+    ) -> dict[str, Any]:
+        hdr: dict[str, Any] = {
+            "op": "explain",
+            "id": req_id,
+            "game": game,
+            "top_row": top_row,
+            "alt_row": alt_row,
+            "max_factors": max_factors,
+        }
+        if candidate_rows is not None:
+            hdr["candidate_rows"] = [int(x) for x in candidate_rows]
+        return self.call(hdr, frame_bytes)
+
     def reset(self, game: str) -> dict[str, Any]:
         return self.call({"op": "reset", "game": game})
 

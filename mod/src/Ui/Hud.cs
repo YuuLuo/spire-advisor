@@ -50,6 +50,7 @@ public sealed class Hud : IDisposable
     /// <summary>The game's own fonts for the HUD (FontManager substitutes for zhs etc.); null = the project theme's default.</summary>
     public static Font? BodyFont, BoldFont;
 
+    public const int MaxExplainRows = 3;
     private const int MaxRows = 16;
     private const float BarWidth = 120f;
 
@@ -64,6 +65,7 @@ public sealed class Hud : IDisposable
     private readonly Label _title;
     private readonly Label _versionTag;
     private readonly Label _model;
+    private readonly Button _explainBtn;
     private readonly Button _detailBtn;
     private readonly Button _collapseBtn;
     private readonly Button _settingsBtn;
@@ -87,13 +89,19 @@ public sealed class Hud : IDisposable
     private readonly ScrollContainer _rowsScroll;
     private readonly VBoxContainer _rows;
     private readonly List<RowNodes> _rowNodes = new List<RowNodes>(MaxRows);
+    private readonly PanelContainer[] _explainPanels = new PanelContainer[MaxExplainRows];
+    private readonly Label[] _explainLabels = new Label[MaxExplainRows];
     private readonly Label _extraHeader;
     private readonly Label _footer;
     private readonly float _scale;
     private bool _dragging;
+    private bool _shrinkQueued;
     private Vector2 _dragOffset;
     private int _visibleRowCount;
     private double? _lastPwin;
+    private string _explainKey = "F5";
+    private bool _explainOn = true;
+    private bool _explainDetailed;
     private string _detailKey = "F7";
     private string _toggleKey = "F8";
     private string _settingsKey = "F11";
@@ -109,6 +117,9 @@ public sealed class Hud : IDisposable
 
     /// <summary>Called when the user clicks the HUD header's Settings button.</summary>
     public Action? OpenSettings;
+
+    /// <summary>Called when the user clicks the HUD header's Explain (Why/Why+) button.</summary>
+    public Action? ExplainToggled;
 
     /// <summary>Called when the user clicks the HUD header's Details button.</summary>
     public Action? DetailToggled;
@@ -189,6 +200,8 @@ public sealed class Hud : IDisposable
         Control headSpacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
         head.AddChild(headSpacer);
 
+        _explainBtn = MakeHeaderButton(head, "");
+        _explainBtn.Pressed += () => ExplainToggled?.Invoke();
         _detailBtn = MakeHeaderButton(head, "");
         _detailBtn.Pressed += () =>
         {
@@ -234,9 +247,11 @@ public sealed class Hud : IDisposable
         _expandedRoot.AddChild(_warningPanel);
         _warning = MakeLabel(_warningPanel, "", 13, Mid, bold: true);
         _warning.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _warning.CustomMinimumSize = new Vector2(476 * scale, 0);
 
         _status = MakeLabel(_expandedRoot, "", 14, Mid);
         _status.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _status.CustomMinimumSize = new Vector2(492 * scale, 0);
         _status.Visible = false;
 
         _actionBar = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
@@ -276,6 +291,30 @@ public sealed class Hud : IDisposable
         for (int i = 0; i < MaxRows; i++)
         {
             _rowNodes.Add(MakeRow(_rows));
+            if (i < MaxExplainRows)
+            {
+                bool isLead = i == 0;
+                PanelContainer ep = new PanelContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+                StyleBoxFlat exBox = new StyleBoxFlat
+                {
+                    BgColor = isLead ? new Color(0.11f, 0.10f, 0.07f, 0.78f) : new Color(0.085f, 0.088f, 0.095f, 0.70f),
+                    BorderColor = isLead ? new Color(Gold, 0.55f) : new Color(BarFill, 0.42f),
+                };
+                exBox.BorderWidthLeft = Math.Max(2, (int)((isLead ? 3 : 2) * scale));
+                exBox.SetCornerRadiusAll(Math.Max(3, (int)(5 * scale)));
+                exBox.ContentMarginLeft = 9 * scale;
+                exBox.ContentMarginRight = 8 * scale;
+                exBox.ContentMarginTop = (isLead ? 3 : 2) * scale;
+                exBox.ContentMarginBottom = (isLead ? 3 : 2) * scale;
+                ep.AddThemeStyleboxOverride("panel", exBox);
+                _rows.AddChild(ep);
+                Label el = MakeLabel(ep, "", 12, isLead ? Cream : new Color(0.86f, 0.85f, 0.80f));
+                el.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+                el.CustomMinimumSize = new Vector2(476 * scale, 0);
+                el.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+                _explainPanels[i] = ep;
+                _explainLabels[i] = el;
+            }
         }
 
         _extraHeader = MakeLabel(_expandedRoot, "", 12, Muted);
@@ -351,29 +390,83 @@ public sealed class Hud : IDisposable
         }
     }
 
-    public void SetKeysHint(string detail, string toggle, string settings = "F11")
+    public void SetKeysHint(string detail, string toggle, string settings = "F11", string? explain = null, bool explainOn = true, bool explainDetailed = false)
     {
         _detailKey = detail;
         _toggleKey = toggle;
         _settingsKey = settings;
+        if (!string.IsNullOrWhiteSpace(explain))
+        {
+            _explainKey = explain;
+        }
+        _explainOn = explainOn;
+        _explainDetailed = explainDetailed;
         RefreshLanguage();
     }
 
     public void RefreshLanguage()
     {
         bool zh = SpireAdvisor.Decisions.Labels.Chinese;
-        _detailBtn.Text = zh ? "详情" : "Details";
-        _detailBtn.TooltipText = zh ? $"切换详细数据 ({_detailKey})" : $"Toggle detailed metrics ({_detailKey})";
-        _collapseBtn.Text = zh ? "收起" : "Fold";
-        _collapseBtn.TooltipText = zh ? $"折叠为迷你悬浮条（按 {_toggleKey} 可完全隐藏）" : $"Collapse to mini pill (press {_toggleKey} to fully hide)";
+        bool ko = SpireAdvisor.Decisions.Labels.Korean;
+        _explainBtn.Text = _explainOn
+            ? (_explainDetailed
+                ? (ko ? "근거+" : zh ? "解析+" : "Why+")
+                : (ko ? "근거" : zh ? "解析" : "Why"))
+            : (ko ? "근거끔" : zh ? "解析关" : "Why");
+        _explainBtn.TooltipText = SpireAdvisor.Decisions.Labels.FormatKeysHint(_detailKey, _toggleKey, _explainKey, _explainOn, _explainDetailed);
+        _detailBtn.Text = ko ? "상세" : zh ? "详情" : "Details";
+        _detailBtn.TooltipText = ko ? $"상세 지표 전환 ({_detailKey})" : zh ? $"切换详细数据 ({_detailKey})" : $"Toggle detailed metrics ({_detailKey})";
+        _collapseBtn.Text = ko ? "접기" : zh ? "收起" : "Fold";
+        _collapseBtn.TooltipText = ko ? $"미니 바로 접기 ({_toggleKey}로 완전 숨김)" : zh ? $"折叠为迷你悬浮条（按 {_toggleKey} 可完全隐藏）" : $"Collapse to mini pill (press {_toggleKey} to fully hide)";
         _settingsBtn.Text = "⚙";
-        _settingsBtn.TooltipText = zh ? $"打开 SpireAdvisor 设置 ({_settingsKey})" : $"Open SpireAdvisor settings ({_settingsKey})";
-        _miniExpandBtn.Text = zh ? "展开" : "Show";
-        _miniExpandBtn.TooltipText = zh ? "展开 SpireAdvisor 面板" : "Expand SpireAdvisor overlay";
+        _settingsBtn.TooltipText = ko ? $"SpireAdvisor 설정 열기 ({_settingsKey})" : zh ? $"打开 SpireAdvisor 设置 ({_settingsKey})" : $"Open SpireAdvisor settings ({_settingsKey})";
+        _miniExpandBtn.Text = ko ? "펼치기" : zh ? "展开" : "Show";
+        _miniExpandBtn.TooltipText = ko ? "SpireAdvisor 패널 펼치기" : zh ? "展开 SpireAdvisor 面板" : "Expand SpireAdvisor overlay";
         _miniSettingsBtn.TooltipText = _settingsBtn.TooltipText;
+        UpdateExplainButtonVisual();
         UpdateDetailButtonVisual();
         UpdateMiniWinLabel();
         ResetSize();
+    }
+
+    public void ApplyFonts()
+    {
+        Font? body = BodyFont;
+        Font? bold = BoldFont ?? BodyFont;
+        if (body == null && bold == null)
+        {
+            return;
+        }
+        ApplyFontsNode(_panel, body, bold);
+        ResetSize();
+    }
+
+    private void ApplyFontsNode(Node n, Font? body, Font? bold)
+    {
+        if (n is Label lbl)
+        {
+            bool useBold = ReferenceEquals(lbl, _title) || ReferenceEquals(lbl, _win) || ReferenceEquals(lbl, _warning);
+            Font? f = useBold ? (bold ?? body) : body;
+            if (f != null)
+            {
+                lbl.AddThemeFontOverride("font", f);
+            }
+        }
+        else if (n is Button btn && body != null)
+        {
+            btn.AddThemeFontOverride("font", body);
+        }
+        int count = n.GetChildCount();
+        for (int i = 0; i < count; i++)
+        {
+            ApplyFontsNode(n.GetChild(i), body, bold);
+        }
+    }
+
+    private void UpdateExplainButtonVisual()
+    {
+        _explainBtn.AddThemeStyleboxOverride("normal", _explainOn ? _headerBtnActive : _headerBtnNormal);
+        _explainBtn.AddThemeColorOverride("font_color", _explainOn ? Cream : Muted);
     }
 
     private void UpdateDetailButtonVisual()
@@ -480,6 +573,26 @@ public sealed class Hud : IDisposable
 
     private void ResetSize()
     {
+        ApplyResetSize();
+        if (!_shrinkQueued)
+        {
+            _shrinkQueued = true;
+            Callable.From(DeferredResetSize).CallDeferred();
+        }
+    }
+
+    private void DeferredResetSize()
+    {
+        _shrinkQueued = false;
+        if (!GodotObject.IsInstanceValid(_panel))
+        {
+            return;
+        }
+        ApplyResetSize();
+    }
+
+    private void ApplyResetSize()
+    {
         Vector2 vp = GetViewportSize(_panel);
         ApplyPanelMinWidth(vp);
         if (!Collapsed)
@@ -498,6 +611,7 @@ public sealed class Hud : IDisposable
                 _rowsScroll.Visible = false;
             }
         }
+        _panel.Size = Vector2.Zero;
         _panel.ResetSize();
         Vector2 sz = _panel.Size;
         Vector2 p = _panel.Position;
@@ -698,15 +812,16 @@ public sealed class Hud : IDisposable
 
     public void SetMetrics(double? pwin, double? value, double? hp, double? floors, double? ms)
     {
-        bool zh = SpireAdvisor.Decisions.Labels.Chinese;
         _lastPwin = pwin;
-        _win.Text = pwin.HasValue ? (zh ? "胜率 " : "P(win) ") + (pwin.Value * 100).ToString("0.0") + "%" : (zh ? "胜率 —" : "P(win) —");
+        SpireAdvisor.Decisions.Labels.FormatMetrics(pwin, hp, floors, out string winText, out string hpText, out string floorsText);
+        _win.Text = winText;
         _win.AddThemeColorOverride("font_color", pwin.HasValue ? WinColor(pwin.Value) : Muted);
         _value.Text = value.HasValue ? "V " + value.Value.ToString("0.000") : "";
         _hp.Visible = hp.HasValue;
-        _hp.Text = hp.HasValue ? (zh ? "战后HP " : "HP after ") + (hp.Value * 100).ToString("0") + "%" : "";
-        _floors.Text = floors.HasValue ? (zh ? "剩余 " : "floors ") + floors.Value.ToString("0.0") + (zh ? " 层" : "") : "";
-        _latency.Text = ms.HasValue ? ms.Value.ToString("0") + " ms" : "";
+        _hp.Text = hpText;
+        _floors.Text = floorsText;
+        _latency.Visible = Detailed && ms.HasValue;
+        _latency.Text = (Detailed && ms.HasValue) ? ms.Value.ToString("0") + " ms" : "";
         UpdateMiniWinLabel();
     }
 
@@ -751,7 +866,32 @@ public sealed class Hud : IDisposable
         r.Pct.Text = row.Pending ? "…" : row.Banned ? "—" : (row.Prob * 100).ToString(row.Prob >= 0.995 ? "0" : row.Prob >= 0.1 ? "0.0" : "0.00") + "%";
         r.Pct.AddThemeColorOverride("font_color", row.Pending ? Muted : row.Best ? accent : Cream);
         r.Delta.Visible = Detailed;
-        r.Delta.Text = row.Pending ? "…" : row.Banned ? "ban" : "Δ" + row.DeltaLogit.ToString("0.00");
+        r.Delta.Text = row.Pending ? "…" : row.Banned ? "ban" : (row.DeltaLogit > 0 ? "+" : "") + row.DeltaLogit.ToString("0.00");
+    }
+
+    public void SetExplanation(string? text)
+    {
+        SetExplanations(string.IsNullOrEmpty(text) ? null : new[] { text });
+    }
+
+    public void SetExplanations(IReadOnlyList<string?>? rowTexts)
+    {
+        bool changed = false;
+        for (int i = 0; i < MaxExplainRows; i++)
+        {
+            string t = (rowTexts != null && i < rowTexts.Count) ? (rowTexts[i] ?? "") : "";
+            bool vis = t.Length > 0 && i < _rowNodes.Count && _rowNodes[i].Root.Visible;
+            if (_explainPanels[i].Visible != vis || _explainLabels[i].Text != t)
+            {
+                _explainPanels[i].Visible = vis;
+                _explainLabels[i].Text = t;
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            ResetSize();
+        }
     }
 
     public void ClearRows()
@@ -761,6 +901,11 @@ public sealed class Hud : IDisposable
             _rowNodes[i].Root.Visible = false;
         }
         _visibleRowCount = 0;
+        for (int i = 0; i < MaxExplainRows; i++)
+        {
+            _explainPanels[i].Visible = false;
+            _explainLabels[i].Text = "";
+        }
         _extraHeader.Visible = false;
         _footer.Visible = false;
         ResetSize();

@@ -36,6 +36,9 @@ public sealed class AdvisorClient : IDisposable
     private Request? _pending;
     private JsonObject? _reply;
     private long _replySerial;
+    private Request? _pendingExplain;
+    private JsonObject? _explainReply;
+    private long _explainReplySerial;
     private readonly Queue<Request> _controlQueue = new Queue<Request>();
     private readonly Queue<(long Serial, JsonObject Reply)> _controlReplies = new Queue<(long, JsonObject)>();
     private volatile JsonObject? _hello;
@@ -67,8 +70,31 @@ public sealed class AdvisorClient : IDisposable
         lock (_lock)
         {
             _pending = r;
+            _pendingExplain = null;
+            _explainReply = null;
         }
         try { _wake.Set(); } catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>Posts a low-priority background explain request (superseded by newer explain or infer requests).</summary>
+    public void PostExplain(Request r)
+    {
+        if (_stop) return;
+        lock (_lock)
+        {
+            _pendingExplain = r;
+        }
+        try { _wake.Set(); } catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>Cancels any unsent or unread explain reply (e.g. when explanations are toggled off).</summary>
+    public void CancelExplain()
+    {
+        lock (_lock)
+        {
+            _pendingExplain = null;
+            _explainReply = null;
+        }
     }
 
     /// <summary>Queues a control request (list_models / select_model) that is never superseded by inference frames.</summary>
@@ -115,6 +141,18 @@ public sealed class AdvisorClient : IDisposable
             JsonObject? r = _reply;
             serial = _replySerial;
             _reply = null;
+            return r;
+        }
+    }
+
+    /// <summary>The newest explain reply not taken yet, with the serial of its decision.</summary>
+    public JsonObject? TakeExplainReply(out long serial)
+    {
+        lock (_lock)
+        {
+            JsonObject? r = _explainReply;
+            serial = _explainReplySerial;
+            _explainReply = null;
             return r;
         }
     }
@@ -181,6 +219,8 @@ public sealed class AdvisorClient : IDisposable
                     {
                         _pending = null;
                         _reply = null;
+                        _pendingExplain = null;
+                        _explainReply = null;
                         _controlQueue.Clear();
                         _controlReplies.Clear();
                     }
@@ -196,6 +236,7 @@ public sealed class AdvisorClient : IDisposable
                     {
                         Request? r = null;
                         bool isControl = false;
+                        bool isExplain = false;
                         lock (_lock)
                         {
                             if (_controlQueue.Count > 0)
@@ -207,6 +248,12 @@ public sealed class AdvisorClient : IDisposable
                             {
                                 r = _pending;
                                 _pending = null;
+                            }
+                            else if (_pendingExplain != null)
+                            {
+                                r = _pendingExplain;
+                                _pendingExplain = null;
+                                isExplain = true;
                             }
                         }
                         if (r == null)
@@ -224,6 +271,11 @@ public sealed class AdvisorClient : IDisposable
                             if (isControl)
                             {
                                 _controlReplies.Enqueue((r.Serial, reply));
+                            }
+                            else if (isExplain)
+                            {
+                                _explainReply = reply;
+                                _explainReplySerial = r.Serial;
                             }
                             else
                             {
