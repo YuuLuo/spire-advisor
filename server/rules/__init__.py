@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import defect_policy
+from . import character_policies, defect_policy
 
 log = logging.getLogger("advisor_rules")
 _RULES_DIR = Path(__file__).resolve().parent
@@ -244,15 +244,16 @@ def load_character_pack(character: str | None) -> CharacterRulePack | None:
     ch = character.strip().upper()
     if ch in _PACK_CACHE:
         return _PACK_CACHE[ch]
-    if ch == "DEFECT":
-        p = _RULES_DIR / "defect_tiers.json"
+    policy = character_policies.POLICIES.get(ch)
+    if policy is not None:
+        p = _RULES_DIR / f"{ch.lower()}_tiers.json"
         if p.is_file():
             try:
                 tiers = json.loads(p.read_text(encoding="utf-8"))
-                pack = CharacterRulePack(character="DEFECT", policy=defect_policy, tiers=tiers)
+                pack = CharacterRulePack(character=ch, policy=policy, tiers=tiers)
                 _PACK_CACHE[ch] = pack
                 return pack
             except Exception as e:
-                log.warning("failed to load defect_tiers.json: %s", e)
+                log.warning("failed to load %s: %s", p.name, e)
     _PACK_CACHE[ch] = None
     return None

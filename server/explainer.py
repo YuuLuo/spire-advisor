@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from rules import CharacterRulePack, defect_policy, display_name, load_character_pack
+from rules import CharacterRulePack, character_policies, defect_policy, display_name, load_character_pack
 from spire.proto import Frame
 from spire.schema import (
     ActionCol as A,
@@ -848,7 +848,7 @@ class DecisionExplainer:
         decision = self.extractor.classify(frame, legal_rows)
 
         pack = load_character_pack(frame_char)
-        if decision is not None and pack is not None and pack.character == "DEFECT":
+        if decision is not None and pack is not None:
             obs = self.extractor.build_obs(frame, decision)
             return self._explain_defect(obs, actions, unbanned, rank_of_row, pack, lang)
 
@@ -875,31 +875,55 @@ class DecisionExplainer:
         act_idx = int(obs.get("act_index", 0))
         act_floor = int(obs.get("act_floor", 0))
 
-        frost_cnt = defect_policy.count_group(obs, defect_policy.FROST)
-        focus_cnt = defect_policy.count_group(obs, defect_policy.FOCUS)
-        tempo_cnt = defect_policy.count_group(obs, defect_policy.EARLY_TEMPO)
-        draw_cnt = defect_policy.count_group(obs, defect_policy.DRAW)
+        is_defect = pack.character == "DEFECT"
+        groups = getattr(pack.policy, "groups", None) or {}
+        early_line = getattr(pack.policy, "early_skip_line", 11)
+        tempo_grp = defect_policy.EARLY_TEMPO if is_defect else groups.get("EARLY_TEMPO", frozenset())
+        draw_grp = defect_policy.DRAW if is_defect else groups.get("DRAW", frozenset())
+        tempo_cnt = defect_policy.count_group(obs, tempo_grp)
+        draw_cnt = defect_policy.count_group(obs, draw_grp)
 
         if domain == "card_reward":
             early_cap = act_idx == 0 and act_floor >= 4
-            deck_line = 11 if early_cap else int(pack.tiers.get("card_reward", {}).get("thresholds", {}).get("deck_line", 18))
-            if zh:
-                deck_txt = f"牌厚 {deck_size}/{deck_line}(控厚)" if deck_size >= deck_line else f"牌厚 {deck_size}/{deck_line}"
-                if act_idx == 0:
+            deck_line = early_line if early_cap else int(pack.tiers.get("card_reward", {}).get("thresholds", {}).get("deck_line", 18))
+            if is_defect:
+                frost_cnt = defect_policy.count_group(obs, defect_policy.FROST)
+                focus_cnt = defect_policy.count_group(obs, defect_policy.FOCUS)
+                if zh:
+                    deck_txt = f"牌厚 {deck_size}/{deck_line}(控厚)" if deck_size >= deck_line else f"牌厚 {deck_size}/{deck_line}"
+                    if act_idx == 0:
+                        return (
+                            f"产冰 {_dots(frost_cnt, 4)} {frost_cnt}/4 · "
+                            f"集中 {_dots(focus_cnt, 3)} {focus_cnt}/3 · "
+                            f"前期输出 {_dots(tempo_cnt, 4)} {tempo_cnt}/4 · {deck_txt}"
+                        )
                     return (
                         f"产冰 {_dots(frost_cnt, 4)} {frost_cnt}/4 · "
                         f"集中 {_dots(focus_cnt, 3)} {focus_cnt}/3 · "
-                        f"前期输出 {_dots(tempo_cnt, 4)} {tempo_cnt}/4 · {deck_txt}"
+                        f"过牌 {draw_cnt}张 · {deck_txt}"
                     )
-                return (
-                    f"产冰 {_dots(frost_cnt, 4)} {frost_cnt}/4 · "
-                    f"集中 {_dots(focus_cnt, 3)} {focus_cnt}/3 · "
-                    f"过牌 {draw_cnt}张 · {deck_txt}"
-                )
-            deck_txt = f"Deck {deck_size}/{deck_line}"
+                deck_txt = f"Deck {deck_size}/{deck_line}"
+                if act_idx == 0:
+                    return f"Frost {_dots(frost_cnt, 4)} {frost_cnt}/4 · Focus {_dots(focus_cnt, 3)} {focus_cnt}/3 · Tempo {tempo_cnt}/4 · {deck_txt}"
+                return f"Frost {_dots(frost_cnt, 4)} {frost_cnt}/4 · Focus {_dots(focus_cnt, 3)} {focus_cnt}/3 · Draw {draw_cnt} · {deck_txt}"
+
+            meta = character_policies.CHARACTER_META.get(pack.character, {})
+            parts = []
+            for g_zh, g_en, g_key, g_tgt in meta.get("gauges", ()):
+                cnt = defect_policy.count_group(obs, groups.get(g_key, frozenset()))
+                lbl = g_zh if zh else g_en
+                parts.append(f"{lbl} {_dots(cnt, g_tgt)} {cnt}/{g_tgt}")
             if act_idx == 0:
-                return f"Frost {_dots(frost_cnt, 4)} {frost_cnt}/4 · Focus {_dots(focus_cnt, 3)} {focus_cnt}/3 · Tempo {tempo_cnt}/4 · {deck_txt}"
-            return f"Frost {_dots(frost_cnt, 4)} {frost_cnt}/4 · Focus {_dots(focus_cnt, 3)} {focus_cnt}/3 · Draw {draw_cnt} · {deck_txt}"
+                parts.append(f"前期输出 {_dots(tempo_cnt, 4)} {tempo_cnt}/4" if zh else f"Tempo {tempo_cnt}/4")
+            else:
+                parts.append(f"过牌 {draw_cnt}张" if zh else f"Draw {draw_cnt}")
+            deck_txt = (
+                (f"牌厚 {deck_size}/{deck_line}(控厚)" if deck_size >= deck_line else f"牌厚 {deck_size}/{deck_line}")
+                if zh
+                else f"Deck {deck_size}/{deck_line}"
+            )
+            parts.append(deck_txt)
+            return " · ".join(parts)
 
         if domain == "map":
             pots = min(2, int(obs.get("potion_count", 0)))
@@ -919,11 +943,23 @@ class DecisionExplainer:
         if sub == "shop_relic":
             curses = int(obs.get("curse_status_count", 0))
             basics = int(obs.get("basic_strike_count", 0)) + int(obs.get("basic_defend_count", 0))
+            if is_defect:
+                frost_cnt = defect_policy.count_group(obs, defect_policy.FROST)
+                g_txt = f"产冰 {frost_cnt}/4 · " if zh else f"Frost {frost_cnt}/4 · "
+            else:
+                meta = character_policies.CHARACTER_META.get(pack.character, {})
+                gauges = meta.get("gauges", ())
+                if gauges:
+                    g_zh, g_en, g_key, g_tgt = gauges[0]
+                    cnt = defect_policy.count_group(obs, groups.get(g_key, frozenset()))
+                    g_txt = f"{g_zh} {cnt}/{g_tgt} · " if zh else f"{g_en} {cnt}/{g_tgt} · "
+                else:
+                    g_txt = ""
             if zh:
                 c_part = f"诅咒 {curses}张 · " if curses > 0 else ""
-                return f"金币 {gold} · {c_part}基础牌 {basics}张 · 产冰 {frost_cnt}/4 · 牌厚 {deck_size}"
+                return f"金币 {gold} · {c_part}基础牌 {basics}张 · {g_txt}牌厚 {deck_size}"
             c_part = f"Curses {curses} · " if curses > 0 else ""
-            return f"Gold {gold} · {c_part}Basics {basics} · Frost {frost_cnt}/4 · Deck {deck_size}"
+            return f"Gold {gold} · {c_part}Basics {basics} · {g_txt}Deck {deck_size}"
 
         # Ancient event / Treasure
         boss = _boss_display(obs, lang)
@@ -1028,7 +1064,7 @@ class DecisionExplainer:
 
         return {
             "domain": obs.get("sub_domain") or domain,
-            "source": "defect_rules",
+            "source": f"{pack.character.lower()}_rules",
             "rule_agrees": rule_agrees,
             "rule_top_row": rule_top_row,
             "premise": self._build_defect_premise(obs, pack, lang),
@@ -1190,19 +1226,21 @@ class DecisionExplainer:
                 best_grade = pack.grade("card_reward", act_idx, best_ev["candidate"].get("card_name")) if best_ev else None
                 want_skip = is_ai_top or (ev["total"] >= max(v["total"] for v in evals.values()) - 1e-9)
 
-                if act_idx == 0 and int(obs["act_floor"]) >= 4 and deck_size > 11:
+                early_line = getattr(pack.policy, "early_skip_line", 11)
+                deck_line = int(pack.tiers.get("card_reward", {}).get("thresholds", {}).get("deck_line", 18))
+                if act_idx == 0 and int(obs["act_floor"]) >= 4 and deck_size > early_line:
                     reasons.append(
-                        f"第1幕第{obs['act_floor']}层牌厚已{deck_size}张(>11张控厚线)，宁缺毋滥"
+                        f"第1幕第{obs['act_floor']}层牌厚已{deck_size}张(>{early_line}张控厚线)，宁缺毋滥"
                         if zh
-                        else f"Act 1 F{obs['act_floor']} deck {deck_size} (>11): stay lean"
+                        else f"Act 1 F{obs['act_floor']} deck {deck_size} (>{early_line}): stay lean"
                     )
                     if want_skip:
                         shorts.append(f"牌厚{deck_size}张·跳过" if zh else f"Deck {deck_size}·Skip")
-                elif deck_size >= 18:
+                elif deck_size >= deck_line:
                     reasons.append(
-                        f"牌厚已{deck_size}张(超过18张控厚线)，避免稀释关键抽牌"
+                        f"牌厚已{deck_size}张(超过{deck_line}张控厚线)，避免稀释关键抽牌"
                         if zh
-                        else f"Deck {deck_size} (≥18): avoid diluting draws"
+                        else f"Deck {deck_size} (≥{deck_line}): avoid diluting draws"
                     )
                     if want_skip:
                         shorts.append(f"牌厚{deck_size}张·跳过" if zh else f"Deck {deck_size}·Skip")
@@ -1236,12 +1274,19 @@ class DecisionExplainer:
         life_full, life_short, _ = pack.card_lifecycle(card_name, act_idx, lang)
         contribs = ev["contribs"]
 
-        frost_names, frost_cnt = _deck_group_names(obs, defect_policy.FROST, lang)
-        focus_names, focus_cnt = _deck_group_names(obs, defect_policy.FOCUS, lang)
-        orb_names, orb_cnt = _deck_group_names(obs, defect_policy.FROST | defect_policy.FOCUS, lang)
-        tempo_names, tempo_cnt = _deck_group_names(obs, defect_policy.EARLY_TEMPO, lang)
-        draw_names, draw_cnt = _deck_group_names(obs, defect_policy.DRAW, lang)
-        maker_names, makers_cnt = _deck_group_names(obs, defect_policy.STATUS_MAKERS, lang)
+        is_defect = pack.character == "DEFECT"
+        groups = getattr(pack.policy, "groups", None) or {}
+        cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+        syn_terms = cmeta.get("synergy_terms", {})
+
+        frost_names, frost_cnt = _deck_group_names(obs, defect_policy.FROST, lang) if is_defect else ("", 0)
+        focus_names, focus_cnt = _deck_group_names(obs, defect_policy.FOCUS, lang) if is_defect else ("", 0)
+        orb_names, orb_cnt = _deck_group_names(obs, defect_policy.FROST | defect_policy.FOCUS, lang) if is_defect else ("", 0)
+        tempo_grp = defect_policy.EARLY_TEMPO if is_defect else groups.get("EARLY_TEMPO", frozenset())
+        draw_grp = defect_policy.DRAW if is_defect else groups.get("DRAW", frozenset())
+        tempo_names, tempo_cnt = _deck_group_names(obs, tempo_grp, lang)
+        draw_names, draw_cnt = _deck_group_names(obs, draw_grp, lang)
+        maker_names, makers_cnt = _deck_group_names(obs, defect_policy.STATUS_MAKERS, lang) if is_defect else ("", 0)
         cost2_names, cost2_cnt = _format_card_counter(obs.get("cost2plus_cards") or {}, lang)
         copies = int(cand.get("copies_in_deck", 0))
         cost2_total = int(obs.get("cost2plus_count", cost2_cnt))
@@ -1323,6 +1368,20 @@ class DecisionExplainer:
                 elif maker_names:
                     msg = f"手里有{maker_names}会造状态牌，正好触发联动" if zh else f"Synergizes with status makers {maker_names}"
                     term_notes.append((abs(val), msg, "状态牌联动" if zh else "Status syn"))
+            elif tname in syn_terms and val > 0:
+                m_key, m_zh, m_en, s_zh, s_en, _ = syn_terms[tname]
+                m_names, m_cnt = _deck_group_names(obs, groups.get(m_key, frozenset()), lang)
+                if tname.endswith("_gap"):
+                    if m_cnt == 0:
+                        msg = f"目前0张{m_zh}牌，先补组件搭体系" if zh else f"0 {m_en} cards yet: builds core engine"
+                    else:
+                        msg = f"目前仅有{m_names}({m_cnt}张)，继续补稳{m_zh}" if zh else f"Only {m_names} ({m_cnt}): shore up {m_en}"
+                else:
+                    if m_names:
+                        msg = f"手里已有{m_names}({m_cnt}张{m_zh})，联动收益放大" if zh else f"Synergizes with your {m_names} ({m_cnt} {m_en})"
+                    else:
+                        msg = f"已有{m_cnt}张{m_zh}组件，联动收益放大" if zh else f"Synergizes with {m_cnt} {m_en} cards"
+                term_notes.append((abs(val), msg, s_zh if zh else s_en))
 
         term_notes.sort(key=lambda x: -x[0])
         for _, full_t, short_t in term_notes[:2]:
@@ -1384,13 +1443,17 @@ class DecisionExplainer:
             if r_full:
                 reasons.append(r_full)
                 shorts.append(r_short)
-            if rname in defect_policy.ORB_RELICS_EXPLAIN:
+            if rname in defect_policy.ORB_RELICS_EXPLAIN and pack.character == "DEFECT":
                 orb_names, orb_cnt = _deck_group_names(obs, defect_policy.FROST | defect_policy.FOCUS, lang)
                 if orb_names:
                     reasons.append(f"球系核心遗物，直接强化你的{orb_names}" if zh else f"Core orb relic boosting your {orb_names}")
                 else:
                     reasons.append("球系核心遗物，大幅拉高充能球上限" if zh else "Core orb-synergy relic")
                 shorts.append("球系核心" if zh else "Orb relic")
+            elif ev["contribs"].get("shop_synergy", 0.0) > 0.15:
+                cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+                reasons.append(cmeta.get("relic_synergy_zh" if zh else "relic_synergy_en", "角色核心联动遗物" if zh else "Core class relic"))
+                shorts.append(cmeta.get("relic_short_zh" if zh else "relic_short_en", "核心遗物" if zh else "Core relic"))
             if ev["contribs"].get("shop_defense", 0.0) > 0.25:
                 reasons.append(f"血量{hp_pct}%偏低，保命减伤遗物很值" if zh else f"Low HP ({hp_pct}%): defensive relic")
                 shorts.append("保命遗物" if zh else "Defense")
@@ -1472,6 +1535,10 @@ class DecisionExplainer:
         rule_rank = rank_of_row.get(rule_top_row, 2)
         ref_rank = rank_of_row.get(ref_row, 2) if ref_row is not None else 2
 
+        cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+        win_tag = "91%" if pack.character == "DEFECT" else cmeta.get("win_tag", "高胜率")
+        n_rules = sum(len(v) for v in pack.policy.TERMS.values())
+
         # 1. Title & Verdict
         if is_ai_top:
             if rule_agrees:
@@ -1481,9 +1548,9 @@ class DecisionExplainer:
                     else f"Why AI picks {_q(self_lbl, zh)}" + (f" over {_q(ref_lbl, zh)}?" if ref_lbl else "?")
                 )
                 verdict = (
-                    f"✓ 规则与 AI 一致：91% 胜率 AI（{prob * 100:.0f}%）与 29 条局外规则都将此项排在第 1"
+                    f"✓ 规则与 AI 一致：{win_tag} 胜率 AI（{prob * 100:.0f}%）与 {n_rules} 条局外规则都将此项排在第 1"
                     if zh
-                    else f"✓ Rules agree: both the 91% AI ({prob * 100:.0f}%) and distilled rules rank this #1"
+                    else f"✓ Rules agree: both the {win_tag} AI ({prob * 100:.0f}%) and {n_rules} distilled rules rank this #1"
                 )
                 tone = "agree"
             else:
@@ -1493,9 +1560,9 @@ class DecisionExplainer:
                     else f"AI picks {_q(self_lbl, zh)}, but rules prefer {_q(rule_lbl, zh)}"
                 )
                 verdict = (
-                    f"⚡ AI 与规则分歧：神经网络给出 {prob * 100:.0f}%，但 29 条规则更偏向 #{rule_rank}{_q(rule_lbl, zh)}"
+                    f"⚡ AI 与规则分歧：神经网络给出 {prob * 100:.0f}%，但 {n_rules} 条规则更偏向 #{rule_rank}{_q(rule_lbl, zh)}"
                     if zh
-                    else f"⚡ Disagreement: AI gives {prob * 100:.0f}%, while rules prefer #{rule_rank} {_q(rule_lbl, zh)}"
+                    else f"⚡ Disagreement: AI gives {prob * 100:.0f}%, while {n_rules} rules prefer #{rule_rank} {_q(rule_lbl, zh)}"
                 )
                 tone = "disagree"
         elif not rule_agrees and row == rule_top_row:
@@ -1505,7 +1572,7 @@ class DecisionExplainer:
                 else f"Why rules prefer {_q(self_lbl, zh)} over AI #1 {_q(ai_lbl, zh)}?"
             )
             verdict = (
-                f"⚡ 规则首选：按 29 条通用规则此项排第 1，而 AI（给本项 {prob * 100:.0f}%）更偏向 #1{_q(ai_lbl, zh)}"
+                f"⚡ 规则首选：按 {n_rules} 条通用规则此项排第 1，而 AI（给本项 {prob * 100:.0f}%）更偏向 #1{_q(ai_lbl, zh)}"
                 if zh
                 else f"⚡ Rule #1: distilled rules rank this first (AI gave {prob * 100:.0f}% vs #1 {_q(ai_lbl, zh)})"
             )
@@ -1577,24 +1644,55 @@ class DecisionExplainer:
         act_floor = int(obs.get("act_floor", 0))
         boss = _boss_display(obs, lang)
 
+        is_defect = pack.character == "DEFECT"
+        groups = getattr(pack.policy, "groups", None) or {}
+        cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+        char_zh = "故障机器人" if is_defect else cmeta.get("zh", pack.character)
+        char_en = "Defect" if is_defect else cmeta.get("en", pack.character)
+        win_tag = "91%" if is_defect else cmeta.get("win_tag", "高胜率")
+        avg_elites = "7.6" if is_defect else cmeta.get("avg_elites", "7.0")
+        early_line = getattr(pack.policy, "early_skip_line", 11)
+        deck_line = int(pack.tiers.get("card_reward", {}).get("thresholds", {}).get("deck_line", 18))
+
         if domain == "card_reward":
-            frost_names, frost_cnt = _deck_group_names(obs, defect_policy.FROST, lang)
-            focus_names, focus_cnt = _deck_group_names(obs, defect_policy.FOCUS, lang)
-            frost_desc = f"{frost_names}({frost_cnt}张)" if frost_names else "0 张"
-            focus_desc = f"{focus_names}({focus_cnt}张)" if focus_names else "0 张"
             boss_desc = f"，本幕关底{_q(boss, zh)}" if boss else ""
-            if zh:
-                if act_idx == 0 and act_floor >= 4:
-                    cap_note = f"第1幕第{act_floor}层起超过 11 张牌就会提高跳过门槛，防止稀释关键抽牌。"
-                else:
-                    cap_note = "牌组超过 18 张后会逐步提高跳过门槛，防止稀释关键抽牌。"
+            if is_defect:
+                frost_names, frost_cnt = _deck_group_names(obs, defect_policy.FROST, lang)
+                focus_names, focus_cnt = _deck_group_names(obs, defect_policy.FOCUS, lang)
+                frost_desc = f"{frost_names}({frost_cnt}张)" if frost_names else "0 张"
+                focus_desc = f"{focus_names}({focus_cnt}张)" if focus_names else "0 张"
+                if zh:
+                    if act_idx == 0 and act_floor >= 4:
+                        cap_note = f"第1幕第{act_floor}层起超过 {early_line} 张牌就会提高跳过门槛，防止稀释关键抽牌。"
+                    else:
+                        cap_note = f"牌组超过 {deck_line} 张后会逐步提高跳过门槛，防止稀释关键抽牌。"
+                    return (
+                        f"91% 故障机器人主流打法靠 3–4 张产冰牌 + 集中撑起中后期防线；{cap_note}\n"
+                        f"你当前牌库：产冰 {frost_desc} · 集中 {focus_desc} · 共 {deck_size} 张牌{boss_desc}。"
+                    )
                 return (
-                    f"91% 故障机器人主流打法靠 3–4 张产冰牌 + 集中撑起中后期防线；{cap_note}\n"
-                    f"你当前牌库：产冰 {frost_desc} · 集中 {focus_desc} · 共 {deck_size} 张牌{boss_desc}。"
+                    f"The 91% Defect strategy builds 3–4 Frost cards + Focus for late-game block while keeping the deck lean.\n"
+                    f"Your deck now: Frost {frost_cnt} ({frost_names or 'none'}) · Focus {focus_cnt} · {deck_size} cards"
+                    + (f" · Act Boss: {boss}" if boss else "")
+                    + "."
                 )
+            g_parts = []
+            for g_zh, g_en, g_key, _ in cmeta.get("gauges", ()):
+                gn, gc = _deck_group_names(obs, groups.get(g_key, frozenset()), lang)
+                if zh:
+                    g_parts.append(f"{g_zh} {f'{gn}({gc}张)' if gn else '0 张'}")
+                else:
+                    g_parts.append(f"{g_en} {gc} ({gn or 'none'})")
+            if zh:
+                strat = cmeta.get("strategy_zh", f"{win_tag} {char_zh}注重核心构筑协同与牌库控厚")
+                return (
+                    f"{strat}。\n"
+                    f"你当前牌库：{' · '.join(g_parts)} · 共 {deck_size} 张牌{boss_desc}。"
+                )
+            strat = cmeta.get("strategy_en", f"The {win_tag} {char_en} focuses on core synergies and lean deck control")
             return (
-                f"The 91% Defect strategy builds 3–4 Frost cards + Focus for late-game block while keeping the deck lean.\n"
-                f"Your deck now: Frost {frost_cnt} ({frost_names or 'none'}) · Focus {focus_cnt} · {deck_size} cards"
+                f"{strat}.\n"
+                f"Your deck now: {' · '.join(g_parts)} · {deck_size} cards"
                 + (f" · Act Boss: {boss}" if boss else "")
                 + "."
             )
@@ -1602,16 +1700,17 @@ class DecisionExplainer:
         if domain == "map":
             pots = min(2, int(obs.get("potion_count", 0)))
             base_line = float(pack.tiers.get("map", {}).get("thresholds", {}).get("elite_health", 0.56))
+            base_pct = int(round(base_line * 100))
             eff_pct = int(round((base_line - 0.07 * pots) * 100))
             shop_gold = int(pack.tiers.get("map", {}).get("thresholds", {}).get("shop_gold", 155))
             boss_desc = f" · 关底{_q(boss, zh)}" if boss else ""
             if zh:
                 return (
-                    f"91% 故障机器人场均打 7.6 个精英靠遗物滚雪球：无药血线 ≥ 56% 敢接精英，每带 1 瓶药水放宽 7%（最多 2 瓶）。\n"
+                    f"{win_tag} {char_zh}场均打 {avg_elites} 个精英靠遗物滚雪球：无药血线 ≥ {base_pct}% 敢接精英，每带 1 瓶药水放宽 7%（最多 2 瓶）。\n"
                     f"你当前状态：血量 {hp}/{max_hp}({hp_pct}%) · {pots} 瓶药水 → 精英安全线 {eff_pct}% · 金币 {gold}(进店线 {shop_gold}){boss_desc}。"
                 )
             return (
-                f"The 91% Defect averages 7.6 elites/run: takes elites at ≥56% HP (−7% per potion, up to 2).\n"
+                f"The {win_tag} {char_en} averages {avg_elites} elites/run: takes elites at ≥{base_pct}% HP (−7% per potion, up to 2).\n"
                 f"Now: HP {hp}/{max_hp} ({hp_pct}%), {pots} pot(s) → {eff_pct}% elite line · {gold}g (shop ≥{shop_gold})"
                 + (f" · Boss {boss}" if boss else "")
                 + "."
@@ -1621,16 +1720,26 @@ class DecisionExplainer:
             curses = int(obs.get("curse_status_count", 0))
             curse_names, _ = _format_card_counter(obs.get("curse_status_cards") or {}, lang)
             basics = int(obs.get("basic_strike_count", 0)) + int(obs.get("basic_defend_count", 0))
-            frost_names, frost_cnt = _deck_group_names(obs, defect_policy.FROST, lang)
+            if is_defect:
+                _, frost_cnt = _deck_group_names(obs, defect_policy.FROST, lang)
+                stat_zh = f"产冰 {frost_cnt} 张 · "
+                stat_en = f"{frost_cnt} Frost · "
+                focus_zh = "5 件球系核心遗物"
+                focus_en = "core orb relics"
+            else:
+                stat_zh = ""
+                stat_en = ""
+                focus_zh = f"{char_zh}核心联动遗物"
+                focus_en = f"core {char_en} relics"
             if zh:
                 c_txt = f"诅咒 {curse_names}" if curse_names else f"诅咒 {curses} 张"
                 return (
-                    "商店核心是金币机会成本：优先抢 5 件球系核心遗物或低价删诅咒/基础牌；牌厚超 22 张慎买普通牌，性价比不够直接留钱。\n"
-                    f"你当前状态：手握 {gold} 金 · {c_txt} · 基础牌 {basics} 张 · 产冰 {frost_cnt} 张 · 牌厚 {deck_size} 张。"
+                    f"商店核心是金币机会成本：优先抢{focus_zh}或低价删诅咒/基础牌；牌厚超 22 张慎买普通牌，性价比不够直接留钱。\n"
+                    f"你当前状态：手握 {gold} 金 · {c_txt} · 基础牌 {basics} 张 · {stat_zh}牌厚 {deck_size} 张。"
                 )
             return (
-                "Shop value is all about gold opportunity cost: prioritize core orb relics and cheap curse/basic removals; leave with gold if offers are weak.\n"
-                f"Now: {gold}g · {curses} curses · {basics} basics · {frost_cnt} Frost · deck {deck_size}."
+                f"Shop value is all about gold opportunity cost: prioritize {focus_en} and cheap curse/basic removals; leave with gold if offers are weak.\n"
+                f"Now: {gold}g · {curses} curses · {basics} basics · {stat_en}deck {deck_size}."
             )
 
         # Ancient event / Treasure
@@ -1716,7 +1825,7 @@ class DecisionExplainer:
 
         # Per-term weighted differences
         ref_contribs = ref_ev["contribs"] if ref_ev else {}
-        for fn, _ in defect_policy.TERMS[domain]:
+        for fn, _ in pack.policy.TERMS[domain]:
             tname = fn.__name__
             v_self = float(ev["contribs"].get(tname, 0.0))
             v_ref = float(ref_contribs.get(tname, 0.0))
@@ -1871,7 +1980,9 @@ class DecisionExplainer:
                     else "对比牌能吃满产冰联动"
                 ) if zh else ("Frost payoff synergy" if pos else "Alternative has Frost payoff")
             if tname == "damage_gap":
-                tempo_cnt = defect_policy.count_group(obs, defect_policy.EARLY_TEMPO)
+                groups = getattr(pack.policy, "groups", None) or {}
+                tgrp = defect_policy.EARLY_TEMPO if pack.character == "DEFECT" else groups.get("EARLY_TEMPO", frozenset())
+                tempo_cnt = defect_policy.count_group(obs, tgrp)
                 return (
                     f"第1幕补前期输出（当前 {tempo_cnt}/4 张），过精英更稳"
                     if pos
@@ -1916,6 +2027,23 @@ class DecisionExplainer:
                 return (
                     f"牌库仅 {deck_size} 张，拿强牌优于跳过" if pos else f"牌厚已 {deck_size} 张，拿牌会稀释抽牌（跳过加分）"
                 ) if zh else (f"Deck {deck_size}: taking card beats skipping" if pos else f"Deck {deck_size}: bloating penalty vs Skip")
+            cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+            syn_terms = cmeta.get("synergy_terms", {})
+            if tname in syn_terms:
+                groups = getattr(pack.policy, "groups", None) or {}
+                m_key, m_zh, m_en, _, _, _ = syn_terms[tname]
+                m_names, m_cnt = _deck_group_names(obs, groups.get(m_key, frozenset()), lang)
+                if tname.endswith("_gap"):
+                    return (
+                        f"补齐{m_zh}组件缺口（目前 {m_cnt} 张）"
+                        if pos
+                        else f"对比牌能补{m_zh}缺口（目前 {m_cnt} 张）"
+                    ) if zh else (f"Fills {m_en} gap ({m_cnt})" if pos else f"Alternative fills {m_en} gap ({m_cnt})")
+                return (
+                    f"配合手里已有{m_names or f'{m_cnt}张{m_zh}'}，联动收益放大"
+                    if pos
+                    else f"对比牌更能吃满{m_names or f'{m_cnt}张{m_zh}'}联动"
+                ) if zh else (f"Synergizes with your {m_names or f'{m_cnt} {m_en}'}" if pos else f"Alternative has stronger {m_en} synergy")
 
         # Relic / Shop terms
         if tname == "shop_price":
@@ -1939,6 +2067,11 @@ class DecisionExplainer:
             return (
                 "球系核心遗物，大幅强化充能球体系" if pos else "对比项是球系核心遗物"
             ) if zh else ("Core orb relic bonus" if pos else "Alternative is a core orb relic")
+        if tname == "shop_synergy":
+            cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+            rzh = cmeta.get("relic_synergy_zh", "角色核心联动遗物")
+            ren = cmeta.get("relic_synergy_en", "Core class synergy relic")
+            return (rzh if pos else f"对比项是{cmeta.get('relic_short_zh', '核心遗物')}") if zh else (ren if pos else "Alternative is a core class relic")
         if tname == "shop_defense":
             return (
                 f"血量 {hp_pct}% 偏低，防暴毙减伤遗物加分" if pos else f"血量 {hp_pct}% 偏低，对比项保命更强"
@@ -1974,14 +2107,15 @@ class DecisionExplainer:
         cand = ev["candidate"]
         act_idx = int(obs.get("act_index", 0))
 
+        n_rules = sum(len(v) for v in pack.policy.TERMS.values())
         if not rule_agrees:
             if zh:
                 return (
-                    f"这里 AI 与 29 条规则意见相反，往往意味着牌组里存在特殊遗物/多卡配合，或是长线赌博。"
+                    f"这里 AI 与 {n_rules} 条规则意见相反，往往意味着牌组里存在特殊遗物/多卡配合，或是长线赌博。"
                     f"如果你想打稳健主流套路，可以采纳规则选「{rule_lbl}」；如果看重长线联动或特殊解法，可以跟 AI 走。"
                 )
             return (
-                f"AI and rules disagree here—often due to multi-card/relic combos outside the 29 linear rules. "
+                f"AI and rules disagree here—often due to multi-card/relic combos outside the {n_rules} linear rules. "
                 f"Pick \"{rule_lbl}\" for the safe textbook line, or follow AI if you see the combo."
             )
 
@@ -1999,24 +2133,42 @@ class DecisionExplainer:
                     else "Skipping is still reasonable if you're forcing a razor-thin infinite deck or the offer clashes with your build."
                 )
             cname = cand.get("card_name")
-            if cname in defect_policy.FROST or cname in defect_policy.FOCUS or cname in defect_policy.ORB_PAYOFF:
-                return (
-                    "如果你这局已经决定走纯零费/爪击快攻、完全不打算依赖充能球防御，或者防御已严重溢出只缺爆发伤害，可以跳过或改选输出。"
-                    if zh
-                    else "Skip or pivot if you're fully committed to a non-orb 0-cost/Claw deck or already over-capped on block."
+            if pack.character == "DEFECT":
+                if cname in defect_policy.FROST or cname in defect_policy.FOCUS or cname in defect_policy.ORB_PAYOFF:
+                    return (
+                        "如果你这局已经决定走纯零费/爪击快攻、完全不打算依赖充能球防御，或者防御已严重溢出只缺爆发伤害，可以跳过或改选输出。"
+                        if zh
+                        else "Skip or pivot if you're fully committed to a non-orb 0-cost/Claw deck or already over-capped on block."
+                    )
+                if cname in defect_policy.STATUS_PAYOFF:
+                    return (
+                        "如果你不打算走状态牌联动、或担心牌库里眩晕/灼伤太多导致后期卡手，可以放弃这张牌。"
+                        if zh
+                        else "Skip if you don't want status-bloat risk in your draw pile."
+                    )
+                if cname in defect_policy.EARLY_TEMPO:
+                    return (
+                        "如果你已经有强力输出遗物或成型防御引擎、确认能轻松过本幕精英，可以跳过前期过渡输出，省下牌位。"
+                        if zh
+                        else "Skip this early bridge card if your relics/deck already beat this act's elites cleanly."
+                    )
+            else:
+                cmeta = character_policies.CHARACTER_META.get(pack.character, {})
+                syn_terms = cmeta.get("synergy_terms", {})
+                # Pick counter-example for the strongest triggered synergy term on this card
+                best_syn = max(
+                    ((abs(float(ev["contribs"].get(tn, 0.0))), tn) for tn in syn_terms),
+                    default=(0.0, ""),
                 )
-            if cname in defect_policy.STATUS_PAYOFF:
-                return (
-                    "如果你不打算走状态牌联动、或担心牌库里眩晕/灼伤太多导致后期卡手，可以放弃这张牌。"
-                    if zh
-                    else "Skip if you don't want status-bloat risk in your draw pile."
-                )
-            if cname in defect_policy.EARLY_TEMPO:
-                return (
-                    "如果你已经有强力输出遗物或成型防御引擎、确认能轻松过本幕精英，可以跳过前期过渡输出，省下牌位。"
-                    if zh
-                    else "Skip this early bridge card if your relics/deck already beat this act's elites cleanly."
-                )
+                if best_syn[0] >= 0.18 and best_syn[1] in syn_terms:
+                    return syn_terms[best_syn[1]][5] if zh else "Override if your current deck is pivoting away from this synergy package."
+                groups = getattr(pack.policy, "groups", None) or {}
+                if cname in groups.get("EARLY_TEMPO", frozenset()):
+                    return (
+                        "如果你已经有强力输出遗物或成型防御引擎、确认能轻松过本幕精英，可以跳过前期过渡输出，省下牌位。"
+                        if zh
+                        else "Skip this early bridge card if your relics/deck already beat this act's elites cleanly."
+                    )
             g0 = pack.grade("card_reward", 0, cname)
             g2 = pack.grade("card_reward", 2, cname)
             if act_idx == 0 and g0 in ("C", "D") and g2 in ("S", "A"):

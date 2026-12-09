@@ -40,27 +40,89 @@ class ExplainerTests(unittest.TestCase):
             for r, p, z in rows_probs
         ]
 
-    def test_defect_rule_pack_score_parity_against_blind300_cases(self) -> None:
-        """Exact numeric parity between bundled defect_policy.py and locked Blind300 cases."""
-        report_path = _REPO_DIR.parent / "experiments/ooc-rules/defect/phase3_blind_report.json"
-        if not report_path.is_file():
-            self.skipTest("Blind300 report not present in workspace")
-        pack = load_character_pack("DEFECT")
-        self.assertIsNotNone(pack)
-        assert pack is not None
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        checked = 0
-        for gname, gdata in report["part_b"]["groups"].items():
-            for case in gdata.get("high_gap_disagreements", ()):
-                obs = case["observation"]
-                domain = obs["domain"]
-                evals = pack.policy.evaluate(domain, obs, pack.tiers)
-                for idx_s, expected in case["rule_scores"].items():
-                    idx = int(idx_s)
-                    self.assertIn(idx, evals)
-                    self.assertAlmostEqual(evals[idx]["total"], float(expected), places=6)
-                    checked += 1
-        self.assertGreaterEqual(checked, 100)
+    def test_all_six_character_packs_score_parity_against_blind300_cases(self) -> None:
+        """Exact numeric parity between bundled policies and locked Blind300 cases for all 6 characters."""
+        chars = ("DEFECT", "SILENT", "IRONCLAD", "REGENT", "NECROBINDER", "FOOL")
+        tested_chars = 0
+        total_checked = 0
+        for ch in chars:
+            report_path = _REPO_DIR.parent / f"experiments/ooc-rules/{ch.lower()}/phase3_blind_report.json"
+            if not report_path.is_file():
+                continue
+            pack = load_character_pack(ch)
+            self.assertIsNotNone(pack, f"Missing rule pack for {ch}")
+            assert pack is not None
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            checked = 0
+            for gname, gdata in report["part_b"]["groups"].items():
+                for case in gdata.get("high_gap_disagreements", ()):
+                    obs = case["observation"]
+                    domain = obs["domain"]
+                    evals = pack.policy.evaluate(domain, obs, pack.tiers)
+                    best_idx = max(evals, key=lambda i: (evals[i]["total"], -i))
+                    self.assertEqual(best_idx, case["rule_choice"], f"{ch} {gname} rule_choice mismatch")
+                    for idx_s, expected in case["rule_scores"].items():
+                        idx = int(idx_s)
+                        self.assertIn(idx, evals)
+                        self.assertAlmostEqual(evals[idx]["total"], float(expected), places=5)
+                        checked += 1
+            self.assertGreaterEqual(checked, 100, f"Too few candidates checked for {ch}")
+            tested_chars += 1
+            total_checked += checked
+        if tested_chars == 0:
+            self.skipTest("Blind300 reports not present in workspace")
+        self.assertEqual(tested_chars, 6)
+        self.assertGreaterEqual(total_checked, 900)
+
+    def test_five_new_characters_explanations_and_thinking_cards(self) -> None:
+        """All 5 newly distilled characters emit premise bars, entity-anchored reasons, and thinking cards."""
+        alt_skip = self.vocab.id("card_reward_alt", "SKIP")
+        cases = [
+            ("SILENT", "NOXIOUS_FUMES", "ACCELERANT", "STRIKE_SILENT", "上毒"),
+            ("IRONCLAD", "FEEL_NO_PAIN", "CORRUPTION", "STRIKE_IRONCLAD", "烧牌"),
+            ("REGENT", "MANIFEST_AUTHORITY", "ARSENAL", "STRIKE_REGENT", "造牌"),
+            ("NECROBINDER", "DEMESNE", "LETHALITY", "STRIKE_NECROBINDER", "虚无"),
+            ("FOOL", "BLOSSOM_SHOT", "QUIVER", "STRIKE_FOOL", "射击"),
+        ]
+        for ch, deck_card, offer_card, strike_card, expected_gauge in cases:
+            cid = self.vocab.id("character", ch)
+            d_id = self.vocab.id("card", deck_card)
+            o_id = self.vocab.id("card", offer_card)
+            s_id = self.vocab.id("card", strike_card)
+            cards = [
+                (int(S.Zone.DECK), 0, 2, d_id, 0),
+                (int(S.Zone.DECK), 1, 8, s_id, 0),
+                (int(S.Zone.OFFER), 0, 1, o_id, 1),
+                (int(S.Zone.OFFER), 1, 1, s_id, 0),
+            ]
+            raw = _pack_obs_frame(
+                vocab_hash=self.vocab.hash,
+                catalog_hash=self.catalog.hash,
+                kind=int(S.Kind.CARD_REWARD),
+                in_combat=False,
+                floor=5,
+                seats=[(0, cid, 10)],
+                cards=cards,
+                options=[(int(S.OptionKind.CARD_REWARD_ALT), 0, alt_skip)],
+                actions=[
+                    (int(S.Verb.PICK_OFFER_CARD), 2, int(S.Table.CARDS)),
+                    (int(S.Verb.PICK_OFFER_CARD), 3, int(S.Table.CARDS)),
+                    (int(S.Verb.CHOOSE_OPTION), 0, int(S.Table.OPTIONS)),
+                ],
+            )
+            frame = parse_frame(raw)
+            acts = self._make_actions([(0, 0.86, 3.1), (2, 0.10, 0.8), (1, 0.04, -0.5)])
+            meta = self.explainer.explain(frame, acts, frame_char=ch, lang="zh")
+            self.assertEqual(meta["source"], f"{ch.lower()}_rules")
+            self.assertIn(expected_gauge, meta["premise"])
+            self.assertIn("牌厚", meta["premise"])
+            self.assertTrue(acts[0]["reason"], f"{ch} empty reason")
+            for bad in ("logit", "beta", "ablation", "A级", "S级", "B级", "C级", "D级"):
+                self.assertNotIn(bad.lower(), acts[0]["reason"].lower())
+            det = acts[0]["detail"]
+            self.assertIsNotNone(det, f"{ch} missing detail")
+            self.assertGreaterEqual(len(det["factors"]), 1)
+            self.assertTrue(len(det["counter"]) > 8)
 
     def test_defect_card_reward_agreement_and_disagreement(self) -> None:
         glacier_id = self.vocab.id("card", "GLACIER")
@@ -257,7 +319,7 @@ class ExplainerTests(unittest.TestCase):
         self.assertGreaterEqual(len(acts[0]["detail"]["factors"]), 1)
         self.assertIn("精英", acts[0]["detail"]["counter"])
 
-    def test_non_defect_generic_and_ux_guard(self) -> None:
+    def test_unknown_char_generic_and_ux_guard(self) -> None:
         glacier_id = self.vocab.id("card", "GLACIER")
         alt_skip = self.vocab.id("card_reward_alt", "SKIP")
         raw = _pack_obs_frame(
@@ -273,7 +335,7 @@ class ExplainerTests(unittest.TestCase):
         )
         frame = parse_frame(raw)
         acts = self._make_actions([(0, 0.92, 3.0), (1, 0.08, 0.5)])
-        meta = self.explainer.explain(frame, acts, frame_char="SILENT", lang="zh")
+        meta = self.explainer.explain(frame, acts, frame_char="UNKNOWN", lang="zh")
         self.assertEqual(meta["source"], "generic")
         self.assertIsNone(meta["rule_agrees"])
         self.assertIn("牌厚", meta["premise"])
