@@ -53,6 +53,7 @@ from spire.tokenize import (
     history_width,
 )
 from spire.vocab import Catalog, Vocab, make_synthetic_catalog, make_synthetic_vocab
+from explainer import DecisionExplainer
 from ux_guard import UXGuard, UXGuardDecision
 
 log = logging.getLogger("advisor_infer")
@@ -1473,6 +1474,7 @@ class AdvisorEngine:
         )
         self.ux_guard_enabled = bool(ux_guard)
         self.ux_guard = UXGuard(self.model.vocab, schema_mod)
+        self.explainer = DecisionExplainer(self.model.vocab, self.model.catalog)
         self.games: dict[str, GameTrackers] = {}
 
     @property
@@ -1539,6 +1541,7 @@ class AdvisorEngine:
         )
         inst.ux_guard_enabled = bool(ux_guard)
         inst.ux_guard = UXGuard(model.vocab, schema_mod)
+        inst.explainer = DecisionExplainer(model.vocab, model.catalog)
         inst.games = {}
         return inst
 
@@ -2065,6 +2068,7 @@ class AdvisorEngine:
             if self.selection_mode == "manual":
                 self.selected_model = matched_id
             self.ux_guard = UXGuard(self.model.vocab, schema_mod)
+            self.explainer = DecisionExplainer(self.model.vocab, self.model.catalog)
             self.games.clear()
             return self.hello()
 
@@ -2181,6 +2185,7 @@ class AdvisorEngine:
         prev_step_id: int | None = None,
         reset_flags: int | None = None,
         peek: bool = False,
+        lang: str = "zh",
         game_mode: str | None = None,
     ) -> dict[str, Any]:
         if isinstance(req_id, bool) or not isinstance(req_id, int):
@@ -2256,9 +2261,15 @@ class AdvisorEngine:
 
             state = self._get_game(game)
             key = (frame.episode_id, frame.step_id)
+            eff_lang = "en" if isinstance(lang, str) and lang.strip().lower().startswith("en") else "zh"
 
             # Duplicate (episode_id, step_id) returns cached response without observing twice.
-            if not peek and state.last_key == key and state.last_response is not None:
+            if (
+                not peek
+                and state.last_key == key
+                and state.last_response is not None
+                and state.last_response.get("explain_lang") == eff_lang
+            ):
                 return {
                     **state.last_response,
                     "id": req_id,
@@ -2499,6 +2510,24 @@ class AdvisorEngine:
                         })
                     actions.sort(key=lambda item: (item["banned"], -item["prob"], -item["logit"], item["row"]))
 
+                explain_meta = None
+                if (
+                    int(frame.gvals[G.ASCENSION]) == 10
+                    and frame_is_dread is not True
+                    and not model_is_dread
+                    and not char_mismatch
+                ):
+                    try:
+                        explain_meta = self.explainer.explain(
+                            frame,
+                            actions,
+                            frame_char=frame_char or model_char,
+                            lang=eff_lang,
+                            ux_guard_event=ux_res.event,
+                        )
+                    except Exception:
+                        log.exception("Could not explain decision")
+
                 resp: dict[str, Any] = {
                     "ok": True,
                     "id": req_id,
@@ -2510,6 +2539,8 @@ class AdvisorEngine:
                     "entropy_norm": entropy_norm,
                     "n_actions": n_act,
                     "actions": actions,
+                    "explain": explain_meta,
+                    "explain_lang": eff_lang,
                     "status": {
                         "cycle_banned": bool(cyc_status.banned),
                         "banned_rows": list(active_bans),
@@ -2581,6 +2612,7 @@ class AdvisorEngine:
                 prev_step_id=header.get("prev_step_id"),
                 reset_flags=header.get("reset_flags"),
                 peek=header.get("peek", False),
+                lang=header.get("lang", "zh"),
                 game_mode=header.get("game_mode"),
             )
         if op == "list_models":

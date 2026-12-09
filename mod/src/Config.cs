@@ -66,6 +66,8 @@ public sealed class Config
     [JsonPropertyName("start_visible")] public bool StartVisible { get; set; } = true;
     [JsonPropertyName("start_detailed")] public bool StartDetailed { get; set; } = false;
     [JsonPropertyName("show_topbar_winrate")] public bool ShowTopbarWinrate { get; set; } = true;
+    [JsonPropertyName("show_explanations")] public bool ShowExplanations { get; set; } = true;
+    [JsonPropertyName("show_highlight_reasons")] public bool ShowHighlightReasons { get; set; } = true;
 
     private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
 
@@ -117,6 +119,8 @@ public sealed class Config
         HighlightEnabled = d.HighlightEnabled;
         AssistClickEnabled = d.AssistClickEnabled;
         ShowTopbarWinrate = d.ShowTopbarWinrate;
+        ShowExplanations = d.ShowExplanations;
+        ShowHighlightReasons = d.ShowHighlightReasons;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayGameMode = d.AutoplayGameMode;
         AutoplayCharacter = d.AutoplayCharacter;

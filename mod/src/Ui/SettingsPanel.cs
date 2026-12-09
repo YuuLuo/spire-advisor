@@ -274,6 +274,18 @@ public sealed class SettingsPanel
             () => _cfg.ShowTopbarWinrate,
             v => { _cfg.ShowTopbarWinrate = v; NotifyChanged(immediateSave: true); });
 
+        HBoxContainer toggleRow3 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        toggleRow3.AddThemeConstantOverride("separation", (int)(8 * _scale));
+        body.AddChild(toggleRow3);
+
+        AddTogglePill(toggleRow3, zh ? "HUD 决策原因" : "HUD Reasons",
+            () => _cfg.ShowExplanations,
+            v => { _cfg.ShowExplanations = v; NotifyChanged(immediateSave: true); });
+
+        AddTogglePill(toggleRow3, zh ? "高亮框短理由" : "Highlight Reasons",
+            () => _cfg.ShowHighlightReasons,
+            v => { _cfg.ShowHighlightReasons = v; NotifyChanged(immediateSave: true); });
+
         if (_server != null)
         {
             HBoxContainer srvRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };

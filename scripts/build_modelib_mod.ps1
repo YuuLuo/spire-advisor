@@ -50,6 +50,7 @@ if (Test-Path -LiteralPath $distDir) { Remove-Item -LiteralPath $distDir -Recurs
 New-Item -ItemType Directory -Force -Path `
     (Join-Path $distDir 'adapter'), `
     (Join-Path $distDir 'runner\spire'), `
+    (Join-Path $distDir 'runner\rules'), `
     (Join-Path $distDir 'vocab\v01131'), `
     (Join-Path $distDir 'models') | Out-Null
 
@@ -68,11 +69,14 @@ $shText = [IO.File]::ReadAllText($shPath, $utf8NoBom).Replace("`r`n", "`n")
 [IO.File]::WriteAllText($shPath, $shText, $utf8NoBom)
 
 $serverSrc = Join-Path $repoDir 'server'
-foreach ($sf in @('infer.py', 'ux_guard.py', 'mirror_probe.py', 'requirements.txt')) {
+foreach ($sf in @('infer.py', 'explainer.py', 'ux_guard.py', 'mirror_probe.py', 'requirements.txt')) {
     Copy-Item -LiteralPath (Join-Path $serverSrc $sf) -Destination (Join-Path $distDir "runner\$sf")
 }
 Get-ChildItem -LiteralPath (Join-Path $serverSrc 'spire') -Filter '*.py' -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $distDir "runner\spire\$($_.Name)")
+}
+Get-ChildItem -LiteralPath (Join-Path $serverSrc 'rules') -File | Where-Object { $_.Extension -in '.py', '.json' } | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $distDir "runner\rules\$($_.Name)")
 }
 
 # Full v0.114.0 + v0.113.1 vocab/catalog/removal/localization tables

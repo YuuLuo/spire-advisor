@@ -381,6 +381,8 @@ public sealed class Highlighter
         public Panel Frame = null!;
         public StyleBoxFlat Style = null!;
         public Label Badge = null!;
+        public Label ReasonTag = null!;
+        public string ReasonText = "";
         public Control? Node;
         public int Rank;
         public int Role;
@@ -395,6 +397,7 @@ public sealed class Highlighter
     private double _t;
 
     public bool Enabled = true;
+    public bool ShowReasons = true;
 
     public Highlighter(Node parent, float scale)
     {
@@ -427,15 +430,17 @@ public sealed class Highlighter
         for (int i = 0; i < _used; i++)
         {
             _marks[i].Node = null;
+            _marks[i].ReasonText = "";
             _marks[i].Frame.Visible = false;
             _marks[i].Badge.Visible = false;
+            _marks[i].ReasonTag.Visible = false;
         }
         _used = 0;
     }
 
-    /// <summary>Marks the actions of <paramref name="ranked"/> (row index, probability, already merged by label) on the game UI.</summary>
+    /// <summary>Marks the actions of <paramref name="ranked"/> (row index, probability, short reason, already merged by label) on the game UI.</summary>
     public void Set(DecisionKind kind, IReadOnlyList<LegalAction> actions, CardSelectKind selKind, IReadOnlyCollection<CardModel> picked, CardSelectBuilder? selection,
-        IReadOnlyList<(int row, double prob)> ranked, bool auto)
+        IReadOnlyList<(int row, double prob, string reasonShort)> ranked, bool auto)
     {
         Clear();
         if (!Enabled)
@@ -476,6 +481,12 @@ public sealed class Highlighter
                 m.Badge.AddThemeColorOverride("font_color", rank == 0 && t.Role == 0 ? new Color(0.08f, 0.07f, 0.05f) : Hud.Cream);
                 StyleBoxFlat badgeBox = (StyleBoxFlat)m.Badge.GetThemeStylebox("normal");
                 badgeBox.BgColor = t.Role == 1 ? new Color(0.55f, 0.18f, 0.14f, 0.92f) : rank == 0 ? new Color(Hud.Gold, 0.95f) : new Color(0.08f, 0.10f, 0.13f, 0.88f);
+                string rShort = (!auto && t.Role == 0 && ShowReasons) ? (ranked[rank].reasonShort ?? "") : "";
+                m.ReasonText = rShort;
+                m.ReasonTag.Text = rShort;
+                StyleBoxFlat rBox = (StyleBoxFlat)m.ReasonTag.GetThemeStylebox("normal");
+                rBox.BorderColor = rank == 0 ? new Color(Hud.Gold, 0.82f) : new Color(0.55f, 0.80f, 0.86f, 0.72f);
+                m.ReasonTag.AddThemeColorOverride("font_color", rank == 0 ? new Color(0.98f, 0.93f, 0.78f) : Hud.Cream);
             }
         }
         // the recommended action's frame and badge are drawn last, i.e. on top of neighbouring marks (small crystal cells)
@@ -485,6 +496,7 @@ public sealed class Highlighter
             {
                 _layer.MoveChild(_marks[i].Frame, -1);
                 _layer.MoveChild(_marks[i].Badge, -1);
+                _layer.MoveChild(_marks[i].ReasonTag, -1);
             }
         }
         Update(0);
@@ -513,6 +525,24 @@ public sealed class Highlighter
                 m.Badge.AddThemeFontOverride("font", font);
             }
             _layer.AddChild(m.Badge);
+            m.ReasonTag = new Label { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+            StyleBoxFlat rb = new StyleBoxFlat
+            {
+                BgColor = new Color(0.055f, 0.070f, 0.095f, 0.92f),
+                BorderColor = new Color(Hud.Gold, 0.75f),
+            };
+            rb.SetBorderWidthAll(Math.Max(1, (int)(1 * _scale)));
+            rb.SetCornerRadiusAll((int)(5 * _scale));
+            rb.ContentMarginLeft = rb.ContentMarginRight = 6 * _scale;
+            rb.ContentMarginTop = rb.ContentMarginBottom = 1 * _scale;
+            m.ReasonTag.AddThemeStyleboxOverride("normal", rb);
+            m.ReasonTag.AddThemeFontSizeOverride("font_size", Math.Max(10, (int)(12 * _scale)));
+            Font? bodyFont = Hud.BodyFont ?? Hud.BoldFont;
+            if (bodyFont != null)
+            {
+                m.ReasonTag.AddThemeFontOverride("font", bodyFont);
+            }
+            _layer.AddChild(m.ReasonTag);
             _marks.Add(m);
         }
         return _marks[_used++];
@@ -531,6 +561,7 @@ public sealed class Highlighter
             {
                 m.Frame.Visible = false;
                 m.Badge.Visible = false;
+                m.ReasonTag.Visible = false;
                 continue;
             }
             Rect2 r = ScreenRect(n);
@@ -538,6 +569,7 @@ public sealed class Highlighter
             {
                 m.Frame.Visible = false;
                 m.Badge.Visible = false;
+                m.ReasonTag.Visible = false;
                 continue;
             }
             // wide rows (event options, rewards, rest buttons) are stacked: the frame stays inside the row, the badge sits
@@ -574,6 +606,38 @@ public sealed class Highlighter
             }
             m.Badge.Position = pos;
             m.Badge.Visible = true;
+            if (ShowReasons && m.Role == 0 && !string.IsNullOrEmpty(m.ReasonText))
+            {
+                m.ReasonTag.ResetSize();
+                Vector2 rs = m.ReasonTag.Size;
+                Vector2 rpos;
+                if (wide)
+                {
+                    rpos = new Vector2(pos.X - rs.X - 6 * _scale, r.Position.Y + (r.Size.Y - rs.Y) * 0.5f);
+                }
+                else
+                {
+                    rpos = new Vector2(r.Position.X + r.Size.X * 0.5f - rs.X * 0.5f, r.End.Y + pad + 2 * _scale);
+                    if (vp.Y > 0 && rpos.Y + rs.Y > vp.Y)
+                    {
+                        rpos.Y = Math.Max(0, pos.Y - rs.Y - 2 * _scale);
+                    }
+                }
+                if (vp.X > 0)
+                {
+                    rpos.X = Math.Clamp(rpos.X, 0, Math.Max(0, vp.X - rs.X));
+                }
+                if (vp.Y > 0)
+                {
+                    rpos.Y = Math.Clamp(rpos.Y, 0, Math.Max(0, vp.Y - rs.Y));
+                }
+                m.ReasonTag.Position = rpos;
+                m.ReasonTag.Visible = true;
+            }
+            else
+            {
+                m.ReasonTag.Visible = false;
+            }
         }
     }
 

@@ -60,6 +60,17 @@ $requiredBundledFiles = @(
     'vocab\v01131\removal-ratings.json',
     'server\advisor_server.py',
     'server\infer.py',
+    'server\explainer.py',
+    'server\rules\__init__.py',
+    'server\rules\defect_policy.py',
+    'server\rules\character_policies.py',
+    'server\rules\names.json',
+    'server\rules\defect_tiers.json',
+    'server\rules\silent_tiers.json',
+    'server\rules\ironclad_tiers.json',
+    'server\rules\regent_tiers.json',
+    'server\rules\necrobinder_tiers.json',
+    'server\rules\fool_tiers.json',
     'server\mirror_probe.py',
     'server\protocol.py',
     'server\ux_guard.py',
@@ -110,6 +121,7 @@ if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force 
 New-Item -ItemType Directory -Force -Path `
     (Join-Path $pkgDir 'mod\SpireAdvisor\vocab'), `
     (Join-Path $pkgDir 'server\spire'), `
+    (Join-Path $pkgDir 'server\rules'), `
     (Join-Path $pkgDir 'vocab'), `
     (Join-Path $pkgDir 'vocab\v01131'), `
     (Join-Path $pkgDir 'models') | Out-Null
@@ -119,11 +131,14 @@ Copy-Item -Path (Join-Path $modDist '*') -Destination (Join-Path $pkgDir 'mod\Sp
 
 # 2. Lean non-broadcast Python inference server (strictly clean source files, zero __pycache__/logs)
 $serverSrc = Join-Path $repoDir 'server'
-foreach ($f in @('advisor_server.py', 'infer.py', 'mirror_probe.py', 'protocol.py', 'ux_guard.py', 'requirements.txt', 'start_server.ps1', 'start_server.sh')) {
+foreach ($f in @('advisor_server.py', 'infer.py', 'explainer.py', 'mirror_probe.py', 'protocol.py', 'ux_guard.py', 'requirements.txt', 'start_server.ps1', 'start_server.sh')) {
     Copy-Item -LiteralPath (Join-Path $serverSrc $f) -Destination (Join-Path $pkgDir "server\$f")
 }
 Get-ChildItem -LiteralPath (Join-Path $serverSrc 'spire') -Filter '*.py' -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $pkgDir "server\spire\$($_.Name)")
+}
+Get-ChildItem -LiteralPath (Join-Path $serverSrc 'rules') -File | Where-Object { $_.Extension -in '.py', '.json' } | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $pkgDir "server\rules\$($_.Name)")
 }
 
 # 3. Full v0.114.0 vocab + catalog + removal-ratings + fair-localization-eng,
@@ -412,6 +427,17 @@ foreach ($relReq in $requiredBundledFiles) {
 foreach ($relTop in @(
     'server\advisor_server.py',
     'server\infer.py',
+    'server\explainer.py',
+    'server\rules\__init__.py',
+    'server\rules\defect_policy.py',
+    'server\rules\character_policies.py',
+    'server\rules\names.json',
+    'server\rules\defect_tiers.json',
+    'server\rules\silent_tiers.json',
+    'server\rules\ironclad_tiers.json',
+    'server\rules\regent_tiers.json',
+    'server\rules\necrobinder_tiers.json',
+    'server\rules\fool_tiers.json',
     'server\mirror_probe.py',
     'server\protocol.py',
     'server\ux_guard.py',
