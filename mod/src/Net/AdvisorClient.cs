@@ -2,6 +2,9 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -27,6 +30,11 @@ public sealed class AdvisorClient : IDisposable
 {
     private readonly string _host;
     private readonly int _port;
+    private readonly bool _cloud;
+    private readonly string _token;
+    private readonly string _tlsPin;
+    private string? _sessionId;
+    public long HandshakeLatencyMs { get; private set; }
     private readonly Thread _thread;
     private readonly object _lock = new object();
     private readonly AutoResetEvent _wake = new AutoResetEvent(false);
@@ -52,10 +60,16 @@ public sealed class AdvisorClient : IDisposable
         private set => _hello = value;
     }
 
-    public AdvisorClient(string host, int port)
+    public bool MatchesEndpoint(string host, int port, bool cloud, string token, string tlsPin = "") =>
+        _host == host && _port == port && _cloud == cloud && (!cloud || (_token == token && _tlsPin == tlsPin));
+
+    public AdvisorClient(string host, int port, bool cloud = false, string token = "", string tlsPin = "")
     {
         _host = host;
         _port = port;
+        _cloud = cloud;
+        _token = token;
+        _tlsPin = tlsPin ?? "";
         _thread = new Thread(Run) { IsBackground = true, Name = "SpireAdvisor.net" };
         _thread.Start();
     }
@@ -142,7 +156,24 @@ public sealed class AdvisorClient : IDisposable
                     connectCts.CancelAfter(5000);
                     tcp.ConnectAsync(_host.Trim(), _port, connectCts.Token).AsTask().GetAwaiter().GetResult();
 
-                    using NetworkStream s = tcp.GetStream();
+                    using NetworkStream network = tcp.GetStream();
+                    network.ReadTimeout = 90000;
+                    network.WriteTimeout = 10000;
+                    using SslStream? tls = _cloud ? new SslStream(network, leaveInnerStreamOpen: true,
+                        (_, certificate, _, errors) => CloudTlsTrust.Validate(_tlsPin, certificate, errors)) : null;
+                    if (tls != null)
+                    {
+                        if (string.IsNullOrWhiteSpace(_token))
+                            throw new AuthenticationException("cloud access token required");
+                        using CancellationTokenSource tlsCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+                        tlsCts.CancelAfter(15000);
+                        tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                        {
+                            TargetHost = _host.Trim(),
+                            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
+                        }, tlsCts.Token).GetAwaiter().GetResult();
+                    }
+                    Stream s = tls != null ? tls : network;
                     s.ReadTimeout = 90000;
                     s.WriteTimeout = 10000;
 
@@ -151,7 +182,21 @@ public sealed class AdvisorClient : IDisposable
                         ["op"] = "hello",
                         ["client"] = "SpireAdvisor/" + Entry.Version,
                     };
+                    if (_cloud)
+                    {
+                        helloReq["token"] = _token;
+                        helloReq["resume"] = true;
+                        if (!string.IsNullOrEmpty(_sessionId)) helloReq["session_id"] = _sessionId;
+                    }
+                    var timer = Stopwatch.StartNew();
                     JsonObject hello = Exchange(s, helloReq, Array.Empty<byte>());
+                    HandshakeLatencyMs = timer.ElapsedMilliseconds;
+                    if (_cloud && hello["ok"]?.GetValue<bool>() != true)
+                        throw new AuthenticationException(hello["error"]?.GetValue<string>() == "authentication_failed"
+                            ? "cloud authentication failed" : "cloud handshake rejected");
+                    if (_cloud && hello["server"]?.GetValue<string>() != "advisor/1")
+                        throw new InvalidDataException("unsupported cloud protocol");
+                    if (_cloud) _sessionId = hello["session_id"]?.GetValue<string>();
 
                     // Discard stale pre-connect inference and control requests so CheckReconnect() always
                     // applies Hello's reset_flags and re-syncs saved model selection cleanly.
@@ -222,7 +267,7 @@ public sealed class AdvisorClient : IDisposable
                     }
                 }
             }
-            catch (Exception e) when (e is IOException or SocketException or JsonException or InvalidDataException or ObjectDisposedException or OperationCanceledException)
+            catch (Exception e) when (e is IOException or SocketException or JsonException or InvalidDataException or ObjectDisposedException or OperationCanceledException or AuthenticationException)
             {
                 Connected = false;
                 if (_stop) break;
@@ -247,7 +292,7 @@ public sealed class AdvisorClient : IDisposable
         try { _reconnectWake.WaitOne(ms); } catch (ObjectDisposedException) { }
     }
 
-    private static JsonObject Exchange(NetworkStream s, JsonObject header, byte[] frame)
+    private static JsonObject Exchange(Stream s, JsonObject header, byte[] frame)
     {
         byte[] json = Encoding.UTF8.GetBytes(header.ToJsonString());
         byte[] msg = new byte[8 + json.Length + frame.Length];
@@ -266,7 +311,7 @@ public sealed class AdvisorClient : IDisposable
         return node as JsonObject ?? throw new InvalidDataException("reply is not a JSON object");
     }
 
-    private static byte[] ReadExactly(NetworkStream s, int n)
+    private static byte[] ReadExactly(Stream s, int n)
     {
         byte[] b = new byte[n];
         int got = 0;

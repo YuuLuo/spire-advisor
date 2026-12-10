@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.ControllerInput;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
@@ -91,6 +92,8 @@ public sealed class SettingsPanel
 
     /// <summary>Invoked when Settings opens or the user clicks Refresh to hot-scan models/.</summary>
     public Action? RefreshModelsRequested;
+    public Func<string>? ConnectionSummary;
+    public Action? ConnectionChanged;
 
     public bool Visible => _layer.Visible;
 
@@ -240,6 +243,9 @@ public sealed class SettingsPanel
         _modelEmptyLabel = MakeLabel(body, zh ? "模型目录暂无 .pt 文件，请放入权重后点击「刷新列表」" : "No .pt files found; add weights and click Refresh", 12, Hud.Muted);
         _modelEmptyLabel.Visible = false;
 
+        // Connection configuration is saved explicitly and applied immediately.
+        AddConnectionSettings(body);
+
         // ---- Section 1: Quick Toggles ----
         AddSectionHeader(body, zh ? "功能开关" : "Feature Toggles");
         HBoxContainer toggleRow1 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
@@ -279,6 +285,8 @@ public sealed class SettingsPanel
             HBoxContainer srvRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
             srvRow.AddThemeConstantOverride("separation", (int)(6 * _scale));
             body.AddChild(srvRow);
+            _refreshers.Add(() => srvRow.Visible = !_cfg.IsCloud);
+            srvRow.Visible = !_cfg.IsCloud;
 
             AddTogglePill(srvRow, zh ? "自动启停本地服务" : "Auto Server",
                 () => _cfg.AutoManageServer,
@@ -639,6 +647,9 @@ public sealed class SettingsPanel
         {
             _modelBtns[i].Visible = false;
         }
+        _modelEmptyLabel.Text = _cfg.IsCloud
+            ? (Labels.Chinese ? "等待云端模型列表 · 请检查连接" : "Waiting for cloud model list")
+            : (Labels.Chinese ? "模型目录暂无 .pt 文件，请放入权重后点击「刷新列表」" : "No .pt files found; add weights and click Refresh");
         _modelEmptyLabel.Visible = models.Count == 0;
     }
 
@@ -762,6 +773,112 @@ public sealed class SettingsPanel
             _statusLabel.Text = DefaultStatusText();
             _statusLabel.AddThemeColorOverride("font_color", Hud.Muted);
         }
+    }
+
+    private void AddConnectionSettings(Control body)
+    {
+        bool zh = Labels.Chinese;
+        AddSectionHeader(body, zh ? "推理服务连接" : "Inference connection");
+        var mode = new OptionButton();
+        mode.AddItem(zh ? "本地 / 私网旧版 TCP" : "Local / private legacy TCP");
+        mode.AddItem(zh ? "云端（IP / 域名）" : "Cloud (IP / hostname)");
+        var host = new LineEdit { PlaceholderText = "localhost / DNS hostname" };
+        var port = new SpinBox { MinValue = 1, MaxValue = 65535, Step = 1 };
+        var token = new LineEdit { Secret = true, PlaceholderText = "Access Token" };
+        var pin = new LineEdit { PlaceholderText = zh ? "可选：TLS 公钥 SHA-256（64 位十六进制）" : "Optional TLS public key SHA-256 (64 hex)" };
+        var status = MakeLabel(body, "", 12, Hud.Muted);
+        status.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        body.AddChild(mode);
+        body.AddChild(host);
+        body.AddChild(port);
+        body.AddChild(token);
+        body.AddChild(pin);
+        var actions = new HBoxContainer();
+        body.AddChild(actions);
+        var save = MakeButton(actions, zh ? "保存并立即连接" : "Save & connect", 12,
+            new Color(1f, 1f, 1f, 0.06f), Hud.GoldDim, Hud.Cream);
+        var test = MakeButton(actions, zh ? "测试连接" : "Test connection", 12,
+            new Color(1f, 1f, 1f, 0.06f), Hud.GoldDim, Hud.Cream);
+        void Sync()
+        {
+            mode.Selected = _cfg.IsCloud ? 1 : 0;
+            host.Text = _cfg.ServerHost;
+            port.Value = _cfg.ServerPort;
+            token.Text = _cfg.AccessToken;
+            pin.Text = _cfg.TlsPublicKeySha256 ?? "";
+            token.Visible = mode.Selected == 1;
+            pin.Visible = token.Visible;
+            status.Text = ConnectionSummary?.Invoke() ?? (zh ? "连接配置" : "Connection configuration");
+        }
+        _refreshers.Add(Sync);
+        mode.ItemSelected += selected =>
+        {
+            token.Visible = selected == 1;
+            pin.Visible = token.Visible;
+            if (selected == 1 && port.Value == 47800) port.Value = 7091;
+            if (selected == 0 && port.Value == 7091) port.Value = 47800;
+        };
+        bool Valid()
+        {
+            if (string.IsNullOrWhiteSpace(host.Text) ||
+                (mode.Selected == 1 && string.IsNullOrWhiteSpace(token.Text)))
+            {
+                status.Text = zh ? "请填写服务地址及云端 Token" : "Server address and cloud token required";
+                return false;
+            }
+            if (mode.Selected == 1 && !CloudTlsTrust.IsValidPin(pin.Text.Trim()))
+            {
+                status.Text = zh ? "TLS 公钥指纹必须为 64 位十六进制字符" : "TLS public key pin must contain 64 hexadecimal digits";
+                return false;
+            }
+            return true;
+        }
+        save.Pressed += () =>
+        {
+            if (!Valid()) return;
+            _cfg.ConnectionMode = mode.Selected == 1 ? "cloud" : "local";
+            _cfg.ServerHost = host.Text.Trim();
+            _cfg.ServerPort = (int)port.Value;
+            _cfg.AccessToken = token.Text;
+            _cfg.TlsPublicKeySha256 = pin.Text.Trim();
+            ConnectionChanged?.Invoke();
+            NotifyChanged(immediateSave: true);
+            RefreshFromConfig();
+            status.Text = zh ? "已保存，连接设置立即生效。" : "Saved. Connection settings applied live.";
+        };
+        test.Pressed += async () =>
+        {
+            if (!Valid()) return;
+            test.Disabled = true;
+            string h = host.Text.Trim(), secret = token.Text, publicKeyPin = pin.Text.Trim();
+            int p = (int)port.Value;
+            bool cloud = mode.Selected == 1;
+            if (h == _cfg.ServerHost && p == _cfg.ServerPort && cloud == _cfg.IsCloud &&
+                (!cloud || (secret == _cfg.AccessToken && publicKeyPin == _cfg.TlsPublicKeySha256)) && ConnectionSummary != null)
+            {
+                status.Text = ConnectionSummary();
+                test.Disabled = false;
+                return;
+            }
+            status.Text = zh ? "连接测试中…" : "Testing connection…";
+            string result = await Task.Run(async () =>
+            {
+                using var client = new AdvisorClient(h, p, cloud, secret, publicKeyPin);
+                for (int i = 0; i < 220; i++)
+                {
+                    if (client.Connected)
+                        return (zh ? "连接成功 · " : "Connected · ") + client.HandshakeLatencyMs + " ms";
+                    await Task.Delay(100);
+                }
+                return (zh ? "连接失败 · " : "Connection failed · ") + client.Status;
+            });
+            Callable.From(() =>
+            {
+                if (!GodotObject.IsInstanceValid(test)) return;
+                test.Disabled = false;
+                status.Text = result;
+            }).CallDeferred();
+        };
     }
 
     private void FitToViewport()
