@@ -26,7 +26,7 @@ public sealed class AdvisorLoop : IDisposable
     private readonly string _configPath;
     private readonly FrameSource _frames;
     private readonly Scanner _scanner;
-    private readonly AdvisorClient _client;
+    private AdvisorClient _client;
     private readonly ManagedServer? _server;
     private readonly Hud _hud;
     private readonly TopBarWinRate _topBarWinRate;
@@ -58,7 +58,7 @@ public sealed class AdvisorLoop : IDisposable
     private readonly List<CardModel> _shownPicked = new List<CardModel>();
     private CardSelectBuilder? _shownSelection;
     private int _shownAutoIndex = -1;
-    private readonly string _session = Guid.NewGuid().ToString("N").Substring(0, 8);
+    private string _session = Guid.NewGuid().ToString("N").Substring(0, 8);
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private double _nextScan;
 
@@ -127,7 +127,7 @@ public sealed class AdvisorLoop : IDisposable
         _scanner = new Scanner(frames);
         _autoPlay = new AutoPlay(cfg);
         RefreshBackgroundGuard();
-        _client = new AdvisorClient(cfg.ServerHost, cfg.ServerPort);
+        _client = new AdvisorClient(cfg.ServerHost, cfg.ServerPort, cfg.IsCloud, cfg.AccessToken, cfg.TlsPublicKeySha256);
         _highlightKey = ParseKeyOrDefault(cfg.HighlightKey, Key.F6);
         _detailKey = ParseKeyOrDefault(cfg.DetailKey, Key.F7);
         _toggleKey = ParseKeyOrDefault(cfg.ToggleKey, Key.F8);
@@ -160,6 +160,11 @@ public sealed class AdvisorLoop : IDisposable
                 }
             },
             server);
+        _settings.ConnectionSummary = () => _client.Connected
+            ? (_cfg.IsCloud ? (Labels.Chinese ? "云端已连接 · " : "Cloud connected · ") :
+                (Labels.Chinese ? "本地 / 私网已连接 · " : "Local / private connected · ")) + _client.HandshakeLatencyMs + " ms"
+            : (Labels.Chinese ? "未连接 · " : "Offline · ") + _client.Status;
+        _settings.ConnectionChanged = ApplyConnectionSettings;
         _autoPlay.OnAutoPaused = msg =>
         {
             _autoPlayWarning = msg;
@@ -199,6 +204,41 @@ public sealed class AdvisorLoop : IDisposable
     {
         try { _topBarWinRate.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
+    }
+
+    private void ApplyConnectionSettings()
+    {
+        if (_client.MatchesEndpoint(_cfg.ServerHost, _cfg.ServerPort, _cfg.IsCloud, _cfg.AccessToken, _cfg.TlsPublicKeySha256))
+            return;
+        var old = _client;
+        _autoPlay.Enabled = false;
+        _autoPlay.ResetPending();
+        RefreshBackgroundGuard();
+        ResetRunState();
+        _session = Guid.NewGuid().ToString("N").Substring(0, 8);
+        _seenConnectGen = -1;
+        _liveModelName = _liveModelFile = _liveModelCharacter = "";
+        _liveModelVersion = 0;
+        _liveModelIsDread = null;
+        _liveSelectionMode = _liveSelectedModel = "auto";
+        _cfg.SelectedModel = "auto";
+        _availableModels.Clear();
+        _pendingSelectSerial = 0;
+        _modelSwitching = false;
+        _modelSwitchError = _autoSwitchError = _autoPlayWarning = "";
+        _autoPlayMismatchPaused = false;
+        _marks.Clear();
+        _hud.ClearRows();
+        _hud.SetMetrics(null, null, null, null, null);
+        if (_cfg.IsCloud) _server?.ApplyAutoManageSetting(false);
+        else _server?.RequestRestart();
+        _client = new AdvisorClient(_cfg.ServerHost, _cfg.ServerPort, _cfg.IsCloud, _cfg.AccessToken, _cfg.TlsPublicKeySha256);
+        _ = System.Threading.Tasks.Task.Run(old.Dispose);
+        _nextScan = 0;
+        UpdateHeaderModel();
+        UpdateMismatchWarning();
+        ConnectionStatus(null);
+        Log.Info($"connection settings applied: {(_cfg.IsCloud ? "cloud" : "local/private")} {_cfg.ServerHost}:{_cfg.ServerPort}");
     }
 
     private bool IsInSoloRun()
@@ -283,7 +323,7 @@ public sealed class AdvisorLoop : IDisposable
                 UpdateMismatchWarning();
                 ConnectionStatus(null);
             }
-            _autoPlay.Tick(this, now, paused: _settings.Visible || mismatchPaused || _modelSwitching);
+            _autoPlay.Tick(this, now, paused: !_client.Connected || _settings.Visible || mismatchPaused || _modelSwitching);
             if (didStep)
             {
                 _lastError = "";
@@ -364,8 +404,11 @@ public sealed class AdvisorLoop : IDisposable
         _askedOpen = false;
         _askedHash = 0;
         _askedStep = -1;
-        _prevAction = -1;
-        _prevStepId = -1;
+        if (_client.Hello?["session_resumed"]?.GetValue<bool>() != true)
+        {
+            _prevAction = -1;
+            _prevStepId = -1;
+        }
         _shownMapPeek = false;
         _nextScan = 0;
 
@@ -486,7 +529,7 @@ public sealed class AdvisorLoop : IDisposable
 
     private void PopulateLocalFallbackModels()
     {
-        if (_server == null)
+        if (_cfg.IsCloud || _server == null)
         {
             return;
         }
@@ -946,7 +989,9 @@ public sealed class AdvisorLoop : IDisposable
             else
             {
                 UpdateHeaderModel();
-                string readyText = Labels.Chinese ? "本地 AI 已就绪 · 等待对局开始" : "AI server ready · waiting for a run";
+                string readyText = _cfg.IsCloud
+                    ? (Labels.Chinese ? "云端 AI 已就绪 · 等待对局开始" : "Cloud AI ready · waiting for a run")
+                    : (Labels.Chinese ? "本地 / 私网 AI 已就绪 · 等待对局开始" : "Local / private AI ready · waiting for a run");
                 _hud.SetStatus(!string.IsNullOrEmpty(_autoPlayWarning) ? _autoPlayWarning : readyText);
                 _hud.SetQuickActions(null);
             }
@@ -1270,7 +1315,7 @@ public sealed class AdvisorLoop : IDisposable
                         _shownSerial = serial;
                         _reply = null;
                         _serverError = Labels.Chinese
-                            ? $"观测协议不匹配 (reset_flags={rf})：请确认 SpireAdvisor Mod 与本地推理服务已同步更新到同一版本"
+                            ? $"观测协议不匹配 (reset_flags={rf})：请确认 SpireAdvisor Mod 与当前推理服务已同步更新到同一版本"
                             : $"Frame schema mismatch (reset_flags={rf}): ensure SpireAdvisor mod and inference server are updated to the same version";
                         UpdateHeaderModel();
                         UpdateMismatchWarning();
@@ -1306,6 +1351,13 @@ public sealed class AdvisorLoop : IDisposable
         {
             _shownSerial = serial;
             _reply = null;
+            if (_cfg.IsCloud && (string?)reply["error"] is "model_busy" or "model_unavailable")
+            {
+                // A transient model load failure must be retried even if the
+                // game remains at the exact same decision point.
+                _lastHash = 0;
+                _nextScan = _clock.Elapsed.TotalMilliseconds + 2000;
+            }
             _serverError = (Labels.Chinese ? "推理服务报错: " : "server error: ") + (string?)reply["error"];
             UpdateHeaderModel();
             UpdateMismatchWarning();
@@ -1348,10 +1400,11 @@ public sealed class AdvisorLoop : IDisposable
 
         bool zh = Labels.Chinese;
         ManagedServer? srv = _server;
-        if (srv == null)
+        if (_cfg.IsCloud || srv == null)
         {
             _hud.SetQuickActions(null);
-            _hud.SetStatus((zh ? "未连接推理服务（自动重连中）" : "inference server not connected (retrying) ") + _cfg.ServerHost + ":" + _cfg.ServerPort);
+            _hud.SetStatus((_cfg.IsCloud ? (zh ? "云端 AI 正在连接 · " : "Connecting to cloud · ") : (zh ? "未连接推理服务（自动重连中）" : "inference server not connected (retrying) ")) + _cfg.ServerHost + ":" + _cfg.ServerPort
+                + (string.IsNullOrEmpty(_client.Status) ? "" : " · " + _client.Status));
             return;
         }
 
@@ -1472,9 +1525,9 @@ public sealed class AdvisorLoop : IDisposable
                 modelVer = hvi;
             }
         }
-        string modePrefix = string.Equals(_liveSelectionMode, "manual", StringComparison.OrdinalIgnoreCase)
+        string modePrefix = (_cfg.IsCloud ? (Labels.Chinese ? "[云端] " : "[Cloud] ") : (Labels.Chinese ? "[本地/私网] " : "[Local/private] ")) + (string.Equals(_liveSelectionMode, "manual", StringComparison.OrdinalIgnoreCase)
             ? (Labels.Chinese ? "[手动] " : "[Pin] ")
-            : "";
+            : "");
         string autoBadge = !_autoPlay.Enabled
             ? ""
             : _autoPlayMismatchPaused

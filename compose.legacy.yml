@@ -1,0 +1,7 @@
+services:
+  inference:
+    environment:
+      SPIRE_LEGACY_ENABLED: "1"
+      SPIRE_LEGACY_BIND_IP: ${SPIRE_LEGACY_BIND_IP:?Explicit private VPN IPv4 address required}
+    ports:
+      - "${SPIRE_LEGACY_BIND_IP:?Explicit private VPN IPv4 address required}:47800:47800"

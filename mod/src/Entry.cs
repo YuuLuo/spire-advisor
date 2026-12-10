@@ -59,9 +59,10 @@ public static class Entry
             Log.Info($"SpireAdvisor {Version} init: mod dir {ModDir}, data dir {dataDir}, config {configPath}, server {Config.ServerHost}:{Config.ServerPort}, autoManage={Config.AutoManageServer}");
 
             // Start the managed local Python server early in the background so it warms up while the game boots.
+            // Keep the lifecycle controller available for live mode changes.
             Server = new ManagedServer(Config, ModDir, dataDir);
             AppDomain.CurrentDomain.ProcessExit += (_, _) => Shutdown();
-            Server.Start();
+            Server?.Start();
 
             Harmony h = new Harmony("yuuluo.spireadvisor");
             TryInstallPatch("SelectionCapture", () => SelectionCapture.Install(h));

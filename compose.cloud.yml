@@ -1,0 +1,70 @@
+services:
+  inference:
+    build:
+      context: .
+      dockerfile: Dockerfile.cloud
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${SPIRE_MEMORY_LIMIT:-1024m}
+    cpus: ${SPIRE_CPU_LIMIT:-0.75}
+    pids_limit: 64
+    env_file: ${SPIRE_ENV_FILE:-/opt/spire-advisor-data/cloud.env}
+    expose:
+      - "7091"
+      - "7092"
+    networks:
+      - internal
+      - model-egress
+    volumes:
+      - ${SPIRE_DATA_DIR:-/opt/spire-advisor-data}/models:/models
+      - ${SPIRE_DATA_DIR:-/opt/spire-advisor-data}/secrets:/secrets:ro
+      - ${SPIRE_DATA_DIR:-/opt/spire-advisor-data}/data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',7091),2).close()"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 120s
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
+  gateway:
+    image: haproxy:3.2-alpine
+    restart: unless-stopped
+    read_only: true
+    init: true
+    mem_limit: 64m
+    cpus: 0.2
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      SPIRE_ADMIN_HOST: ${SPIRE_ADMIN_HOST:?Set the administrator TLS hostname}
+    ports:
+      - "${SPIRE_BIND_IP:-127.0.0.1}:7091:7091"
+    volumes:
+      - ./deploy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - internal
+      - edge
+    depends_on:
+      inference:
+        condition: service_healthy
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
+networks:
+  internal:
+    internal: true
+  model-egress: {}
+  edge: {}
