@@ -172,7 +172,7 @@ public sealed partial class ObsEncoder
             PowerModel pw = pPws[i];
             if (pw is YahPower yah && yah.Amount > 0)
             {
-                bool trig = yah.GetInternalData<YahPower.Data>()?.triggeredThisTurn ?? false;
+                bool trig = IsYahPowerTriggeredThisTurn(yah);
                 if (!trig)
                 {
                     ctx.YahArmed = true;

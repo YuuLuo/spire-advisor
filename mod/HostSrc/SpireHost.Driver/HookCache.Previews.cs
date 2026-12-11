@@ -807,9 +807,67 @@ internal sealed partial class HookCache
         dv.PreviewValue = num;
     }
 
+    private static readonly Func<IRunState, ICombatState?, Creature, decimal, ValueProp, Creature?, CardModel?, List<DamageResult>>
+        s_getDamageResultsPreview = ResolveGetDamageResultsPreview();
+
+    private static Func<IRunState, ICombatState?, Creature, decimal, ValueProp, Creature?, CardModel?, List<DamageResult>>
+        ResolveGetDamageResultsPreview()
+    {
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+        MethodInfo? m7 = null;
+        MethodInfo? m8 = null;
+        foreach (MethodInfo m in typeof(CreatureCmd).GetMethods(flags))
+        {
+            if (m.Name != "GetDamageResultsPreview") continue;
+            int n = m.GetParameters().Length;
+            if (n == 8 && m8 == null) m8 = m;
+            else if (n == 7 && m7 == null) m7 = m;
+        }
+        if (m8 != null)
+        {
+            // v0.115.0+: 8th parameter is DamagePreviewTiming (Immediate = 1, matching DamageVar.UpdateCardPreview)
+            Type timingType = m8.GetParameters()[7].ParameterType;
+            object timingVal = Enum.TryParse(timingType, "Immediate", out object? parsed)
+                ? parsed!
+                : Enum.ToObject(timingType, 1);
+            MethodInfo binder = typeof(HookCache)
+                .GetMethod(nameof(BindGetDamageResultsPreviewV115), BindingFlags.NonPublic | BindingFlags.Static)!
+                .MakeGenericMethod(timingType);
+            return (Func<IRunState, ICombatState?, Creature, decimal, ValueProp, Creature?, CardModel?, List<DamageResult>>)
+                binder.Invoke(null, new object[] { m8, timingVal })!;
+        }
+        if (m7 != null)
+        {
+            // v0.114.0: 7-parameter overload
+            return (Func<IRunState, ICombatState?, Creature, decimal, ValueProp, Creature?, CardModel?, List<DamageResult>>)
+                m7.CreateDelegate(typeof(Func<IRunState, ICombatState?, Creature, decimal, ValueProp, Creature?, CardModel?, List<DamageResult>>));
+        }
+        throw new MissingMethodException(typeof(CreatureCmd).FullName, "GetDamageResultsPreview");
+    }
+
+    private static Func<IRunState, ICombatState?, Creature, decimal, ValueProp, Creature?, CardModel?, List<DamageResult>>
+        BindGetDamageResultsPreviewV115<TTiming>(MethodInfo m8, TTiming timing)
+    {
+        var del = (Func<IRunState, ICombatState?, Creature, decimal, ValueProp, Creature?, CardModel?, TTiming, List<DamageResult>>)
+            m8.CreateDelegate(typeof(Func<IRunState, ICombatState?, Creature, decimal, ValueProp, Creature?, CardModel?, TTiming, List<DamageResult>>));
+        return (runState, combatState, target, damage, props, dealer, cardSource) =>
+            del(runState, combatState, target, damage, props, dealer, cardSource, timing);
+    }
+
+    /// <summary>Version-compatible wrapper for <c>CreatureCmd.GetDamageResultsPreview</c> (v0.114.0 7-arg / v0.115.0+ 8-arg Immediate).</summary>
+    public static List<DamageResult> GetDamageResultsPreview(
+        IRunState runState,
+        ICombatState? combatState,
+        Creature target,
+        decimal damage,
+        ValueProp props,
+        Creature? dealer,
+        CardModel? cardSource) =>
+        s_getDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource);
+
     private static decimal PreviewDamageResultSum(IRunState runState, ICombatState? combatState, Creature target, decimal damage, ValueProp props, Creature? dealer, CardModel cardSource)
     {
-        List<DamageResult> list = CreatureCmd.GetDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource);
+        List<DamageResult> list = GetDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource);
         int sum = 0;
         for (int i = 0; i < list.Count; i++)
         {
