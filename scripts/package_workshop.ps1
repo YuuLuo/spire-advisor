@@ -60,6 +60,7 @@ $requiredDistFiles = @(
     'vocab\v01131\catalog.json',
     'vocab\v01131\removal-ratings.json',
     'server\advisor_server.py',
+    'server\explain.py',
     'server\infer.py',
     'server\mirror_probe.py',
     'server\protocol.py',

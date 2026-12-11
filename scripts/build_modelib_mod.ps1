@@ -68,7 +68,7 @@ $shText = [IO.File]::ReadAllText($shPath, $utf8NoBom).Replace("`r`n", "`n")
 [IO.File]::WriteAllText($shPath, $shText, $utf8NoBom)
 
 $serverSrc = Join-Path $repoDir 'server'
-foreach ($sf in @('infer.py', 'ux_guard.py', 'mirror_probe.py', 'requirements.txt')) {
+foreach ($sf in @('explain.py', 'infer.py', 'ux_guard.py', 'mirror_probe.py', 'requirements.txt')) {
     Copy-Item -LiteralPath (Join-Path $serverSrc $sf) -Destination (Join-Path $distDir "runner\$sf")
 }
 Get-ChildItem -LiteralPath (Join-Path $serverSrc 'spire') -Filter '*.py' -File | ForEach-Object {

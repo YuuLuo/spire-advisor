@@ -53,6 +53,7 @@ from spire.tokenize import (
     history_width,
 )
 from spire.vocab import Catalog, Vocab, make_synthetic_catalog, make_synthetic_vocab
+from explain import explain_decision
 from ux_guard import UXGuard, UXGuardDecision
 
 log = logging.getLogger("advisor_infer")
@@ -1999,6 +2000,7 @@ class AdvisorEngine:
                 "floors_scale": m.floors_scale,
                 "ux_guard_enabled": self.ux_guard_enabled,
                 "ux_guard_stats": self.ux_guard.stats.as_dict(),
+                "supports_explain": True,
                 "auto_switch_models": self.auto_switch_models,
                 "auto_switch_error": self.last_auto_switch_error,
                 "available_character_models": {k: p.name for k, p in sorted(self.char_ckpts.items())},
@@ -2562,6 +2564,140 @@ class AdvisorEngine:
                     state.pending_recommended = None
                 raise
 
+    def explain(
+        self,
+        *,
+        req_id: int,
+        game: str,
+        frame_bytes: bytes,
+        top_row: int = -1,
+        alt_row: int = -1,
+        candidate_rows: Sequence[int] | None = None,
+        max_factors: int = 3,
+    ) -> dict[str, Any]:
+        if isinstance(req_id, bool) or not isinstance(req_id, int):
+            raise ValueError(f"'id' must be an int, got {req_id!r}")
+        if not isinstance(game, str) or not game:
+            raise ValueError("'game' must be a non-empty string")
+        for fname, fval in (("top_row", top_row), ("alt_row", alt_row), ("max_factors", max_factors)):
+            if isinstance(fval, bool) or not isinstance(fval, int):
+                raise ValueError(f"{fname!r} must be an int, got {fval!r}")
+        clean_cands: list[int] | None = None
+        if candidate_rows is not None:
+            if not isinstance(candidate_rows, Sequence) or isinstance(candidate_rows, (str, bytes)):
+                raise ValueError(f"'candidate_rows' must be a sequence of ints, got {candidate_rows!r}")
+            clean_cands = []
+            for cr in candidate_rows:
+                if isinstance(cr, bool) or not isinstance(cr, int):
+                    raise ValueError(f"'candidate_rows' items must be ints, got {cr!r}")
+                clean_cands.append(int(cr))
+
+        with self.lock:
+            m = self.model
+            state = self.games.get(game)
+            if frame_bytes:
+                frame = parse_frame(frame_bytes)
+            elif state is not None and state.pending_frame is not None:
+                frame = state.pending_frame
+            else:
+                raise ValueError("empty OBS frame payload")
+
+            if not frame.is_obs:
+                raise ValueError(f"expected OBS frame (msg_type=1), got msg_type={frame.msg_type}")
+            if frame.elided:
+                raise ValueError(f"elided tables {frame.elided} are not supported on advisor explain")
+            if frame.n_actions <= 0:
+                raise ValueError(f"OBS frame has n_actions={frame.n_actions}, expected > 0")
+
+            if frame.vocab_hash not in m.accepted_vocab_hashes:
+                accepted_hex = ", ".join(sorted(hex32(h) for h in m.accepted_vocab_hashes))
+                raise ValueError(
+                    f"frame VOCAB_HASH {hex32(frame.vocab_hash)} ({frame.vocab_hash}) refused; "
+                    f"accepted: [{accepted_hex}]"
+                )
+
+            hdr_ntab = int(frame.header[8])  # H.N_TABLES
+            if hdr_ntab not in m.allowed_n_tables:
+                return {
+                    "ok": False,
+                    "id": req_id,
+                    "op": "explain",
+                    "error": "reset_flags_mismatch",
+                    "reset_flags": int(m.reset_flags),
+                }
+
+            history_vec: np.ndarray | None = None
+            active_bans: Sequence[int] = ()
+            ux_extra_bans: Sequence[int] = ()
+            ux_event: str | None = None
+            key = (frame.episode_id, frame.step_id)
+
+            if state is not None:
+                if state.history is not None:
+                    if state.history.observed == key:
+                        history_vec = state.history.data.copy()
+                    else:
+                        history_vec = state.history.fork().observe(frame)
+                if state.last_key == key and state.last_response is not None:
+                    st_info = state.last_response.get("status")
+                    if isinstance(st_info, Mapping):
+                        active_bans = tuple(int(x) for x in st_info.get("banned_rows", ()))
+                        ux_extra_bans = tuple(int(x) for x in st_info.get("ux_guard_banned_rows", ()))
+                    ux_ev = state.last_response.get("ux_guard_event")
+                    if isinstance(ux_ev, str):
+                        ux_event = ux_ev
+
+            try:
+                res = explain_decision(
+                    loaded_model=m,
+                    frame=frame,
+                    history_vec=history_vec,
+                    active_bans=active_bans,
+                    ux_extra_bans=ux_extra_bans,
+                    ux_event=ux_event,
+                    top_row=top_row,
+                    alt_row=alt_row,
+                    candidate_rows=clean_cands,
+                    max_factors=max_factors,
+                    bf16_autocast=_bf16_autocast_enabled(m.device),
+                )
+            except RuntimeError as e:
+                if self.device_spec == "auto" and m.device.type != "cpu":
+                    log.warning(
+                        "runtime explain forward failed on %s (%s: %s); falling back to cpu",
+                        m.device,
+                        type(e).__name__,
+                        e,
+                    )
+                    prev_dev = m.device
+                    cpu_dev = torch.device("cpu")
+                    m.net = m.net.to(cpu_dev).eval().requires_grad_(False)
+                    m.device = cpu_dev
+                    self.device = cpu_dev
+                    _clear_accelerator_cache(prev_dev)
+                    res = explain_decision(
+                        loaded_model=m,
+                        frame=frame,
+                        history_vec=history_vec,
+                        active_bans=active_bans,
+                        ux_extra_bans=ux_extra_bans,
+                        ux_event=ux_event,
+                        top_row=top_row,
+                        alt_row=alt_row,
+                        candidate_rows=clean_cands,
+                        max_factors=max_factors,
+                        bf16_autocast=False,
+                    )
+                else:
+                    raise
+
+            return {
+                "ok": True,
+                "id": req_id,
+                "op": "explain",
+                **res,
+            }
+
     def handle_request(self, header: Mapping[str, Any], frame_bytes: bytes) -> dict[str, Any]:
         op = header.get("op")
         if op == "hello":
@@ -2582,6 +2718,20 @@ class AdvisorEngine:
                 reset_flags=header.get("reset_flags"),
                 peek=header.get("peek", False),
                 game_mode=header.get("game_mode"),
+            )
+        if op == "explain":
+            if "id" not in header:
+                raise ValueError("op 'explain' requires 'id'")
+            if "game" not in header:
+                raise ValueError("op 'explain' requires 'game'")
+            return self.explain(
+                req_id=header["id"],
+                game=header["game"],
+                frame_bytes=frame_bytes,
+                top_row=header.get("top_row", -1),
+                alt_row=header.get("alt_row", -1),
+                candidate_rows=header.get("candidate_rows"),
+                max_factors=header.get("max_factors", 3),
             )
         if op == "list_models":
             if frame_bytes:

@@ -35,8 +35,8 @@ public sealed class AdvisorLoop : IDisposable
     private Highlighter _marks = null!;
     private bool _pendingUiRebuild;
     private readonly AutoPlay _autoPlay;
-    private readonly Key _highlightKey, _toggleKey, _detailKey, _assistKey, _autoplayKey, _settingsKey;
-    private bool _highlightDown, _toggleDown, _detailDown, _assistDown, _autoplayDown, _settingsDown;
+    private readonly Key _explainKey, _highlightKey, _toggleKey, _detailKey, _assistKey, _autoplayKey, _settingsKey;
+    private bool _explainDown, _highlightDown, _toggleDown, _detailDown, _assistDown, _autoplayDown, _settingsDown;
     private int _seenConnectGen = -1;
     private string _liveModelName = "";
     private string _liveModelFile = "";
@@ -77,7 +77,14 @@ public sealed class AdvisorLoop : IDisposable
     private DecisionKind _shownKind;
     private ScanState _shownState;
     private string _contextLine = "";
+    private byte[] _currentFrame = Array.Empty<byte>();
     private JsonObject? _reply;
+    private JsonObject? _explainReply;
+    private long _explainRequestedSerial = -1;
+    private int _explainTopRow = -1;
+    private int _explainAltRow = -1;
+    private string _explainCandidateSig = "";
+    private bool _serverSupportsExplain = true;
     private double? _runPwin;
     private double _encodeMs;
 
@@ -136,6 +143,7 @@ public sealed class AdvisorLoop : IDisposable
             server.EffectivePortChanged += port => _client.SetPort(port);
             server.ServerReady += () => _client.WakeReconnect();
         }
+        _explainKey = ParseKeyOrDefault(cfg.ExplainKey, Key.F5);
         _highlightKey = ParseKeyOrDefault(cfg.HighlightKey, Key.F6);
         _detailKey = ParseKeyOrDefault(cfg.DetailKey, Key.F7);
         _toggleKey = ParseKeyOrDefault(cfg.ToggleKey, Key.F8);
@@ -169,7 +177,7 @@ public sealed class AdvisorLoop : IDisposable
         bool reopenSettings)
     {
         _hud = new Hud(_root, _cfg.HudScale, hudPos, hudVisible, hudDetailed, hudCollapsed);
-        _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey);
+        _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey, _cfg.ExplainKey, _cfg.ExplainEnabled, _cfg.ExplainDetailed);
         _marks = new Highlighter(_root, _cfg.HudScale) { Enabled = _cfg.HighlightEnabled };
         _settings = new SettingsPanel(
             _root,
@@ -196,10 +204,16 @@ public sealed class AdvisorLoop : IDisposable
             initialPosition: settingsPos);
         _settings.Changed = () =>
         {
+            SyncLanguageIfChanged();
             _autoPlay.ApplyConfig(_cfg);
             _marks.Enabled = _cfg.HighlightEnabled;
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
             _topBarWinRate.Sync(IsInSoloRun());
+            if (!_cfg.ExplainEnabled)
+            {
+                _client.CancelExplain();
+            }
+            _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey, _cfg.ExplainKey, _cfg.ExplainEnabled, _cfg.ExplainDetailed);
             _lastMarked = -1;
             RefreshBackgroundGuard();
             Render();
@@ -213,6 +227,7 @@ public sealed class AdvisorLoop : IDisposable
         _settings.SelectModelRequested = RequestSelectModel;
         _settings.RefreshModelsRequested = () => RequestListModels(refresh: true);
         _hud.OpenSettings = () => _settings.Toggle();
+        _hud.ExplainToggled = CycleExplainMode;
         _hud.DetailToggled = () => Render();
         _hud.CollapsedChanged = collapsed =>
         {
@@ -340,6 +355,7 @@ public sealed class AdvisorLoop : IDisposable
             CheckReconnect();
             PollControlReplies();
             PollReply();
+            PollExplainReply();
             if (!_client.Connected && _runPwin.HasValue)
             {
                 _runPwin = null;
@@ -348,6 +364,7 @@ public sealed class AdvisorLoop : IDisposable
             _topBarWinRate.Sync(IsInSoloRun());
             if (now >= _nextScan)
             {
+                SyncLanguageIfChanged();
                 _nextScan = now + _cfg.ScanIntervalMs;
                 Step(now);
                 didStep = true;
@@ -401,6 +418,27 @@ public sealed class AdvisorLoop : IDisposable
         }
     }
 
+    private void SyncLanguageIfChanged()
+    {
+        if (!Labels.Sync(_cfg.Language))
+        {
+            return;
+        }
+        Entry.RefreshFonts();
+        _hud.ApplyFonts();
+        _settings.ApplyFonts();
+        _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey, _cfg.ExplainKey, _cfg.ExplainEnabled, _cfg.ExplainDetailed);
+        _settings.RefreshFromConfig();
+        if (_shownState == ScanState.Ask && (_lastHash != 0 || _step > 0))
+        {
+            _skipNextStepIncrement = true;
+        }
+        _lastHash = 0;
+        _lastMarked = -1;
+        _nextScan = 0;
+        Log.Info($"ui language switched -> {Labels.LangCode} (setting={_cfg.Language})");
+    }
+
     private bool ApplyResetFlags(int flags)
     {
         if (!_frames.SetResetFlags(flags))
@@ -446,6 +484,11 @@ public sealed class AdvisorLoop : IDisposable
         if (_client.Hello != null)
         {
             ApplyModelMetaFromReply(_client.Hello, isFullHello: true);
+            _serverSupportsExplain = _client.Hello["supports_explain"]?.GetValue<bool>() != false;
+        }
+        else
+        {
+            _serverSupportsExplain = true;
         }
         if (_client.Hello?["model"]?["tokenizer"]?["reset_flags"] is JsonValue hrf && hrf.TryGetValue(out int helloRf))
         {
@@ -460,6 +503,8 @@ public sealed class AdvisorLoop : IDisposable
         }
         _lastHash = 0;
         _reply = null;
+        _explainReply = null;
+        _explainRequestedSerial = -1;
         _serverError = "";
         _askedOpen = false;
         _askedHash = 0;
@@ -927,8 +972,33 @@ public sealed class AdvisorLoop : IDisposable
             _client.Connected ? CurrentProtocolTag() : null);
     }
 
+    private void CycleExplainMode()
+    {
+        // 3-step cycle on F5 / header button: Compact -> Detailed -> Off -> Compact
+        if (!_cfg.ExplainEnabled)
+        {
+            _cfg.ExplainEnabled = true;
+            _cfg.ExplainDetailed = false;
+        }
+        else if (!_cfg.ExplainDetailed)
+        {
+            _cfg.ExplainDetailed = true;
+        }
+        else
+        {
+            _cfg.ExplainEnabled = false;
+            _cfg.ExplainDetailed = false;
+            _client.CancelExplain();
+        }
+        _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey, _cfg.ExplainKey, _cfg.ExplainEnabled, _cfg.ExplainDetailed);
+        _cfg.Save(_configPath);
+        _settings.RefreshFromConfig();
+        Render();
+    }
+
     private void Keys()
     {
+        bool ex = Input.IsKeyPressed(_explainKey);
         bool h = Input.IsKeyPressed(_highlightKey);
         bool d = Input.IsKeyPressed(_detailKey);
         bool t = Input.IsKeyPressed(_toggleKey);
@@ -936,6 +1006,10 @@ public sealed class AdvisorLoop : IDisposable
         bool ap = Input.IsKeyPressed(_autoplayKey);
         bool st = Input.IsKeyPressed(_settingsKey);
 
+        if (ex && !_explainDown)
+        {
+            CycleExplainMode();
+        }
         if (h && !_highlightDown)
         {
             _marks.Enabled = !_marks.Enabled;
@@ -976,6 +1050,7 @@ public sealed class AdvisorLoop : IDisposable
             _settings.Toggle();
         }
 
+        _explainDown = ex;
         _highlightDown = h;
         _detailDown = d;
         _toggleDown = t;
@@ -1010,7 +1085,12 @@ public sealed class AdvisorLoop : IDisposable
         AskDecision = null;
         _lastHash = 0;
         _shownSerial = -1;
+        _currentFrame = Array.Empty<byte>();
         _reply = null;
+        _explainReply = null;
+        _explainRequestedSerial = -1;
+        _explainTopRow = -1;
+        _explainAltRow = -1;
         _runPwin = null;
         _topBarWinRate.SetWinRate(null);
         _shownActions.Clear();
@@ -1051,7 +1131,7 @@ public sealed class AdvisorLoop : IDisposable
             _shownState = r.State;
             if (r.State == ScanState.Multiplayer)
             {
-                _hud.SetStatus(Labels.Chinese ? "多人对局：暂不支持" : "multiplayer run: not supported");
+                _hud.SetStatus(Labels.FormatMultiplayerUnsupported());
                 _hud.SetQuickActions(null);
             }
             else if (!_client.Connected)
@@ -1061,7 +1141,7 @@ public sealed class AdvisorLoop : IDisposable
             else
             {
                 UpdateHeaderModel();
-                string readyText = Labels.Chinese ? "本地 AI 已就绪 · 等待对局开始" : "AI server ready · waiting for a run";
+                string readyText = Labels.FormatReadyStatus();
                 _hud.SetStatus(!string.IsNullOrEmpty(_autoPlayWarning) ? _autoPlayWarning : readyText);
                 _hud.SetQuickActions(null);
             }
@@ -1145,7 +1225,12 @@ public sealed class AdvisorLoop : IDisposable
             _shownLabels.Add(Labels.Of(d, i));
         }
         _contextLine = ContextLine(d, r);
+        _currentFrame = frame;
         _reply = null;
+        _explainReply = null;
+        _explainRequestedSerial = -1;
+        _explainTopRow = -1;
+        _explainAltRow = -1;
         Request req = new Request { Serial = ++_serial, Frame = frame };
         req.Header["op"] = "infer";
         req.Header["id"] = _serial;
@@ -1441,6 +1526,75 @@ public sealed class AdvisorLoop : IDisposable
         Render();
     }
 
+    private void PollExplainReply()
+    {
+        JsonObject? exReply = _client.TakeExplainReply(out long serial);
+        if (exReply == null)
+        {
+            return;
+        }
+        if (exReply["ok"]?.GetValue<bool>() != true)
+        {
+            string err = (string?)exReply["error"] ?? "";
+            if (err.Contains("unknown op", StringComparison.OrdinalIgnoreCase))
+            {
+                _serverSupportsExplain = false;
+                Log.Info("connected server does not implement op 'explain'; disabling explain queries for this connection");
+            }
+            return;
+        }
+        if (serial != _serial || _shownSerial != _serial)
+        {
+            return;
+        }
+        _explainReply = exReply;
+        Render();
+    }
+
+    private void MaybeRequestExplain(int topRow, int altRow, IReadOnlyList<int> candidateRows, string? uxEvent)
+    {
+        if (!_cfg.ExplainEnabled || _autoPlay.Enabled || !_client.Connected || !_serverSupportsExplain)
+        {
+            return;
+        }
+        if (_shownState != ScanState.Ask || _shownSerial != _serial || _currentFrame.Length == 0)
+        {
+            return;
+        }
+        if (uxEvent != "poison_lethal" && (topRow < 0 || altRow < 0 || topRow == altRow))
+        {
+            return;
+        }
+        string candSig = candidateRows.Count > 0 ? string.Join(",", candidateRows) : "";
+        if (_explainRequestedSerial == _serial && _explainTopRow == topRow && _explainAltRow == altRow && _explainCandidateSig == candSig)
+        {
+            return;
+        }
+        _explainRequestedSerial = _serial;
+        _explainTopRow = topRow;
+        _explainAltRow = altRow;
+        _explainCandidateSig = candSig;
+        _explainReply = null;
+
+        Request req = new Request { Serial = _serial, Frame = _currentFrame };
+        req.Header["op"] = "explain";
+        req.Header["id"] = _serial;
+        req.Header["game"] = _session + "-" + _lastEpisode;
+        req.Header["top_row"] = topRow;
+        req.Header["alt_row"] = altRow;
+        if (candidateRows.Count > 0)
+        {
+            JsonArray cArr = new JsonArray();
+            for (int i = 0; i < candidateRows.Count; i++)
+            {
+                cArr.Add(candidateRows[i]);
+            }
+            req.Header["candidate_rows"] = cArr;
+        }
+        req.Header["max_factors"] = 5;
+        _client.PostExplain(req);
+    }
+
     private void ConnectionStatus(string? busy)
     {
         if (_client.Connected)
@@ -1646,7 +1800,7 @@ public sealed class AdvisorLoop : IDisposable
             _ => "",
         };
         _hud.SetContext((_shownState == ScanState.Auto
-            ? kind + (Labels.Chinese ? " · 自动推进（训练时不询问模型）" : " · auto-advanced (not asked in training)")
+            ? kind + Labels.FormatAutoAdvancedSuffix()
             : kind + _contextLine) + uxNote);
         if (reply == null)
         {
@@ -1655,10 +1809,9 @@ public sealed class AdvisorLoop : IDisposable
             {
                 pending.Add(new HudRow { Text = _shownLabels[i], Prob = 0, DeltaLogit = 0, Pending = true });
             }
-            string waitFooter = _modelSwitching
-                ? (Labels.Chinese ? "切换模型中…" : "switching model…")
-                : (Labels.Chinese ? "推理中…" : "thinking…");
+            string waitFooter = Labels.FormatThinkingFooter(_modelSwitching);
             _hud.SetRows(pending, Array.Empty<HudRow>(), "", waitFooter);
+            _hud.SetExplanation(null);
             if (_shownState == ScanState.Auto && !_settings.Visible && _shownAutoIndex >= 0 && _shownAutoIndex < _shownActions.Count)
             {
                 MarkOnGameUi(Array.Empty<(HudRow, int, int, int)>());
@@ -1708,7 +1861,7 @@ public sealed class AdvisorLoop : IDisposable
             HudRow h = merged[i].row;
             if (merged[i].count > 1)
             {
-                h.Text += Labels.Chinese ? $"（同牌{merged[i].count}张）" : $" ({merged[i].count} copies)";
+                h.Text += Labels.FormatCopiesSuffix(merged[i].count);
             }
             h.Best = i == 0 && _shownState == ScanState.Ask;
             int first = merged[i].first;
@@ -1730,11 +1883,66 @@ public sealed class AdvisorLoop : IDisposable
         string modelFooter = string.IsNullOrEmpty(_liveModelFile)
             ? ""
             : " · " + Labels.FormatModelVersion(_liveModelFile, _liveModelVersion, CurrentProtocolTag());
-        string footer = (Labels.Chinese
-            ? $"熵 {Num(reply["entropy"]):0.00} (归一 {Num(reply["entropy_norm"]):0.00}) · 合法动作 {acts.Count} · 步 {_step} · 编码 {_encodeMs:0.0} ms"
-            : $"entropy {Num(reply["entropy"]):0.00} (norm {Num(reply["entropy_norm"]):0.00}) · {acts.Count} legal · step {_step} · encode {_encodeMs:0.0} ms")
+        string footer = Labels.FormatFooter(Num(reply["entropy"]) ?? 0.0, Num(reply["entropy_norm"]) ?? 0.0, acts.Count, _step, _encodeMs)
             + modelFooter;
         _hud.SetRows(rows, extra, "", footer);
+        bool allowExplainHere = _cfg.ExplainEnabled && (!inCombat || _cfg.ExplainInCombat);
+        if (allowExplainHere && !_autoPlay.Enabled && _shownState == ScanState.Ask && _hud.Visible)
+        {
+            int topRow = -1;
+            int altRow = -1;
+            double topProb = 0.0;
+            List<int> candRows = new List<int>(Hud.MaxExplainRows);
+            int[] hudActionRows = new int[Hud.MaxExplainRows];
+            for (int i = 0; i < Hud.MaxExplainRows; i++)
+            {
+                hudActionRows[i] = (i < rows.Count && i < merged.Count && !merged[i].row.Banned) ? merged[i].first : -1;
+            }
+            for (int i = 0; i < merged.Count; i++)
+            {
+                if (merged[i].row.Banned) continue;
+                int actRow = merged[i].first;
+                double p = merged[i].row.Prob;
+                if (topRow < 0)
+                {
+                    topRow = actRow;
+                    topProb = p;
+                    candRows.Add(actRow);
+                }
+                else
+                {
+                    if (altRow < 0 && actRow != topRow)
+                    {
+                        altRow = actRow;
+                    }
+                    if (i < Hud.MaxExplainRows && i < rows.Count && candRows.Count < Hud.MaxExplainRows && actRow != topRow)
+                    {
+                        if (p >= 0.20)
+                        {
+                            candRows.Add(actRow);
+                        }
+                    }
+                }
+            }
+            if (uxEv == "poison_lethal" || (topRow >= 0 && altRow >= 0))
+            {
+                MaybeRequestExplain(topRow, altRow, candRows, uxEv);
+                bool showDetailedExplain = _cfg.ExplainDetailed || _hud.Detailed;
+                _hud.SetExplanations(Labels.FormatExplanations(_explainReply, _shownLabels, hudActionRows, showDetailedExplain));
+            }
+            else
+            {
+                _hud.SetExplanations(null);
+            }
+        }
+        else
+        {
+            if (inCombat && !_cfg.ExplainInCombat)
+            {
+                _client.CancelExplain();
+            }
+            _hud.SetExplanations(null);
+        }
         MarkOnGameUi(merged);
     }
 
@@ -1786,17 +1994,16 @@ public sealed class AdvisorLoop : IDisposable
 
     private static string ContextLine(Decision d, ScanResult r)
     {
-        bool zh = Labels.Chinese;
         RunState? run = d.Episode?.Run;
-        string floor = run == null ? "" : (zh ? $" · 第{run.CurrentActIndex + 1}幕 {run.TotalFloor}层" : $" · act {run.CurrentActIndex + 1} floor {run.TotalFloor}");
+        string floor = run == null ? "" : Labels.FormatContextFloor(run.CurrentActIndex + 1, run.TotalFloor);
         if (d.Context is CombatContext cc && cc.State != null)
         {
             var pcs = run?.Players[0].PlayerCombatState;
-            return floor + (zh ? $" · 回合 {cc.State.RoundNumber}" : $" · turn {cc.State.RoundNumber}") + (pcs != null ? (zh ? $" · 能量 {pcs.Energy}" : $" · energy {pcs.Energy}") : "");
+            return floor + Labels.FormatContextCombat(cc.State.RoundNumber, pcs?.Energy);
         }
         if (d.Context is CardSelectContext sc)
         {
-            return floor + (zh ? $" · 已选 {sc.Picked.Count}/{sc.MaxSelect}" : $" · picked {sc.Picked.Count}/{sc.MaxSelect}");
+            return floor + Labels.FormatContextPicked(sc.Picked.Count, sc.MaxSelect);
         }
         return floor;
     }

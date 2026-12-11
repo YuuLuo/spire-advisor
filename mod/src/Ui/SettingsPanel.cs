@@ -226,22 +226,39 @@ public sealed class SettingsPanel : IDisposable
         // ---- Section 0: Interface & Display (Language, Scale, TopN, TopP, Extra Rows) ----
         AddSectionHeader(body, zh ? "界面与显示" : "Interface & Display");
 
-        HFlowContainer langRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        langRow.AddThemeConstantOverride("h_separation", (int)(6 * _scale));
-        langRow.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
+        HBoxContainer langRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        langRow.AddThemeConstantOverride("separation", (int)(8 * _scale));
         body.AddChild(langRow);
 
-        Label langTitle = MakeLabel(langRow, zh ? "界面语言:" : "Language:", 12, Hud.Muted);
-        langTitle.CustomMinimumSize = new Vector2(72 * _scale, 0);
-        AddChoicePill(langRow, zh ? "跟随游戏" : "Follow Game",
-            () => Config.NormalizeLanguage(_cfg.Language) == "auto",
-            () => ApplyLanguage("auto"));
-        AddChoicePill(langRow, "简体中文",
-            () => Config.NormalizeLanguage(_cfg.Language) == "zh",
-            () => ApplyLanguage("zh"));
-        AddChoicePill(langRow, "English",
-            () => Config.NormalizeLanguage(_cfg.Language) == "en",
-            () => ApplyLanguage("en"));
+        AddCycleSelector(langRow,
+            () => { Labels.SettingsExplainLabels(cfg.ExplainKey, out _, out _, out _, out string lt, out _); return lt; },
+            Labels.LanguageOptions.Length,
+            () =>
+            {
+                string cur = Config.NormalizeLanguage(_cfg.Language);
+                if (cur == "auto")
+                {
+                    return 0;
+                }
+                for (int i = 1; i < Labels.LanguageOptions.Length; i++)
+                {
+                    if (string.Equals(Labels.LanguageOptions[i].Code, cur, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return i;
+                    }
+                }
+                return 0;
+            },
+            idx => ApplyLanguage(Labels.LanguageOptions[idx].Code),
+            idx =>
+            {
+                if (idx == 0)
+                {
+                    Labels.SettingsExplainLabels(cfg.ExplainKey, out _, out _, out _, out _, out string autoLbl);
+                    return autoLbl;
+                }
+                return Labels.LanguageOptions[idx].DisplayName;
+            });
 
         AddScaleRow(body, zh ? "界面缩放" : "HUD Scale");
 
@@ -347,6 +364,25 @@ public sealed class SettingsPanel : IDisposable
             () => _cfg.ShowTopbarWinrate,
             v => { _cfg.ShowTopbarWinrate = v; NotifyChanged(immediateSave: true); },
             expand: false);
+
+        HBoxContainer toggleRow3 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        toggleRow3.AddThemeConstantOverride("separation", (int)(8 * _scale));
+        body.AddChild(toggleRow3);
+
+        AddDynamicTogglePill(toggleRow3,
+            () => { Labels.SettingsExplainLabels(cfg.ExplainKey, out string w, out _, out _, out _, out _); return w; },
+            () => _cfg.ExplainEnabled,
+            v => { _cfg.ExplainEnabled = v; NotifyChanged(immediateSave: true); });
+
+        AddDynamicTogglePill(toggleRow3,
+            () => { Labels.SettingsExplainLabels(cfg.ExplainKey, out _, out string dw, out _, out _, out _); return dw; },
+            () => _cfg.ExplainDetailed,
+            v => { _cfg.ExplainDetailed = v; if (v) _cfg.ExplainEnabled = true; NotifyChanged(immediateSave: true); });
+
+        AddDynamicTogglePill(toggleRow3,
+            () => { Labels.SettingsExplainLabels(cfg.ExplainKey, out _, out _, out string cw, out _, out _); return cw; },
+            () => _cfg.ExplainInCombat,
+            v => { _cfg.ExplainInCombat = v; NotifyChanged(immediateSave: true); });
 
         if (_server != null)
         {
@@ -1189,11 +1225,42 @@ public sealed class SettingsPanel : IDisposable
         };
     }
 
-    private void AddTogglePill(Control parent, string label, Func<bool> getter, Action<bool> setter, bool expand = true)
+    public void ApplyFonts()
+    {
+        Font? body = Hud.BodyFont;
+        Font? bold = Hud.BoldFont ?? Hud.BodyFont;
+        if (body == null && bold == null)
+        {
+            return;
+        }
+        ApplyFontsNode(_panel, body, bold);
+    }
+
+    private static void ApplyFontsNode(Node n, Font? body, Font? bold)
+    {
+        if (n is Label lbl && body != null)
+        {
+            lbl.AddThemeFontOverride("font", body);
+        }
+        else if (n is Button btn && body != null)
+        {
+            btn.AddThemeFontOverride("font", body);
+        }
+        int count = n.GetChildCount();
+        for (int i = 0; i < count; i++)
+        {
+            ApplyFontsNode(n.GetChild(i), body, bold);
+        }
+    }
+
+    private void AddTogglePill(Control parent, string label, Func<bool> getter, Action<bool> setter, bool expand = true) =>
+        AddDynamicTogglePill(parent, () => label, getter, setter, expand);
+
+    private void AddDynamicTogglePill(Control parent, Func<string> getLabel, Func<bool> getter, Action<bool> setter, bool expand = true)
     {
         Color accent = Hud.ThemeAccent;
         Color accentDim = Hud.ThemeAccentDim;
-        Button b = MakeButton(parent, label, 12, new Color(1f, 1f, 1f, 0.06f), new Color(accent, 0.35f), Hud.Cream);
+        Button b = MakeButton(parent, getLabel(), 12, new Color(1f, 1f, 1f, 0.06f), new Color(accent, 0.35f), Hud.Cream);
         if (expand)
         {
             b.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
@@ -1207,8 +1274,8 @@ public sealed class SettingsPanel : IDisposable
         void Sync()
         {
             bool on = getter();
-            string state = Labels.Chinese ? (on ? "● 开" : "○ 关") : (on ? "● ON" : "○ OFF");
-            b.Text = $"{label}  {state}";
+            string state = Labels.OnOffPill(on);
+            b.Text = $"{getLabel()}  {state}";
             b.AddThemeColorOverride("font_color", on ? Hud.Good : Hud.Muted);
             b.AddThemeColorOverride("font_hover_color", on ? Hud.Good : Hud.Cream);
             b.AddThemeStyleboxOverride("normal", on ? onNormal : offNormal);
@@ -1232,6 +1299,16 @@ public sealed class SettingsPanel : IDisposable
         Func<int> getIndex,
         Action<int> setIndex,
         Func<int, string> formatIndex,
+        bool compact = false) =>
+        AddCycleSelector(parent, () => label, count, getIndex, setIndex, formatIndex, compact);
+
+    private void AddCycleSelector(
+        Control parent,
+        Func<string> getLabel,
+        int count,
+        Func<int> getIndex,
+        Action<int> setIndex,
+        Func<int, string> formatIndex,
         bool compact = false)
     {
         Color accent = Hud.ThemeAccent;
@@ -1244,7 +1321,7 @@ public sealed class SettingsPanel : IDisposable
         wrap.AddThemeConstantOverride("separation", (int)(4 * _scale));
         parent.AddChild(wrap);
 
-        Label title = MakeLabel(wrap, label, 12, Hud.Muted);
+        Label title = MakeLabel(wrap, getLabel(), 12, Hud.Muted);
         if (!compact)
         {
             title.CustomMinimumSize = new Vector2(68 * _scale, 0);
@@ -1265,6 +1342,7 @@ public sealed class SettingsPanel : IDisposable
 
         void Sync()
         {
+            title.Text = getLabel();
             int idx = ((getIndex() % count) + count) % count;
             valBtn.Text = formatIndex(idx);
             valBtn.AddThemeColorOverride("font_color", idx == 0 ? Hud.Good : accent);

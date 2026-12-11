@@ -68,6 +68,7 @@ public sealed class Config
     [JsonPropertyName("show_combat_extra_rows")] public bool ShowCombatExtraRows { get; set; } = true;
 
     // ---- Hotkeys (Godot Key enum names) ----
+    [JsonPropertyName("explain_key")] public string ExplainKey { get; set; } = "F5";
     [JsonPropertyName("highlight_key")] public string HighlightKey { get; set; } = "F6";
     [JsonPropertyName("detail_key")] public string DetailKey { get; set; } = "F7";
     [JsonPropertyName("toggle_key")] public string ToggleKey { get; set; } = "F8";
@@ -75,7 +76,10 @@ public sealed class Config
     [JsonPropertyName("autoplay_key")] public string AutoplayKey { get; set; } = "F10";
     [JsonPropertyName("settings_key")] public string SettingsKey { get; set; } = "F11";
 
-    // ---- In-Game Highlight & Single-Step Assist ----
+    // ---- In-Game Highlight, Explanation & Single-Step Assist ----
+    [JsonPropertyName("explain_enabled")] public bool ExplainEnabled { get; set; } = true;
+    [JsonPropertyName("explain_detailed")] public bool ExplainDetailed { get; set; } = false;
+    [JsonPropertyName("explain_in_combat")] public bool ExplainInCombat { get; set; } = false;
     [JsonPropertyName("highlight_enabled")] public bool HighlightEnabled { get; set; } = true;
     [JsonPropertyName("highlight_top_k")] public int HighlightTopK { get; set; } = 3;
     [JsonPropertyName("assist_click_enabled")] public bool AssistClickEnabled { get; set; } = false;
@@ -121,16 +125,47 @@ public sealed class Config
         {
             return "auto";
         }
-        string low = lang.Trim().ToLowerInvariant();
-        if (low is "zh" or "zhs" or "zht" or "zh-cn" or "zh_cn" or "zh-tw" or "zh_tw" or "chinese")
+        string low = lang.Trim().Replace('_', '-').ToLowerInvariant();
+        if (low == "auto")
         {
-            return "zh";
+            return "auto";
         }
-        if (low is "en" or "eng" or "en-us" or "en_us" or "en-gb" or "en_gb" or "english")
+        return low switch
         {
-            return "en";
-        }
-        return "auto";
+            "zht" or "zh-tw" or "zh-hk" or "zh-mo" or "zh-hant" => "zht",
+            "zh" or "zhs" or "zh-cn" or "zh-sg" or "zh-hans" or "chinese" => "zhs",
+            "kor" or "ko" or "korean" => "kor",
+            "jpn" or "ja" or "jp" or "japanese" => "jpn",
+            "deu" or "ger" or "de" or "german" => "deu",
+            "fra" or "fre" or "fr" or "french" => "fra",
+            "spa" or "esp" or "es" or "spanish" => "spa",
+            "ptb" or "por" or "pt" or "pt-br" or "pt-pt" or "portuguese" => "ptb",
+            "rus" or "ru" or "russian" => "rus",
+            "pol" or "pl" or "polish" => "pol",
+            "ita" or "it" or "italian" => "ita",
+            "tur" or "tr" or "turkish" => "tur",
+            "tha" or "th" or "thai" => "tha",
+            "ind" or "id" or "in" or "indonesian" => "ind",
+            "ara" or "ar" or "arabic" => "ara",
+            "en" or "eng" or "en-us" or "en-gb" or "english" => "eng",
+            _ => low.StartsWith("zh-tw", StringComparison.Ordinal) || low.StartsWith("zh-hk", StringComparison.Ordinal) || low.StartsWith("zh-hant", StringComparison.Ordinal) ? "zht"
+                : low.StartsWith("zh", StringComparison.Ordinal) ? "zhs"
+                : low.StartsWith("ko", StringComparison.Ordinal) ? "kor"
+                : low.StartsWith("ja", StringComparison.Ordinal) ? "jpn"
+                : low.StartsWith("de", StringComparison.Ordinal) ? "deu"
+                : low.StartsWith("fr", StringComparison.Ordinal) ? "fra"
+                : low.StartsWith("es", StringComparison.Ordinal) ? "spa"
+                : low.StartsWith("pt", StringComparison.Ordinal) ? "ptb"
+                : low.StartsWith("ru", StringComparison.Ordinal) ? "rus"
+                : low.StartsWith("pl", StringComparison.Ordinal) ? "pol"
+                : low.StartsWith("it", StringComparison.Ordinal) ? "ita"
+                : low.StartsWith("tr", StringComparison.Ordinal) ? "tur"
+                : low.StartsWith("th", StringComparison.Ordinal) ? "tha"
+                : low.StartsWith("id", StringComparison.Ordinal) ? "ind"
+                : low.StartsWith("ar", StringComparison.Ordinal) ? "ara"
+                : low.StartsWith("en", StringComparison.Ordinal) ? "eng"
+                : "auto",
+        };
     }
 
     public static string NormalizeAutoplayGameMode(string? mode)
@@ -270,6 +305,7 @@ public sealed class Config
     public void ResetSettingsToDefaults()
     {
         Config d = new Config();
+        Language = d.Language;
         SelectedModel = d.SelectedModel;
         Language = d.Language;
         HudScale = d.HudScale;
@@ -278,6 +314,9 @@ public sealed class Config
         ShowCombatExtraRows = d.ShowCombatExtraRows;
         HudCollapsed = d.HudCollapsed;
         ScanIntervalMs = d.ScanIntervalMs;
+        ExplainEnabled = d.ExplainEnabled;
+        ExplainDetailed = d.ExplainDetailed;
+        ExplainInCombat = d.ExplainInCombat;
         HighlightEnabled = d.HighlightEnabled;
         HighlightTopK = d.HighlightTopK;
         AssistClickEnabled = d.AssistClickEnabled;
