@@ -1,6 +1,7 @@
 """Regression test suite for SpireAdvisor v1.9.0 fixes & STS2 v0.115.0 adaptation."""
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
@@ -72,6 +73,94 @@ class V190VocabAndStaticTests(unittest.TestCase):
                     window,
                     msg=f"int64 scatter_reduce found near offset {m.start()} in {rel}",
                 )
+
+    def test_no_int64_atomic_ops_in_spire_modules(self) -> None:
+        """Guard all server/spire/*.py modules against int64 index_add / scatter_reduce (Apple M1 MPS Metal lacks 64-bit integer atomics)."""
+        atomic_ops = {"index_add", "index_add_", "scatter_reduce", "scatter_reduce_", "scatter_add", "scatter_add_"}
+        violations: list[str] = []
+        for py_path in sorted((_SERVER_DIR / "spire").glob("*.py")):
+            src = py_path.read_text(encoding="utf-8")
+            lines = src.splitlines()
+            tree = ast.parse(src, filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in atomic_ops:
+                    recv = node.func.value
+                    s = getattr(recv, "lineno", node.lineno) - 1
+                    e = getattr(recv, "end_lineno", s + 1)
+                    recv_src = "\n".join(lines[s:e])
+                    if ("torch.long" in recv_src or "torch.int64" in recv_src) and "torch.int32" not in recv_src:
+                        violations.append(f"{py_path.name}:{node.lineno} ({node.func.attr}): {recv_src.strip()}")
+        self.assertEqual(violations, [], msg="int64 atomic op(s) found:\n" + "\n".join(violations))
+
+    def test_calc6r6_modules_int32_index_add_runtime(self) -> None:
+        """Exercise all int32 index_add paths in DominatedAndPowerFirstV1Module & EnchantSelectV1Module."""
+        import torch
+        from spire.dominated_and_power_first_v1 import DominatedAndPowerFirstV1Module
+        from spire.enchant_select_v1 import EnchantSelectV1Module
+        from spire.tokenize import Ent, Tokenizer, TokenizerConfig
+
+        vocab = Vocab.load(_REPO_DIR / "vocab" / "vocab.json")
+        catalog = Catalog.load(_REPO_DIR / "vocab" / "catalog.json", vocab)
+        cid = lambda name: int(vocab.categories["card"].index[name])
+        rid = lambda name: int(vocab.categories["relic"].index[name])
+        pid = lambda name: int(vocab.categories["power"].index[name])
+
+        tcfg = TokenizerConfig(
+            pool_children=True,
+            map_tokens="no_combat",
+            coop_features=True,
+            mend_target=True,
+            cycle_ban=True,
+            commit_select=True,
+            forecast=False,
+            calc=False,
+        )
+        tok = Tokenizer(vocab, tcfg)
+        frames = [
+            parse_frame(_pack_obs_frame(
+                vocab_hash=vocab.hash, catalog_hash=catalog.hash,
+                kind=int(S.Kind.COMBAT), in_combat=True,
+                actions=[(int(S.Verb.PLAY_CARD), 0), (int(S.Verb.END_TURN), 0)],
+                creatures=[(0, 1, 60, 0), (-1, 1, 30, 0)],
+                cards=[(int(S.Zone.HAND), 0, 1, cid("INFLAME"), 0)],
+                powers=[(0, pid("STRENGTH_POWER"), 2)],
+                relics=[(int(S.ItemZone.OWNED), 0, rid("BURNING_BLOOD"), 0)],
+            )),
+            parse_frame(_pack_obs_frame(
+                vocab_hash=vocab.hash, catalog_hash=catalog.hash,
+                kind=int(S.Kind.SHOP), in_combat=False,
+                actions=[(int(S.Verb.CHOOSE_OPTION), 0), (int(S.Verb.PROCEED), 0)],
+                options=[(int(S.OptionKind.SHOP_ENTRY), 0, 0, 150, int(S.Table.RELICS), 0)],
+                relics=[(int(S.ItemZone.OFFER), -1, rid("MEMBERSHIP_CARD"), 0)],
+            )),
+            parse_frame(_pack_obs_frame(
+                vocab_hash=vocab.hash, catalog_hash=catalog.hash,
+                kind=int(S.Kind.CARD_SELECT), kind_sub=int(S.CardSelectSub.DECK_ENCHANT), in_combat=False,
+                actions=[(int(S.Verb.SELECT_CARD), 0)],
+                cards=[
+                    (int(S.Zone.CHOICE), 0, 1, cid("STRIKE_IRONCLAD"), 0),
+                    (int(S.Zone.PREVIEW), 1, 1, cid("DEFEND_IRONCLAD"), 0),
+                ],
+                relics=[(int(S.ItemZone.OWNED), 0, rid("BURNING_BLOOD"), 0)],
+            )),
+        ]
+        batch = tok.collate([tok.encode(f) for f in frames])
+        B, T = batch["tok_mask"].shape
+        dp1 = DominatedAndPowerFirstV1Module(tok.layout, 32, catalog, 0.02).eval()
+        es1 = EnchantSelectV1Module(tok.layout, 32, catalog, 0.02).eval()
+        is_prev = (batch["types"] == int(Ent.CARD)) & (batch["raw"][:, es1._c_zone] == int(S.Zone.PREVIEW))
+        batch["raw"][is_prev, es1._c_ench] = 2
+        batch["raw"][is_prev, es1._c_eamt] = 1
+        with torch.no_grad():
+            dp_full = dp1.extract_features_compact(batch["types"], batch["raw"], batch["rel"], batch["dest"], B, T, torch.float32)
+            dp_comb = dp1.extract_features_combat_only(batch["types"], batch["raw"], batch["rel"], batch["dest"], B, T, torch.float32)
+            es_fast = es1.extract_features_fast(batch["types"], batch["raw"], batch["rel"], batch["dest"], B, T, torch.float32)
+        self.assertEqual(len(dp_full), 9)
+        self.assertEqual(len(dp_comb), 3)
+        self.assertEqual(len(es_fast), 8)
+        for t in (*dp_full, *dp_comb, *es_fast):
+            if t.is_floating_point():
+                self.assertTrue(torch.isfinite(t).all())
 
 
 class V190UXGuardTests(unittest.TestCase):

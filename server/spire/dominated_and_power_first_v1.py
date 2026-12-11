@@ -902,9 +902,10 @@ class DominatedAndPowerFirstV1Module(nn.Module):
         ones_m = torch.ones(M, device=dev, dtype=torch.float32)
 
         def _sum_b_long(mask: Tensor, vals: Tensor) -> Tensor:
-            return torch.zeros(B + p_sink, device=dev, dtype=torch.long).index_add(
-                0, torch.where(mask, f_id, sink_b), torch.where(mask, vals.long(), 0)
-            )[:B]
+            # Use int32 index_add (not int64) for Apple M1 MPS compatibility (Metal lacks 64-bit integer atomics on Apple7).
+            return torch.zeros(B + p_sink, device=dev, dtype=torch.int32).index_add(
+                0, torch.where(mask, f_id, sink_b), torch.where(mask, vals.to(torch.int32), 0)
+            )[:B].long()
 
         def _sum_b_float(mask: Tensor, vals: Tensor) -> Tensor:
             return torch.zeros(B + p_sink, device=dev, dtype=torch.float32).index_add(
@@ -926,14 +927,14 @@ class DominatedAndPowerFirstV1Module(nn.Module):
         is_glob = (types == int(Ent.GLOBAL)) & tok_ok
         is_dec = (types == int(Ent.DECISION)) & tok_ok
 
-        # Fused GLOBAL scatter: [kind, in_combat]
+        # Fused GLOBAL scatter: [kind, in_combat] (int32 index_add for Apple M1 MPS compatibility)
         g_vals = torch.stack(
-            [raw[:, self._g_kind].long(), raw[:, self._g_in_combat].long()],
+            [raw[:, self._g_kind].to(torch.int32), raw[:, self._g_in_combat].to(torch.int32)],
             dim=1,
-        ) * is_glob.long().unsqueeze(1)
-        g_b = torch.zeros((B + p_sink, 2), device=dev, dtype=torch.long).index_add(
+        ) * is_glob.to(torch.int32).unsqueeze(1)
+        g_b = torch.zeros((B + p_sink, 2), device=dev, dtype=torch.int32).index_add(
             0, torch.where(is_glob, f_id, sink_b), g_vals
-        )[:B]
+        )[:B].long()
         g_kind_b = g_b[:, 0]
         g_in_combat_b = g_b[:, 1] > 0
         is_combat_b = (g_kind_b == int(Kind.COMBAT)) & g_in_combat_b
@@ -944,12 +945,12 @@ class DominatedAndPowerFirstV1Module(nn.Module):
             is_cr_b = (g_kind_b == int(Kind.CARD_REWARD)) & (~g_in_combat_b)
             is_shop_b = (g_kind_b == int(Kind.SHOP)) & (~g_in_combat_b)
             dec_vals = torch.stack(
-                [raw[:, self._dec_act_seat].long(), raw[:, self._dec_shop_flags].long()],
+                [raw[:, self._dec_act_seat].to(torch.int32), raw[:, self._dec_shop_flags].to(torch.int32)],
                 dim=1,
-            ) * is_dec.long().unsqueeze(1)
-            dec_b = torch.zeros((B + p_sink, 2), device=dev, dtype=torch.long).index_add(
+            ) * is_dec.to(torch.int32).unsqueeze(1)
+            dec_b = torch.zeros((B + p_sink, 2), device=dev, dtype=torch.int32).index_add(
                 0, torch.where(is_dec, f_id, sink_b), dec_vals
-            )[:B]
+            )[:B].long()
             act_seat_b = dec_b[:, 0].clamp(0, 3)
             shop_flags_b = dec_b[:, 1]
             is_real_merch_b = is_shop_b & ((shop_flags_b & int(ShopFlag.FAKE_MERCHANT)) == 0)
@@ -1105,9 +1106,9 @@ class DominatedAndPowerFirstV1Module(nn.Module):
             sh_stocked = is_sh_opt & ((opt_flags & int(OptionFlag.STOCKED)) != 0) & opt_usable & (opt_price >= 0.0)
             sh_aff = sh_stocked & (seat_gold_b[f_id] >= opt_price)
 
-            tok_rel_id = torch.zeros(BT + p_sink, device=dev, dtype=torch.long).index_add(
-                0, torch.where(is_relic, tok_dst, sink_bt), torch.where(is_relic, r_id, 0)
-            )[:BT]
+            tok_rel_id = torch.zeros(BT + p_sink, device=dev, dtype=torch.int32).index_add(
+                0, torch.where(is_relic, tok_dst, sink_bt), torch.where(is_relic, r_id.to(torch.int32), 0)
+            )[:BT].long()
             rel1 = rel[:, 1].long()
             rel1_ok = is_sh_opt & (rel1 >= 0) & (rel1 < BT)
             direct_rid = torch.where(rel1_ok, tok_rel_id[rel1.clamp(0, bt_max)], 0)
@@ -1202,10 +1203,10 @@ class DominatedAndPowerFirstV1Module(nn.Module):
         is_act_player = is_cr & (cr_kind == int(CreatureKind.PLAYER)) & (cr_seat == act_seat_b[f_id]) & cr_alive
         is_live_enemy = is_cr & (cr_kind == int(CreatureKind.ENEMY)) & cr_alive
 
-        role_val = torch.where(is_act_player, 1, torch.where(is_live_enemy, 2, 0)).to(torch.long)
-        tok_role = torch.zeros(BT + p_sink, device=dev, dtype=torch.long).index_add(
+        role_val = torch.where(is_act_player, 1, torch.where(is_live_enemy, 2, 0)).to(torch.int32)
+        tok_role = torch.zeros(BT + p_sink, device=dev, dtype=torch.int32).index_add(
             0, torch.where(is_act_player | is_live_enemy, tok_dst, sink_bt), role_val
-        )[:BT]
+        )[:BT].long()
 
         is_pow = (types == int(Ent.POWER)) & rel0_ok
         pw_b = (rel0_clamped // max(T, 1)).clamp(0, max(B - 1, 0))
