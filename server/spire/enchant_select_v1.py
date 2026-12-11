@@ -653,14 +653,15 @@ class EnchantSelectV1Module(nn.Module):
         is_glob = (types == int(Ent.GLOBAL)) & tok_ok
         is_dec = (types == int(Ent.DECISION)) & tok_ok
 
-        g_cols = [tok_dst, raw[:, self._g_kind].long(), raw[:, self._g_kind_sub].long()]
+        # Use int32 index_add (not int64) for Apple M1 MPS compatibility (Metal lacks 64-bit integer atomics on Apple7).
+        g_cols = [tok_dst.to(torch.int32), raw[:, self._g_kind].to(torch.int32), raw[:, self._g_kind_sub].to(torch.int32)]
         if self._g_sel_eid >= 0:
-            g_cols.append(raw[:, self._g_sel_eid].long())
-            g_cols.append(raw[:, self._g_sel_eamt].long())
-        g_vals = torch.stack(g_cols, dim=1) * is_glob.long().unsqueeze(1)
-        g_b = torch.zeros((B + p_sink, len(g_cols)), device=dev, dtype=torch.long).index_add(
+            g_cols.append(raw[:, self._g_sel_eid].to(torch.int32))
+            g_cols.append(raw[:, self._g_sel_eamt].to(torch.int32))
+        g_vals = torch.stack(g_cols, dim=1) * is_glob.to(torch.int32).unsqueeze(1)
+        g_b = torch.zeros((B + p_sink, len(g_cols)), device=dev, dtype=torch.int32).index_add(
             0, torch.where(is_glob, f_id, sink_b), g_vals
-        )[:B]
+        )[:B].long()
         glob_tok_idx = g_b[:, 0]
         g_kind_b = g_b[:, 1]
         g_ksub_b = g_b[:, 2]
@@ -700,10 +701,12 @@ class EnchantSelectV1Module(nn.Module):
         eff_amt_bf = torch.where(sel_eamt_bf > 0.0, sel_eamt_bf, 1.0) * active_bf
 
         dec_dst_b = torch.where(is_dec, f_id, sink_b)
-        dec_long_vals = torch.stack([tok_dst, raw[:, self._dec_act_seat].long()], dim=1) * is_dec.long().unsqueeze(1)
-        dec_long_b = torch.zeros((B + p_sink, 2), device=dev, dtype=torch.long).index_add(
+        dec_long_vals = torch.stack(
+            [tok_dst.to(torch.int32), raw[:, self._dec_act_seat].to(torch.int32)], dim=1
+        ) * is_dec.to(torch.int32).unsqueeze(1)
+        dec_long_b = torch.zeros((B + p_sink, 2), device=dev, dtype=torch.int32).index_add(
             0, dec_dst_b, dec_long_vals
-        )[:B]
+        )[:B].long()
         dec_tok_idx = dec_long_b[:, 0]
         act_seat_b = dec_long_b[:, 1]
 
@@ -1171,9 +1174,9 @@ class EnchantSelectV1Module(nn.Module):
 
         # ---- 8. Scatter Zone.CHOICE onto (BT, ...) with 256-way spread sink ----
         ch_bt_dst = torch.where(c_in_choice, tok_dst, sink_bt_rows)
-        choice_eid_bt = torch.zeros(BT + p_sink, device=dev, dtype=torch.long).index_add(
-            0, ch_bt_dst, torch.where(c_in_choice, eid_m, 0)
-        )[:BT]
+        choice_eid_bt = torch.zeros(BT + p_sink, device=dev, dtype=torch.int32).index_add(
+            0, ch_bt_dst, torch.where(c_in_choice, eid_m.to(torch.int32), 0)
+        )[:BT].long()
         choice_num_bt = torch.zeros((BT + p_sink, ES_CHOICE_NUM_DIM), device=dev, dtype=torch.float32).index_add(
             0, ch_bt_dst, choice_num_m
         )[:BT].to(dtype)
