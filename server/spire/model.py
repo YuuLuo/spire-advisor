@@ -1628,7 +1628,11 @@ class SpireNet(nn.Module):
             cm_act_delta = cm2_act if cm_act_delta is None else cm_act_delta + cm2_act
             mech_post_delta = cm2_post if mech_post_delta is None else mech_post_delta + cm2_post
         H = x.new_zeros(N + 2, d).index_copy(0, dest, x)[: N + 1]
-        R = torch.full((N + 2, 3), N, dtype=torch.long, device=x.device).index_copy(0, dest, batch["rel"])[: N + 1]
+        R = (
+            _pre["R_all"][: N + 1]
+            if (_pre is not None and "R_all" in _pre)
+            else torch.full((N + 2, 3), N, dtype=torch.long, device=x.device).index_copy(0, dest, batch["rel"])[: N + 1]
+        )
 
         # 2. relations: token owner links, token / kid / edge related-entity links (one gather)
         edges = batch["edges"]
@@ -2774,6 +2778,33 @@ class CompiledSpireNet(nn.Module):
 
             self._c_cm2 = _tc(_run_cm2)
 
+        has_layout_scatter = (
+            net.calc5_inputs is not None
+            or net.calc6_inputs is not None
+            or net.calc6r6_inputs_v1 is not None
+            or net.orb_control_v1 is not None
+            or net.ironclad_control_v1 is not None
+            or net.ironclad_control_v2 is not None
+            or net.silent_control_v1 is not None
+            or net.silent_control_v2 is not None
+            or net.necro_control_v1 is not None
+            or net.necro_control_v2 is not None
+        )
+        self._c_layout_scatter: Any = None
+        if has_layout_scatter:
+            def _run_layout_scatter(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                N = B * T + kid_mask.shape[0] + var_mask.shape[0] + B * act_mask.shape[1]
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                return full_types, full_raw, R_all
+
+            self._c_layout_scatter = _tc(_run_layout_scatter)
+
         self._c_calc56: Any = None
         if net.calc5_inputs is not None or net.calc6_inputs is not None or net.calc6r6_inputs_v1 is not None:
             c5m, c6m, c6r6m, oc1m_c56 = net.calc5_inputs, net.calc6_inputs, net.calc6r6_inputs_v1, net.orb_control_v1
@@ -2782,20 +2813,16 @@ class CompiledSpireNet(nn.Module):
             oc1_c56_dtype = oc1m_c56.in_proj.weight.dtype if oc1m_c56 is not None else c5_dtype
 
             def _run_calc56(
-                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
-                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
-            ) -> tuple[tuple[Tensor, Tensor, Tensor, Tensor], Any, Any, Any, Any]:
+                tok_mask: Tensor, kid_mask: Tensor,
+                full_types: Tensor, full_raw: Tensor, R_all: Tensor,
+            ) -> tuple[Any, Any, Any, Any]:
                 B, T = tok_mask.shape
-                A = act_mask.shape[1]
-                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                Nk = kid_mask.shape[0]
                 BT = B * T
                 k0, v0 = BT, BT + Nk
-                N = BT + Nk + Nv + B * A
-                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
                 tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
                 tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
-                R_kid = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)[k0:v0]
+                R_kid = R_all[k0:v0]
                 c5_out = (
                     c5m.extract_kid_features(tok_types, tok_raw, kid_type_only, kid_raw, R_kid[:, 0], R_kid[:, 1], T, BT, B, c5_dtype)
                     if c5m is not None else None
@@ -2809,10 +2836,13 @@ class CompiledSpireNet(nn.Module):
                     if c6r6m is not None else None
                 )
                 oc1_out = (
-                    oc1m_c56.extract_features(tok_types, tok_raw, kid_type_only, kid_raw, R_kid[:, 0], T, BT, B, oc1_c56_dtype)
+                    oc1m_c56.extract_features(
+                        tok_types, tok_raw, kid_type_only, kid_raw, R_kid[:, 0],
+                        T, BT, B, oc1_c56_dtype, tok_owner=R_all[:BT, 0],
+                    )
                     if oc1m_c56 is not None else None
                 )
-                return (tok_types, tok_raw, kid_type_only, kid_raw), c5_out, c6_out, c6r6_out, oc1_out
+                return c5_out, c6_out, c6r6_out, oc1_out
 
             self._c_calc56 = _tc(_run_calc56)
 
@@ -2822,20 +2852,15 @@ class CompiledSpireNet(nn.Module):
             oc1_dtype = oc1m.in_proj.weight.dtype
 
             def _run_orb_ctrl(
-                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
-                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+                tok_mask: Tensor, kid_mask: Tensor,
+                full_types: Tensor, full_raw: Tensor, R_all: Tensor,
             ) -> tuple[Tensor, Tensor]:
                 B, T = tok_mask.shape
-                A = act_mask.shape[1]
-                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                Nk = kid_mask.shape[0]
                 BT = B * T
                 k0, v0 = BT, BT + Nk
-                N = BT + Nk + Nv + B * A
-                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
                 tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
                 tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
-                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
                 return oc1m.extract_features(
                     tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
                     T, BT, B, oc1_dtype, tok_owner=R_all[:BT, 0],
@@ -2885,20 +2910,15 @@ class CompiledSpireNet(nn.Module):
             ic1_dtype = ic1m.hand_in.weight.dtype
 
             def _run_ic_ctx(
-                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
-                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+                tok_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                full_types: Tensor, full_raw: Tensor, R_all: Tensor,
             ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
                 B, T = tok_mask.shape
-                A = act_mask.shape[1]
                 Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
                 BT = B * T
                 k0, v0, a0 = BT, BT + Nk, BT + Nk + Nv
-                N = a0 + B * A
-                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
                 tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
                 tok_raw, kid_raw, var_raw = full_raw[:BT], full_raw[k0:v0], full_raw[v0:a0]
-                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
                 tok_vars, b_ctx, bt_ctx, wp_min_b, enrage_max_b = ic1m.extract_context(
                     tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
                     T, BT, B, var_raw=var_raw, var_owner=R_all[v0:a0, 0], tok_owner=R_all[:BT, 0],
@@ -2923,20 +2943,15 @@ class CompiledSpireNet(nn.Module):
             ic2_dtype = ic2m.hand_in.weight.dtype
 
             def _run_ironclad_ctrl2(
-                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
-                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+                tok_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                full_types: Tensor, full_raw: Tensor, R_all: Tensor,
             ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
                 B, T = tok_mask.shape
-                A = act_mask.shape[1]
                 Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
                 BT = B * T
                 k0, v0, a0 = BT, BT + Nk, BT + Nk + Nv
-                N = a0 + B * A
-                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
                 tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
                 tok_raw, kid_raw, var_raw = full_raw[:BT], full_raw[k0:v0], full_raw[v0:a0]
-                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
                 return ic2m.extract_features(
                     tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
                     T, BT, B, ic2_dtype, var_raw=var_raw, var_owner=R_all[v0:a0, 0], tok_owner=R_all[:BT, 0],
@@ -2950,20 +2965,15 @@ class CompiledSpireNet(nn.Module):
             sc1_dtype = sc1m.hand_in.weight.dtype
 
             def _run_silent_ctrl(
-                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
-                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+                tok_mask: Tensor, kid_mask: Tensor,
+                full_types: Tensor, full_raw: Tensor, R_all: Tensor,
             ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
                 B, T = tok_mask.shape
-                A = act_mask.shape[1]
-                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                Nk = kid_mask.shape[0]
                 BT = B * T
                 k0, v0 = BT, BT + Nk
-                N = BT + Nk + Nv + B * A
-                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
                 tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
                 tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
-                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
                 return sc1m.extract_features(
                     tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
                     T, BT, B, sc1_dtype, tok_owner=R_all[:BT, 0],
@@ -2977,20 +2987,16 @@ class CompiledSpireNet(nn.Module):
             sc2_dtype = sc2m.hand_in.weight.dtype
 
             def _run_silent_ctrl2(
-                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
-                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+                tok_mask: Tensor, kid_mask: Tensor,
+                full_types: Tensor, full_raw: Tensor, R_all: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor,
             ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
                 B, T = tok_mask.shape
-                A = act_mask.shape[1]
-                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                Nk = kid_mask.shape[0]
                 BT = B * T
                 k0, v0 = BT, BT + Nk
-                N = BT + Nk + Nv + B * A
-                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
                 tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
                 tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
-                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
                 return sc2m.extract_features(
                     tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
                     T, BT, B, sc2_dtype, tok_owner=R_all[:BT, 0],
@@ -3031,20 +3037,15 @@ class CompiledSpireNet(nn.Module):
             nc1_dtype = nc1m.hand_in.weight.dtype
 
             def _run_necro_ctrl(
-                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
-                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+                tok_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                full_types: Tensor, full_raw: Tensor, R_all: Tensor,
             ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
                 B, T = tok_mask.shape
-                A = act_mask.shape[1]
                 Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
                 BT = B * T
                 k0, v0, a0 = BT, BT + Nk, BT + Nk + Nv
-                N = a0 + B * A
-                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
                 tok_types, kid_type_only, var_type_only = full_types[:BT], full_types[k0:v0], full_types[v0:a0]
                 tok_raw, kid_raw, var_raw = full_raw[:BT], full_raw[k0:v0], full_raw[v0:a0]
-                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
                 return nc1m.extract_features(
                     tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
                     var_type_only, var_raw, R_all[v0:a0, 0],
@@ -3059,20 +3060,15 @@ class CompiledSpireNet(nn.Module):
             nc2_dtype = nc2m.hand_in.weight.dtype
 
             def _run_necro_ctrl2(
-                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
-                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+                tok_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                full_types: Tensor, full_raw: Tensor, R_all: Tensor,
             ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
                 B, T = tok_mask.shape
-                A = act_mask.shape[1]
                 Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
                 BT = B * T
                 k0, v0, a0 = BT, BT + Nk, BT + Nk + Nv
-                N = a0 + B * A
-                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
-                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
                 tok_types, kid_type_only, var_type_only = full_types[:BT], full_types[k0:v0], full_types[v0:a0]
                 tok_raw, kid_raw, var_raw = full_raw[:BT], full_raw[k0:v0], full_raw[v0:a0]
-                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
                 return nc2m.extract_features(
                     tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
                     var_type_only, var_raw, R_all[v0:a0, 0],
@@ -3241,9 +3237,20 @@ class CompiledSpireNet(nn.Module):
                     pre["cm1"] = self._c_cm1(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
                 if self._c_cm2 is not None:
                     pre["cm2"] = self._c_cm2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+            full_types: Tensor | None = None
+            full_raw: Tensor | None = None
+            R_all: Tensor | None = None
+            if self._c_layout_scatter is not None:
+                full_types, full_raw, R_all = self._c_layout_scatter(
+                    tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest
+                )
+                BT = tok_mask.shape[0] * tok_mask.shape[1]
+                k0, v0 = BT, BT + kid_mask.shape[0]
+                pre["R_all"] = R_all
+                pre["ext_tok_kid"] = (full_types[:BT], full_raw[:BT], full_types[k0:v0], full_raw[k0:v0])
             if self._c_calc56 is not None and kid_mask.shape[0] > 0:
-                ext_tk, c5_out, c6_out, c6r6_out, oc1_out = self._c_calc56(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
-                pre["ext_tok_kid"] = ext_tk
+                assert full_types is not None and full_raw is not None and R_all is not None
+                c5_out, c6_out, c6r6_out, oc1_out = self._c_calc56(tok_mask, kid_mask, full_types, full_raw, R_all)
                 if c5_out is not None:
                     pre["c5"] = c5_out
                 if c6_out is not None:
@@ -3253,29 +3260,36 @@ class CompiledSpireNet(nn.Module):
                 if oc1_out is not None:
                     pre["oc1"] = oc1_out
             elif self._c_orb_ctrl is not None:
-                pre["oc1"] = self._c_orb_ctrl(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+                assert full_types is not None and full_raw is not None and R_all is not None
+                pre["oc1"] = self._c_orb_ctrl(tok_mask, kid_mask, full_types, full_raw, R_all)
             if self._c_fool_ctrl is not None:
                 pre["fc1"] = self._c_fool_ctrl(tok_mask, types, raw, rel, dest)
             if self._c_dd_ctx is not None and self._c_dd_feats is not None:
                 dd_ctx, dd_aux = self._c_dd_ctx(tok_mask, types, raw, rel, dest)
                 pre["dd1"] = self._c_dd_feats(tok_mask, types, raw, dest, dd_ctx, dd_aux)
             if self._c_ic_ctx is not None:
-                ic_ctx = self._c_ic_ctx(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+                assert full_types is not None and full_raw is not None and R_all is not None
+                ic_ctx = self._c_ic_ctx(tok_mask, kid_mask, var_mask, full_types, full_raw, R_all)
                 pre["ic1"] = self._c_ic_feats(tok_mask, *ic_ctx)
             if self._c_ironclad_ctrl2 is not None:
-                pre["ic2"] = self._c_ironclad_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+                assert full_types is not None and full_raw is not None and R_all is not None
+                pre["ic2"] = self._c_ironclad_ctrl2(tok_mask, kid_mask, var_mask, full_types, full_raw, R_all)
             if self._c_silent_ctrl is not None:
-                pre["sc1"] = self._c_silent_ctrl(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+                assert full_types is not None and full_raw is not None and R_all is not None
+                pre["sc1"] = self._c_silent_ctrl(tok_mask, kid_mask, full_types, full_raw, R_all)
             if self._c_silent_ctrl2 is not None:
-                pre["sc2"] = self._c_silent_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+                assert full_types is not None and full_raw is not None and R_all is not None
+                pre["sc2"] = self._c_silent_ctrl2(tok_mask, kid_mask, full_types, full_raw, R_all, types, raw, rel)
             if self._c_regent_ctrl is not None:
                 pre["rc1"] = self._c_regent_ctrl(tok_mask, types, raw, rel, dest)
             if self._c_regent_ctrl2 is not None:
                 pre["rc2"] = self._c_regent_ctrl2(tok_mask, types, raw, rel, dest)
             if self._c_necro_ctrl is not None:
-                pre["nc1"] = self._c_necro_ctrl(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+                assert full_types is not None and full_raw is not None and R_all is not None
+                pre["nc1"] = self._c_necro_ctrl(tok_mask, kid_mask, var_mask, full_types, full_raw, R_all)
             if self._c_necro_ctrl2 is not None:
-                pre["nc2"] = self._c_necro_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+                assert full_types is not None and full_raw is not None and R_all is not None
+                pre["nc2"] = self._c_necro_ctrl2(tok_mask, kid_mask, var_mask, full_types, full_raw, R_all)
             if self._c_dts1 is not None:
                 pre["dts1"] = self._c_dts1(tok_mask, types, raw, rel, dest)
             if self._c_dp1 is not None:
