@@ -1,8 +1,26 @@
 # SpireAdvisor — Slay the Spire 2 AI Advisor & Auto-Play Mod
 
-> **中文简介**：《杀戮尖塔2》（v0.114.0）游戏内实时 AI 决策顾问与可观赏自动爬塔 Mod（**v1.8.0**）。内置零 Python 自动引导本地推理服务（国内多镜像自动测速与防龟速下载），完整支持最新 `Calc6r6`（`reset_flags=268434203`，34 表，100% 动态兼容 `Calc6r4`）、全 6 角色 1207 专精控制架构（`fool_control_v1` / `defect_detail_v1`+12L / `ironclad/silent/regent/necro_control_v1+v2`）、Wave3Ult（`Calc5`/`Calc6`/`Calc6r4`）与恐惧模式（Dread / `orb_control_v1`）开源 [SpireNet](https://github.com/YuuLuo/spirenet) 强化学习模型，支持标准/恐惧模式感知自动选模与恐惧模式结算自动重开，实时展示动作概率、胜率 P(Win)、顶栏实时胜率、局面估值 V、游戏画面 Top-K 高亮框，支持游戏内手动选模与角色不匹配提醒，并支持一键辅助点击（F9）与可观赏自动爬塔（F10）。默认只读、不改游戏规则与存档。
+> **中文简介**：《杀戮尖塔2》（v0.115.0）游戏内实时 AI 决策顾问与可观赏自动爬塔 Mod（**v1.9.0**）。内置零 Python 自动引导本地推理服务（国内多镜像自动测速与防龟速下载），完整支持最新 `Calc6r6`（`reset_flags=268434203`，34 表，100% 动态兼容 `Calc6r4`）、全 6 角色 1207 专精控制架构（v2.2）与恐惧模式（Dread）开源 [SpireNet](https://github.com/YuuLuo/spirenet) 强化学习模型，支持标准/恐惧模式感知自动选模、恐惧模式结算自动重开、F11 自定义速度模板、单语言界面切换、掌机可点击折叠 HUD 与实时缩放，实时展示动作概率、胜率 P(Win)、顶栏实时胜率、局面估值 V 与游戏画面 Top-K 高亮框，支持单步辅助点击（F9）与可观赏自动爬塔（F10）。默认只读、不改游戏规则与存档。
 >
-> **English Summary**: Real-time AI tactical advisor overlay, native top-bar live win-rate indicator, on-screen Top-K highlights, single-step assist (F9), and watchable auto-play (F10) for **Slay the Spire 2 (v0.114.0)** (**v1.8.0**), backed by an auto-managed pure-Python zero-Python local [SpireNet](https://github.com/YuuLuo/spirenet) inference server with full `Calc6r6` (`reset_flags=268434203`, 100% `Calc6r4` backward compatible), 1207 per-character control modules (`fool_control_v1`, `defect_detail_v1` / 12L Defect, `ironclad/silent/regent/necro_control_v1+v2`), Wave3Ult (`Calc5`/`Calc6`/`Calc6r4`), & Dread-mode (`orb_control_v1`) support across all 6 characters, Standard-vs-Dread mode-aware auto model switching, Dread-mode auto-restart, automatic fastest-mirror probing, and live in-game manual model selection. Strictly fair-play (public screen state only), read-only by default, cross-platform Windows & macOS.
+> **English Summary**: Real-time AI tactical advisor overlay, native top-bar live win-rate indicator, on-screen Top-K highlights, single-step assist (F9), and watchable auto-play (F10) for **Slay the Spire 2 (v0.115.0)** (**v1.9.0**), backed by an auto-managed pure-Python zero-Python local [SpireNet](https://github.com/YuuLuo/spirenet) inference server with full `Calc6r6` (`reset_flags=268434203`, 100% `Calc6r4` backward compatible), 1207 per-character control modules, & Dread-mode support across all 6 characters, Standard-vs-Dread mode-aware auto model switching, Dread-mode auto-restart, F11 Custom Speed Presets, single-language UI selector, handheld clickable fold/details controls, and live HUD scale / Top-N / Top-P filtering. Strictly fair-play (public screen state only), read-only by default, cross-platform Windows & macOS.
+
+---
+
+## What's New in v1.9.0 / v1.9.0 更新亮点
+
+- **Slay the Spire 2 `v0.115.0` Adaptation / 全面适配官方 `v0.115.0`**：
+  - Adapted `mod/HostSrc/` (`MelodyCmd.Walk`, `ConductorsBaton._triggeredCompletions`, `YahPower`, `DamagePreviewTiming.Immediate`, `ValueProp.IsAoe`) and refreshed `vocab/fair-localization-eng.json` (`commit 5b7e59a8`). Zero model ID changes between `v0.114.0` and `v0.115.0`, so all existing SpireNet weights work out of the box.
+- **Core Stability, Launcher & Gameplay Bugfixes / 核心稳定性、启动器与对局机制修复**：
+  - **Windows Save-File Handle Lock Fix**: Replaced `Process.Start` for managed Windows sidecar launches with documented Win32 `CreateProcessW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (inheriting only `[NUL, stdout, stderr]` and stripping `SENTRY_GODOT_LIB_PATH`) so `progress.save` / `current_run.save` handles are never locked by background Python processes.
+  - **Shop `NMerchantCard.DoRelicFlash` Crash Fix**: Added a read-only Harmony `AsyncActivityTracker` wait for in-flight shop relic flash tweens before purchases and raised `autoplay_delay_shop_open_ms` minimum to `600 ms`.
+  - **Port `47800` Collision Protection**: Replaced blind TCP connect checks with a framed `hello` handshake probe; when a foreign app occupies `47800`, SpireAdvisor automatically falls back to a free loopback port.
+  - **Installer Self-Check Circuit-Breaker & Store Python Support**: Fixed `start_server.ps1` / `start_server.sh` to recognize Microsoft Store Python & PEP 773 `pymanager`, capture and log real `import torch` errors, immediately circuit-break with actionable guidance on Windows VC++/DLL/pagefile errors (`WinError 126/1114/1455`) instead of retrying across mirrors for 1+ hour, and cap `--force-reinstall` to 1 attempt.
+  - **Combat, UXGuard & Apple Silicon MPS Fixes**: Added `TheGambitPower` lethal-cliff awareness in `ObsEncoder.Calc` & `removal-ratings.json`; updated `UXGuard` for `DOLLYS_MIRROR` anti-Curse ban, `FIDDLE`×`GAMBLING_CHIP` 0-discard safeguard, `LAVA_LAMP`/`WING_CHARM` relic-before-card order, `Ectoplasm` gold-deferral skip, and `v0.114`/`v0.115` counter relics (`GALACTIC_DUST`, `ROYALTIES`, `PENDULUM`, etc.); switched `Calc6r6` `scatter_reduce` indices from `int64` to `int32` for Apple M1 MPS safety.
+- **UI, Custom Presets, Single-Language & Handheld Improvements / 界面、自定义模板、单语言与掌机优化**：
+  - **Mod & Complete Model Version Display**: HUD & F11 Settings display `v1.9.0` and full untruncated model filename + `vXXXXXX` training step + protocol tag (`Calc6r6`/`Calc6r4`).
+  - **F11 Custom Speed Presets**: Save, overwrite, load, and delete named custom presets storing all 12 timing & scan parameters (persisted in `SpireAdvisor.config.json`, preserved across Reset Defaults).
+  - **Single-Language UI Selector**: Added F11 Language selector (`Follow Game` / `简体中文` / `English`, live refresh, zero bilingual mixing).
+  - **Handheld & Display Controls**: Added clickable HUD `[Details]` and `[Fold]` (collapsible draggable mini-pill) buttons, live F11 `HUD Scale` (`65%–180%`), `Top-N`, `Top-P` cumulative filter, combat extra-rows toggle, `HFlowContainer` narrow-screen wrapping, and HUD row scrolling.
 
 ---
 
@@ -51,7 +69,7 @@
 
 ```text
 spire-advisor/
-├── mod/                     # C# (.NET 9) STS2 Mod source + SpireAdvisor.json manifest (v1.8.0)
+├── mod/                     # C# (.NET 9) STS2 Mod source + SpireAdvisor.json manifest (v1.9.0)
 │   ├── src/                 # Entry, Config, AdvisorLoop, AutoPlay, Assist, Hud, Highlighter, Scanner, Net
 │   ├── HostSrc/             # Unmodified fair-play ObsEncoder (PublicInputsV2 + Calc3..Calc6r6) & Driver types
 │   ├── Shim/                # Compile-time access shims
@@ -67,7 +85,7 @@ spire-advisor/
 │   ├── requirements.txt     # torch>=2.2, numpy>=1.26
 │   ├── start_server.ps1     # Windows zero-Python auto-bootstrap launcher
 │   └── start_server.sh      # macOS / Linux zero-Python auto-bootstrap launcher
-├── vocab/                   # STS2 v0.114.0 vocab.json, catalog.json, removal-ratings.json, fair-localization-eng.json (+ v01131/)
+├── vocab/                   # STS2 v0.115.0 / v0.114.0 vocab.json, catalog.json, removal-ratings.json, fair-localization-eng.json (+ v01131/)
 ├── models/                  # Place downloaded .pt checkpoints here (*.pt is gitignored)
 ├── scripts/                 # build_mod.ps1, package_workshop.ps1, package_release_zip.ps1, install_mac.sh, uninstall_mac.sh
 └── workshop/                # Steam Workshop upload guide, BBCode descriptions, cover & banner images
@@ -80,7 +98,7 @@ spire-advisor/
 ### 1. Subscribe & Drop Model Weights / 订阅 Mod 并放入模型权重（推荐方式）
 The Steam Workshop package bundles the local Python inference server (`server/`) and vocabulary tables directly inside the mod:
 1. Subscribe to **SpireAdvisor** on Steam Workshop and enable it in **Settings → Mods**.
-2. Download one or more `.pt` checkpoints from **https://github.com/YuuLuo/spirenet/releases** (game v0.114.0): supports all 6 characters (**Ironclad**, **Silent**, **Defect**, **Regent**, **Necrobinder**, **Fool**), including both the new 6-role 19M EMA checkpoints (`IRONCLAD-S49-v41954-ema.pt`, `SILENT-S35v3-v133333-ema.pt`, `DEFECT-S48-v31332-ema.pt`, `REGENT-S58-v8515-ema.pt`, `NECROBINDER-S50-v43692-ema.pt`, `FOOL-S44f-v186154-ema.pt`) and legacy `v2.0` weights (`silent-19m-ema.pt`, `defect-19m-ema.pt`, `ironclad-4m-ema.pt`, `fool-19m-ema.pt` — one file per character; multiple characters hot-switch automatically).
+2. Download one or more `.pt` checkpoints from **https://github.com/YuuLuo/spirenet/releases** (compatible with STS2 v0.115.0 / v0.114.0): supports all 6 characters (**Ironclad**, **Silent**, **Defect**, **Regent**, **Necrobinder**, **Fool**), including the 6-role v2.2 1207-control EMA checkpoints (`DEFECT-s48d12-h15-v104813-ema.pt`, `SILENT-s59r4-h18-v244774-ema.pt`, `REGENT-s58r4-h15-v64618-ema.pt`, `NECROBINDER-s50r4-h12-v107696-ema.pt`, `IRONCLAD-s49r4-h18-v97070-ema.pt`, `FOOL-s44fr4-h15-v255133-ema.pt`), `Calc6r6` / Dread checkpoints, and earlier `v2.1` / `v2.0` / `v1.1` weights — one file per character/mode; multiple characters hot-switch automatically.
 3. Launch the game and click **📂 Open Models Folder** on the HUD (or in `F11` Settings) to open `%LOCALAPPDATA%\SpireAdvisor\models\` and drop the `.pt` file(s) in.
    - **Zero-Python auto-start & auto-stop**: The mod automatically starts the local Python inference server on game launch (reusing 64-bit system Python 3.10–3.13 in `~/.spireadvisor/venv` if available, or auto-downloading an isolated **~11 MB** portable Python 3.11 into `~/.spireadvisor/py311` on Windows / `~/.spireadvisor/python` on macOS & Linux, then installing `torch` + `numpy` on first run with self-healing mirror fallback) and automatically terminates the entire process tree when the game exits (guarded by a Windows `KILL_ON_JOB_CLOSE` Job Object + `--parent-pid` watchdog).
    - **External server friendly**: If you already run an external server on `127.0.0.1:47800`, the mod passively connects to it without starting a duplicate or stopping your external server.
@@ -164,7 +182,9 @@ Most timing & behavior settings can be adjusted live in-game via **`F11`** (or t
 | `server_device` / `server_python` | `"auto"` / `""` | Device (`auto`/`cuda`/`mps`/`cpu`) & optional explicit `python.exe`/`python3` override for managed server |
 | `language` | `"auto"` | `"auto"` (follow game language), `"zh"`, or `"en"` |
 | `scan_interval_ms` | `100` | Decision-point scan interval in ms |
-| `top_n` | `8` | Max ranked actions shown in HUD |
+| `top_n` / `top_p` / `show_combat_extra_rows` | `8` / `1.0` / `true` | Max ranked actions, cumulative probability cutoff (always keeps #1), and combat End-Turn/Potion extra rows |
+| `custom_speed_presets` | `[]` | User-saved named timing templates (all 12 delay/scan values; managed in `F11` Settings) |
+| `hud_scale` / `hud_x` / `hud_y` / `start_visible` / `start_detailed` / `hud_collapsed` | `1.0` / `-1` / `132` / `true` / `false` / `false` | HUD scale (`0.65–1.80`), position, and initial / collapsed mini-pill state |
 | `highlight_key` / `detail_key` / `toggle_key` / `assist_key` / `autoplay_key` / `settings_key` | `F6` / `F7` / `F8` / `F9` / `F10` / `F11` | Hotkeys (Godot `Key` names) |
 | `highlight_enabled` / `highlight_top_k` | `true` / `3` | On-screen UI highlight toggle & count |
 | `assist_click_enabled` | `false` | Opt-in gate for `F9` single-step assist click |
@@ -185,7 +205,6 @@ Most timing & behavior settings can be adjusted live in-game via **`F11`** (or t
 | `autoplay_double_click_guard_ms` | `3500` | Anti-double-click cooldown for identical decision signature (ms) |
 | `background_keep_alive` | `true` | Keep full FPS & audio while unfocused **only while Auto-Play is active** |
 | `log_decisions` / `dump_frames` | `false` / `false` | Optional JSONL review logs / raw OBS frame dumps in `%LOCALAPPDATA%\SpireAdvisor\` |
-| `hud_scale` / `hud_x` / `hud_y` / `start_visible` / `start_detailed` | `1.0` / `-1` / `132` / `true` / `false` | HUD scale, position, and initial state |
 
 ---
 
@@ -220,7 +239,7 @@ Tests bind an ephemeral localhost port (`0`), run self-contained synthetic `Spir
 
 - **HUD shows "not connected" / 未连接推理服务**: Click **📂 Open Models Folder** on the HUD to verify `.pt` weights are placed (first-time PyTorch install takes 1–3 min; click **📄 View Setup Log** to inspect `server_bootstrap.log`). If using a manual server, verify `start_server.ps1` (or `start_server.sh`) is running on the configured host/port.
 - **HUD does not appear in-game**: Verify SpireAdvisor is enabled in **Settings → Mods**; on first-ever mod enablement STS2 prompts you to approve mods and restart once. Check `%LOCALAPPDATA%\SpireAdvisor\advisor.log`.
-- **Game updated past v0.114.0**: The vocabulary and observation encoder are pinned to STS2 `v0.114.0`. Update the mod & vocab when a new game patch releases.
+- **Game updated past v0.115.0**: The vocabulary and observation encoder are pinned to STS2 `v0.115.0`. Update the mod & vocab when a new game patch releases.
 
 ## License
 

@@ -403,6 +403,16 @@ public sealed class Highlighter
         parent.AddChild(_layer);
     }
 
+    public void Dispose()
+    {
+        Clear();
+        if (GodotObject.IsInstanceValid(_layer))
+        {
+            _layer.GetParent()?.RemoveChild(_layer);
+            _layer.QueueFree();
+        }
+    }
+
     /// <summary>For the coverage check of the test driver: the recommended action resolved to a game node, and a mark of it is on screen.</summary>
     public (bool resolved, bool visible, string nodes) TopStatus()
     {

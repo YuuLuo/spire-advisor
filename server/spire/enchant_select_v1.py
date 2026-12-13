@@ -682,9 +682,9 @@ class EnchantSelectV1Module(nn.Module):
         c_eamt_m = raw[:, self._c_eamt].long().clamp(0, 99)
         prev_vals = torch.stack([c_ench_m, c_eamt_m], dim=1) * is_preview.long().unsqueeze(1)
         prev_dst = torch.where(is_preview, f_id, sink_b)
-        prev_b = torch.zeros((B + p_sink, 2), device=dev, dtype=torch.long).scatter_reduce(
-            0, prev_dst.unsqueeze(1).expand(-1, 2), prev_vals, reduce="amax", include_self=True,
-        )[:B]
+        prev_b = torch.zeros((B + p_sink, 2), device=dev, dtype=torch.int32).scatter_reduce(
+            0, prev_dst.unsqueeze(1).expand(-1, 2), prev_vals.to(torch.int32), reduce="amax", include_self=True,
+        )[:B].long()
         prev_eid_b = prev_b[:, 0]
         prev_eamt_b = prev_b[:, 1]
         use_prev_b = is_deck_enchant_b & (sel_eid_b <= 1) & (prev_eid_b > 1)

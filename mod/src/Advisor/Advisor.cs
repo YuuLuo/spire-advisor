@@ -25,16 +25,18 @@ public sealed class AdvisorLoop : IDisposable
     private readonly Config _cfg;
     private readonly string _configPath;
     private readonly FrameSource _frames;
+    private readonly Node _root;
     private readonly Scanner _scanner;
     private AdvisorClient _client;
     private readonly ManagedServer? _server;
-    private readonly Hud _hud;
+    private Hud _hud = null!;
     private readonly TopBarWinRate _topBarWinRate;
-    private readonly SettingsPanel _settings;
-    private readonly Highlighter _marks;
+    private SettingsPanel _settings = null!;
+    private Highlighter _marks = null!;
+    private bool _pendingUiRebuild;
     private readonly AutoPlay _autoPlay;
-    private readonly Key _highlightKey, _toggleKey, _detailKey, _assistKey, _autoplayKey, _settingsKey;
-    private bool _highlightDown, _toggleDown, _detailDown, _assistDown, _autoplayDown, _settingsDown;
+    private readonly Key _minimalKey, _highlightKey, _toggleKey, _detailKey, _assistKey, _autoplayKey, _settingsKey;
+    private bool _minimalDown, _highlightDown, _toggleDown, _detailDown, _assistDown, _autoplayDown, _settingsDown;
     private int _seenConnectGen = -1;
     private string _liveModelName = "";
     private string _liveModelFile = "";
@@ -123,26 +125,60 @@ public sealed class AdvisorLoop : IDisposable
         _cfg = cfg;
         _configPath = configPath;
         _frames = frames;
+        _root = root;
         _server = server;
         _scanner = new Scanner(frames);
         _autoPlay = new AutoPlay(cfg);
         RefreshBackgroundGuard();
-        _client = new AdvisorClient(cfg.ServerHost, cfg.ServerPort, cfg.IsCloud, cfg.AccessToken, cfg.TlsPublicKeySha256);
+        _client = new AdvisorClient(cfg.ServerHost, !cfg.IsCloud && server != null && cfg.AutoManageServer ? server.EffectivePort : cfg.ServerPort, cfg.IsCloud, cfg.AccessToken, cfg.TlsPublicKeySha256);
+        if (server != null)
+        {
+            server.EffectivePortChanged += port => { if (!_cfg.IsCloud && _cfg.AutoManageServer) _client.SetPort(port); };
+            server.ServerReady += () => { if (!_cfg.IsCloud) _client.WakeReconnect(); };
+        }
         _highlightKey = ParseKeyOrDefault(cfg.HighlightKey, Key.F6);
         _detailKey = ParseKeyOrDefault(cfg.DetailKey, Key.F7);
         _toggleKey = ParseKeyOrDefault(cfg.ToggleKey, Key.F8);
         _assistKey = ParseKeyOrDefault(cfg.AssistKey, Key.F9);
         _autoplayKey = ParseKeyOrDefault(cfg.AutoplayKey, Key.F10);
         _settingsKey = ParseKeyOrDefault(cfg.SettingsKey, Key.F11);
-        _hud = new Hud(root, cfg.HudScale, new Vector2(cfg.HudX, cfg.HudY), cfg.StartVisible, cfg.StartDetailed);
-        _hud.SetKeysHint(cfg.DetailKey, cfg.ToggleKey, cfg.SettingsKey);
+        Key minimal = ParseKeyOrDefault(cfg.MinimalKey, Key.F5);
+        _minimalKey = minimal == _highlightKey || minimal == _detailKey || minimal == _toggleKey || minimal == _assistKey || minimal == _autoplayKey || minimal == _settingsKey ? Key.None : minimal;
+        if (_minimalKey == Key.None) Log.Warn("minimal mode hotkey conflicts with an existing binding; use the HUD button");
         _topBarWinRate = new TopBarWinRate(cfg.ShowTopbarWinrate);
-        _marks = new Highlighter(root, cfg.HudScale) { Enabled = cfg.HighlightEnabled };
+        _autoPlay.OnAutoPaused = msg =>
+        {
+            _autoPlayWarning = msg;
+            RefreshBackgroundGuard();
+            _settings.RefreshFromConfig();
+            ConnectionStatus(null);
+            Render();
+        };
+        BuildUi(
+            hudPos: new Vector2(cfg.HudX, cfg.HudY),
+            hudVisible: cfg.StartVisible,
+            hudDetailed: cfg.StartDetailed,
+            hudCollapsed: cfg.HudCollapsed,
+            settingsPos: null,
+            reopenSettings: false);
+    }
+
+    private void BuildUi(
+        Vector2 hudPos,
+        bool hudVisible,
+        bool hudDetailed,
+        bool hudCollapsed,
+        Vector2? settingsPos,
+        bool reopenSettings)
+    {
+        _hud = new Hud(_root, _cfg.HudScale, hudPos, hudVisible, hudDetailed, hudCollapsed);
+        _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey, _minimalKey == Key.None ? "" : _minimalKey.ToString());
+        _marks = new Highlighter(_root, _cfg.HudScale) { Enabled = _cfg.HighlightEnabled };
         _settings = new SettingsPanel(
-            root,
-            cfg,
-            configPath,
-            cfg.HudScale,
+            _root,
+            _cfg,
+            _configPath,
+            _cfg.HudScale,
             () => _autoPlay.Enabled,
             en =>
             {
@@ -159,22 +195,16 @@ public sealed class AdvisorLoop : IDisposable
                     ConnectionStatus(null);
                 }
             },
-            server);
+            _server,
+            initialPosition: settingsPos);
         _settings.ConnectionSummary = () => _client.Connected
             ? (_cfg.IsCloud ? (Labels.Chinese ? "云端已连接 · " : "Cloud connected · ") :
                 (Labels.Chinese ? "本地 / 私网已连接 · " : "Local / private connected · ")) + _client.HandshakeLatencyMs + " ms"
             : (Labels.Chinese ? "未连接 · " : "Offline · ") + _client.Status;
         _settings.ConnectionChanged = ApplyConnectionSettings;
-        _autoPlay.OnAutoPaused = msg =>
-        {
-            _autoPlayWarning = msg;
-            RefreshBackgroundGuard();
-            _settings.RefreshFromConfig();
-            ConnectionStatus(null);
-            Render();
-        };
         _settings.Changed = () =>
         {
+            _hud.SetCollapsed(_cfg.HudCollapsed);
             _autoPlay.ApplyConfig(_cfg);
             _marks.Enabled = _cfg.HighlightEnabled;
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
@@ -183,6 +213,7 @@ public sealed class AdvisorLoop : IDisposable
             RefreshBackgroundGuard();
             Render();
         };
+        _settings.UiRebuildRequested = () => _pendingUiRebuild = true;
         _settings.Closed = () =>
         {
             _lastMarked = -1;
@@ -190,25 +221,97 @@ public sealed class AdvisorLoop : IDisposable
         };
         _settings.SelectModelRequested = RequestSelectModel;
         _settings.RefreshModelsRequested = () => RequestListModels(refresh: true);
-        SyncSettingsModelState();
         _hud.OpenSettings = () => _settings.Toggle();
+        _hud.DetailToggled = () => Render();
+        _hud.CollapsedChanged = collapsed =>
+        {
+            _cfg.HudCollapsed = collapsed;
+            _settings.RefreshFromConfig();
+            try { _cfg.Save(_configPath); } catch (Exception e) { Log.Warn("HUD mode save failed: " + e.Message); }
+            Render();
+        };
         _hud.Moved = p =>
         {
             _cfg.HudX = p.X;
             _cfg.HudY = p.Y;
-            _cfg.Save(_configPath);
+            try { _cfg.Save(_configPath); } catch { }
         };
+        SyncSettingsModelState();
+        if (reopenSettings)
+        {
+            _settings.Show();
+        }
+    }
+
+    private void RebuildUiNow()
+    {
+        _pendingUiRebuild = false;
+        bool wasSettingsOpen = _settings.Visible;
+        Vector2 settingsPos = _settings.PanelPosition;
+        Vector2 hudPos = _hud.Position;
+        bool hudVisible = _hud.Visible;
+        bool hudDetailed = _hud.Detailed;
+        bool hudCollapsed = _hud.Collapsed;
+
+        Labels.Detect(_cfg.Language);
+        Entry.EnsureFontsForCurrentLanguage();
+
+        try { _settings.Dispose(); } catch { }
+        try { _hud.Dispose(); } catch { }
+        try { _marks.Dispose(); } catch { }
+
+        BuildUi(hudPos, hudVisible, hudDetailed, hudCollapsed, settingsPos, wasSettingsOpen);
+
+        if (AskDecision != null && LastScan != null)
+        {
+            _shownLabels.Clear();
+            for (int i = 0; i < AskDecision.Actions.Count; i++)
+            {
+                _shownLabels.Add(Labels.Of(AskDecision, i));
+            }
+            _contextLine = ContextLine(AskDecision, LastScan);
+        }
+        _lastMarked = -1;
+        _topBarWinRate.Sync(IsInSoloRun());
+        UpdateHeaderModel();
+        UpdateMismatchWarning();
+        if (_shownState is ScanState.NoRun or ScanState.Multiplayer)
+        {
+            if (_shownState == ScanState.Multiplayer)
+            {
+                _hud.SetStatus(Labels.Chinese ? "多人对局：暂不支持" : "multiplayer run: not supported");
+            }
+            else if (!_client.Connected)
+            {
+                ConnectionStatus(null);
+            }
+            else
+            {
+                string readyText = _cfg.IsCloud ? (Labels.Chinese ? "云端 AI 已就绪 · 等待对局开始" : "Cloud AI ready · waiting for a run") : (Labels.Chinese ? "本地 AI 已就绪 · 等待对局开始" : "AI server ready · waiting for a run");
+                _hud.SetStatus(!string.IsNullOrEmpty(_autoPlayWarning) ? _autoPlayWarning : readyText);
+            }
+            _hud.SetMetrics(null, null, null, null, null);
+        }
+        else
+        {
+            ConnectionStatus(null);
+            Render();
+        }
     }
 
     public void Dispose()
     {
+        try { _settings.Dispose(); } catch { }
+        try { _hud.Dispose(); } catch { }
+        try { _marks.Dispose(); } catch { }
         try { _topBarWinRate.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
     }
 
     private void ApplyConnectionSettings()
     {
-        if (_client.MatchesEndpoint(_cfg.ServerHost, _cfg.ServerPort, _cfg.IsCloud, _cfg.AccessToken, _cfg.TlsPublicKeySha256))
+        int currentPort = !_cfg.IsCloud && _cfg.AutoManageServer && _server != null ? _server.EffectivePort : _cfg.ServerPort;
+        if (_client.MatchesEndpoint(_cfg.ServerHost, currentPort, _cfg.IsCloud, _cfg.AccessToken, _cfg.TlsPublicKeySha256) && (_cfg.IsCloud || _cfg.ServerPort == currentPort))
             return;
         var old = _client;
         _autoPlay.Enabled = false;
@@ -274,6 +377,10 @@ public sealed class AdvisorLoop : IDisposable
             {
                 _firstFrame = false;
                 Log.Info("first frame");
+            }
+            if (_pendingUiRebuild)
+            {
+                RebuildUiNow();
             }
             double now = _clock.Elapsed.TotalMilliseconds;
             Keys();
@@ -833,6 +940,19 @@ public sealed class AdvisorLoop : IDisposable
         SyncSettingsModelState(warn, severe);
     }
 
+    private string CurrentProtocolTag()
+    {
+        SpireHost.Obs.Encoding.EncoderOptions o = _frames.Encoder.Options;
+        if (o.Calc6r6Truth) return "Calc6r6";
+        if (o.UseCalc6r5) return "Calc6r5";
+        if (o.Calc6Truth) return "Calc6r4";
+        if (o.Calc5Truth) return "Calc5";
+        if (o.Calc4Truth) return "Calc4";
+        if (o.PublicInputsV2 && o.Calc) return "Calc3";
+        if (o.PublicInputsV2) return "PubV2";
+        return o.Calc ? "Calc" : "";
+    }
+
     private void SyncSettingsModelState(string? warn, bool severe)
     {
         if (!_client.Connected && _availableModels.Count == 0)
@@ -852,11 +972,16 @@ public sealed class AdvisorLoop : IDisposable
             CurrentRunCharacterId(),
             _modelSwitching,
             warn,
-            severe);
+            severe,
+            _liveModelVersion,
+            _client.Connected ? CurrentProtocolTag() : null);
     }
 
     private void Keys()
     {
+        bool minimal = _minimalKey != Key.None && Input.IsKeyPressed(_minimalKey);
+        if (minimal && !_minimalDown) _hud.SetCollapsed(!_hud.Collapsed, notify: true);
+        _minimalDown = minimal;
         bool h = Input.IsKeyPressed(_highlightKey);
         bool d = Input.IsKeyPressed(_detailKey);
         bool t = Input.IsKeyPressed(_toggleKey);
@@ -1403,7 +1528,7 @@ public sealed class AdvisorLoop : IDisposable
         if (_cfg.IsCloud || srv == null)
         {
             _hud.SetQuickActions(null);
-            _hud.SetStatus((_cfg.IsCloud ? (zh ? "云端 AI 正在连接 · " : "Connecting to cloud · ") : (zh ? "未连接推理服务（自动重连中）" : "inference server not connected (retrying) ")) + _cfg.ServerHost + ":" + _cfg.ServerPort
+            _hud.SetStatus((_cfg.IsCloud ? (zh ? "云端 AI 正在连接 · " : "Connecting to cloud · ") : (zh ? "未连接推理服务（自动重连中）" : "inference server not connected (retrying) ")) + _cfg.ServerHost + ":" + _client.Port
                 + (string.IsNullOrEmpty(_client.Status) ? "" : " · " + _client.Status));
             return;
         }
@@ -1507,7 +1632,7 @@ public sealed class AdvisorLoop : IDisposable
 
             default:
                 _hud.SetQuickActions(null);
-                _hud.SetStatus((zh ? "未连接推理服务（自动重连中）" : "inference server not connected (retrying) ") + _cfg.ServerHost + ":" + _cfg.ServerPort);
+                _hud.SetStatus((zh ? "未连接推理服务（自动重连中）" : "inference server not connected (retrying) ") + _cfg.ServerHost + ":" + _client.Port);
                 break;
         }
     }
@@ -1515,7 +1640,7 @@ public sealed class AdvisorLoop : IDisposable
     private void UpdateHeaderModel()
     {
         JsonObject? hello = _client.Hello;
-        string modelLabel = _liveModelName;
+        string modelLabel = string.IsNullOrEmpty(_liveModelFile) ? _liveModelName : Path.GetFileNameWithoutExtension(_liveModelFile);
         int modelVer = _liveModelVersion;
         if (string.IsNullOrEmpty(modelLabel) && hello?["model"] is JsonObject m)
         {
@@ -1533,19 +1658,27 @@ public sealed class AdvisorLoop : IDisposable
             : _autoPlayMismatchPaused
                 ? (Labels.Chinese ? " · 自动暂停(不匹配)" : " · AUTO PAUSED")
                 : (Labels.Chinese ? " · 自动运行" : " · AUTO");
+        _hud.SetMiniAutoState(_autoPlay.Enabled, _autoPlayMismatchPaused);
+        string proto = _client.Connected ? CurrentProtocolTag() : "";
+        string portNote = !_cfg.IsCloud && _server != null && _cfg.AutoManageServer && _server.EffectivePort != _cfg.ServerPort
+            ? $" · :{_server.EffectivePort}"
+            : "";
         if (!string.IsNullOrEmpty(modelLabel))
         {
-            _hud.SetModel(modePrefix + modelLabel + (modelVer > 0 ? " · v" + modelVer : "") + autoBadge);
+            string formatted = Labels.FormatModelVersion(modelLabel, modelVer, proto);
+            string fullTooltip = Labels.FormatModelVersion(string.IsNullOrEmpty(_liveModelFile) ? modelLabel : _liveModelFile, modelVer, proto);
+            _hud.SetModel(modePrefix + formatted + autoBadge + portNote, fullTooltip);
         }
         else if (_autoPlay.Enabled)
         {
-            _hud.SetModel(_autoPlayMismatchPaused
+            string txt = _autoPlayMismatchPaused
                 ? (Labels.Chinese ? "自动暂停(不匹配)" : "AUTO PAUSED")
-                : (Labels.Chinese ? "自动运行" : "AUTO"));
+                : (Labels.Chinese ? "自动运行" : "AUTO");
+            _hud.SetModel(txt + portNote, txt + portNote);
         }
         else
         {
-            _hud.SetModel("");
+            _hud.SetModel("", "");
         }
     }
 
@@ -1560,13 +1693,20 @@ public sealed class AdvisorLoop : IDisposable
         string kind = Labels.Kind(_shownKind);
         JsonObject? reply = _shownSerial == _serial ? _reply : null;
         string? uxEv = reply?["ux_guard_event"]?.GetValue<string>();
+        string? uxReason = reply?["ux_guard_reason"]?.GetValue<string>();
         string uxNote = uxEv switch
         {
             "poison_lethal" => Labels.Chinese ? " · [UXGuard 毒杀收尾]" : " · [UXGuard poison lethal]",
             "reward_reopen" => Labels.Chinese ? " · [UXGuard 防重开]" : " · [UXGuard no-reopen]",
             "pointless_potion_discard" => Labels.Chinese ? " · [UXGuard 防弃药]" : " · [UXGuard keep potion]",
             "trial_double_down" => Labels.Chinese ? " · [UXGuard 拦截审判弃局]" : " · [UXGuard blocked Trial abandon]",
-            "reward_relic_order" or "relic_before_card" => Labels.Chinese ? " · [UXGuard 先领遗物再选牌]" : " · [UXGuard claim relic first]",
+            "dollys_mirror_curse" => Labels.Chinese ? " · [UXGuard 禁复制诅咒]" : " · [UXGuard no Curse copy]",
+            "fiddle_gambling_chip" => Labels.Chinese ? " · [UXGuard 提琴禁弃牌]" : " · [UXGuard Fiddle keep hand]",
+            "reward_relic_order" or "relic_before_card" =>
+                (string.Equals(uxReason, "BOWLER_HAT", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(uxReason, "DRAGON_FRUIT", StringComparison.OrdinalIgnoreCase))
+                    ? (Labels.Chinese ? " · [UXGuard 先领遗物再领金币]" : " · [UXGuard claim relic before gold]")
+                    : (Labels.Chinese ? " · [UXGuard 先领遗物再选牌]" : " · [UXGuard claim relic before card]"),
             _ => "",
         };
         _hud.SetContext((_shownState == ScanState.Auto
@@ -1625,6 +1765,8 @@ public sealed class AdvisorLoop : IDisposable
             x.firstOrder.CompareTo(y.firstOrder));
         List<HudRow> rows = new List<HudRow>();
         List<HudRow> extra = new List<HudRow>();
+        bool useTopP = _cfg.TopP < 0.999f;
+        double cumProb = 0.0;
         for (int i = 0; i < merged.Count; i++)
         {
             HudRow h = merged[i].row;
@@ -1634,19 +1776,28 @@ public sealed class AdvisorLoop : IDisposable
             }
             h.Best = i == 0 && _shownState == ScanState.Ask;
             int first = merged[i].first;
-            if (rows.Count < _cfg.TopN)
+            bool withinTopP = !useTopP || i == 0 || (!h.Banned && cumProb < _cfg.TopP);
+            if (rows.Count < _cfg.TopN && withinTopP)
             {
                 rows.Add(h);
+                if (!h.Banned)
+                {
+                    cumProb += h.Prob;
+                }
             }
-            else if (_shownKind == DecisionKind.Combat && first < _shownActions.Count
+            else if (_cfg.ShowCombatExtraRows && _shownKind == DecisionKind.Combat && first < _shownActions.Count
                      && _shownActions[first].Verb is Verb.EndTurn or Verb.UsePotion)
             {
                 extra.Add(h);
             }
         }
-        string footer = Labels.Chinese
+        string modelFooter = string.IsNullOrEmpty(_liveModelFile)
+            ? ""
+            : " · " + Labels.FormatModelVersion(_liveModelFile, _liveModelVersion, CurrentProtocolTag());
+        string footer = (Labels.Chinese
             ? $"熵 {Num(reply["entropy"]):0.00} (归一 {Num(reply["entropy_norm"]):0.00}) · 合法动作 {acts.Count} · 步 {_step} · 编码 {_encodeMs:0.0} ms"
-            : $"entropy {Num(reply["entropy"]):0.00} (norm {Num(reply["entropy_norm"]):0.00}) · {acts.Count} legal · step {_step} · encode {_encodeMs:0.0} ms";
+            : $"entropy {Num(reply["entropy"]):0.00} (norm {Num(reply["entropy_norm"]):0.00}) · {acts.Count} legal · step {_step} · encode {_encodeMs:0.0} ms")
+            + modelFooter;
         _hud.SetRows(rows, extra, "", footer);
         MarkOnGameUi(merged);
     }

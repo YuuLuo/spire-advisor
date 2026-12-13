@@ -25,7 +25,19 @@ namespace SpireAdvisor;
 [ModInitializer("Init")]
 public static class Entry
 {
-    public const string Version = "1.8.0";
+    public const string Version = "1.9.0";
+
+    public static bool IsBetaVersion =>
+        Version.Contains("beta", StringComparison.OrdinalIgnoreCase)
+        || Version.Contains("alpha", StringComparison.OrdinalIgnoreCase)
+        || Version.Contains("-rc", StringComparison.OrdinalIgnoreCase)
+        || Version.Contains("exp", StringComparison.OrdinalIgnoreCase);
+
+    public static string BetaBadgeText =>
+        Version.Contains("alpha", StringComparison.OrdinalIgnoreCase) ? "ALPHA"
+        : Version.Contains("-rc", StringComparison.OrdinalIgnoreCase) ? "RC"
+        : Version.Contains("exp", StringComparison.OrdinalIgnoreCase) ? "LAB"
+        : "BETA";
 
     public static string ModDir = "";
     public static string DataDir = "";
@@ -162,13 +174,33 @@ public static class Entry
         }
     }
 
+    public static void EnsureFontsForCurrentLanguage()
+    {
+        try
+        {
+            NGame? game = NGame.Instance;
+            if (game == null)
+            {
+                return;
+            }
+            string lang = LocManager.Instance?.Language ?? "";
+            TryLoadFonts(game, lang);
+        }
+        catch (Exception fe)
+        {
+            Log.Warn("font refresh failed: " + fe.Message);
+        }
+    }
+
     private static void TryLoadFonts(NGame game, string lang)
     {
         try
         {
             if (Labels.Chinese || FontManager.NeedsFontSubstitution(lang))
             {
-                string set = FontManager.NeedsFontSubstitution(lang) ? lang : "zhs";
+                string set = Labels.Chinese
+                    ? (lang.StartsWith("zh", StringComparison.OrdinalIgnoreCase) && FontManager.NeedsFontSubstitution(lang) ? lang : "zhs")
+                    : lang;
                 Ui.Hud.BodyFont = set == "zhs" ? ResourceLoader.Load<Font>("res://themes/fonts/zhs/source_han_serif_sc_medium_shared.tres") : FontManager.GetSubstituteFont(set, FontType.Regular);
                 Ui.Hud.BoldFont = FontManager.GetSubstituteFont(set, FontType.Bold);
             }
@@ -176,6 +208,7 @@ public static class Entry
             {
                 Label? sample = Game.Assist.FindAll<Label>(game).Find(l => l.GetThemeFont("font")?.ResourcePath is { Length: > 0 });
                 Ui.Hud.BodyFont = sample?.GetThemeFont("font");
+                Ui.Hud.BoldFont = null;
             }
         }
         catch (Exception fe)

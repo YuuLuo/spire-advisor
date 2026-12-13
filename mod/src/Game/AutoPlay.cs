@@ -119,7 +119,7 @@ public sealed class AutoPlay
         MapMs = Math.Clamp(cfg.AutoplayDelayMapMs, 50, 30000);
         MacroMs = Math.Clamp(cfg.AutoplayDelayMacroMs, 50, 30000);
         CardSelectMs = Math.Clamp(cfg.AutoplayDelayCardSelectMs, 50, 15000);
-        ShopOpenMs = Math.Clamp(cfg.AutoplayDelayShopOpenMs, 100, 15000);
+        ShopOpenMs = Math.Clamp(cfg.AutoplayDelayShopOpenMs, 600, 15000);
         AutoProceedMs = Math.Clamp(cfg.AutoplayDelayAutoProceedMs, 50, 15000);
         GameOverMs = Math.Clamp(cfg.AutoplayDelayGameOverMs, 500, 30000);
         MenuStartMs = Math.Clamp(cfg.AutoplayDelayMenuStartMs, 500, 30000);

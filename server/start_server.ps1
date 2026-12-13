@@ -47,7 +47,7 @@ $repoDir = (Resolve-Path -LiteralPath (Join-Path $serverDir "..")).Path
 $serverPy = Join-Path $serverDir "advisor_server.py"
 $reqTxt = Join-Path $serverDir "requirements.txt"
 
-$verLabel = "v1.8.0 / STS2 v0.114.0"
+$verLabel = "v1.9.0 / STS2 v0.115.0"
 foreach ($candManifest in @(
     (Join-Path $repoDir "SpireAdvisor.json"),
     (Join-Path $repoDir "mod\SpireAdvisor\SpireAdvisor.json"),
@@ -235,17 +235,52 @@ function Exit-BootstrapLock {
     }
 }
 
+function Invoke-NativeCapture {
+    param(
+        [string]$Exe,
+        [string[]]$Arguments
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $lines = @(& $Exe @Arguments 2>&1 | ForEach-Object { "$_" })
+        $rc = $LASTEXITCODE
+        return @{ ExitCode = $rc; Output = ($lines -join "`n").Trim() }
+    } catch {
+        return @{ ExitCode = 1; Output = $_.Exception.Message }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+$script:FatalEnvError = ""
+
 function Test-IsWindowsStoreStub {
     param([string]$PathStr)
     if (-not $PathStr) { return $true }
-    return ($PathStr -match "(?i)\\Microsoft\\WindowsApps\\")
+    if (-not (Test-Path -LiteralPath $PathStr)) { return $true }
+    if ($PathStr -notmatch "(?i)\\Microsoft\\WindowsApps\\") { return $false }
+    try {
+        $fi = Get-Item -LiteralPath $PathStr -Force -ErrorAction Stop
+        if ($fi.Length -gt 0) {
+            # Regular executable inside a path that merely contains WindowsApps (not a 0-byte AppExecLink stub).
+            return $false
+        }
+    } catch {
+        return $true
+    }
+    # 0-byte AppExecLink under WindowsApps: could be a real installed Microsoft Store Python / pymanager py.exe,
+    # OR an uninstalled Store redirect stub (which exits 9009 with args and NEVER opens the Store UI when args are passed).
+    $probe = Invoke-NativeCapture -Exe $PathStr -Arguments @("-X", "utf8", "-c", "import sys; raise SystemExit(0)")
+    return ($probe.ExitCode -ne 0)
 }
 
 function Test-PythonSupportsVenv {
     param([string[]]$CmdParts)
     if (-not $CmdParts -or $CmdParts.Count -eq 0) { return $false }
     $exe = $CmdParts[0]
-    if ((Test-IsWindowsStoreStub $exe) -or (-not (Test-Path -LiteralPath $exe))) { return $false }
+    if (-not (Test-Path -LiteralPath $exe)) { return $false }
+    if ($CmdParts.Count -eq 1 -and (Test-IsWindowsStoreStub $exe)) { return $false }
     $argsList = @()
     if ($CmdParts.Count -gt 1) { $argsList += $CmdParts[1..($CmdParts.Count - 1)] }
     $argsList += @("-X", "utf8", "-u", "-c", "import sys, struct, venv, ssl; v = sys.version_info[:2]; raise SystemExit(0 if (struct.calcsize('P') == 8 and (3, 10) <= v <= (3, 13)) else 1)")
@@ -266,10 +301,69 @@ function Test-PythonEnvHealthy {
     return ((Invoke-NativeQuiet -Exe $PyExe -Arguments @("-X", "utf8", "-u", "-c", $check)) -eq 0)
 }
 
+function Test-PythonDepsDetail {
+    param([string]$PyExe)
+    if (-not (Test-Path -LiteralPath $PyExe)) {
+        return @{ Ok = $false; Output = "python executable missing: $PyExe"; IsSystemEnvError = $false; Hint = "" }
+    }
+    $res = Invoke-NativeCapture -Exe $PyExe -Arguments @("-X", "utf8", "-u", "-c", "import sys, torch, numpy; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)")
+    if ($res.ExitCode -eq 0) {
+        return @{ Ok = $true; Output = ""; IsSystemEnvError = $false; Hint = "" }
+    }
+    $out = $res.Output
+    $isSys = $false
+    $hint = ""
+    if ($out -match "(?i)WinError\s*1455|paging file|页面文件") {
+        $isSys = $true
+        $hint = "Windows 虚拟内存/页面文件不足 (WinError 1455)，请在系统高级设置中调大虚拟内存（建议 >= 8 GB）或关闭占用内存的程序后重试。"
+    } elseif ($out -match "(?i)WinError\s*(126|1114|193)|DLL load failed|c10\.dll|shm\.dll|fbgemm\.dll|msvcp140|vcruntime140|_load_dll_libraries|dynamic link library|0xc0000135|0xc000007b") {
+        $isSys = $true
+        $hint = "PyTorch 原生 DLL 加载失败（常见原因：缺少微软 VC++ 2015-2022 运行库 vc_redist.x64.exe，或杀软拦截了 ~/.spireadvisor 下的 torch\\lib\\*.dll）。请安装微软 VC++ 运行库并将 ~/.spireadvisor 加入杀软白名单后重试。"
+    }
+    return @{ Ok = $false; Output = $out; IsSystemEnvError = $isSys; Hint = $hint }
+}
+
 function Test-PythonHasDeps {
     param([string]$PyExe)
-    if (-not (Test-Path -LiteralPath $PyExe)) { return $false }
-    return ((Invoke-NativeQuiet -Exe $PyExe -Arguments @("-X", "utf8", "-u", "-c", "import sys, torch, numpy; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)")) -eq 0)
+    return (Test-PythonDepsDetail -PyExe $PyExe).Ok
+}
+
+function Clear-BrokenDistInfo {
+    param([string]$PyExe)
+    try {
+        $pyParent = Split-Path -Parent $PyExe
+        $envRoot = if ((Split-Path -Leaf $pyParent) -ieq "Scripts") { Split-Path -Parent $pyParent } else { $pyParent }
+        $sitePkgs = Join-Path $envRoot "Lib\site-packages"
+        if (Test-Path -LiteralPath $sitePkgs) {
+            Get-ChildItem -LiteralPath $sitePkgs -Filter "~*" -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+}
+
+function Report-DepsFailureAndMaybeCircuitBreak {
+    param([hashtable]$Detail)
+    $summaryLine = ""
+    if ($Detail.Output) {
+        $nonEmpty = @($Detail.Output -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+        if ($nonEmpty.Count -gt 0) {
+            $summaryLine = $nonEmpty[$nonEmpty.Count - 1].Trim()
+        }
+        Write-Host "[诊断] import torch/numpy 失败详情:" -ForegroundColor Yellow
+        foreach ($ln in ($nonEmpty | Select-Object -Last 8)) {
+            Write-Host ("  " + $ln) -ForegroundColor DarkYellow
+        }
+    }
+    if ($Detail.IsSystemEnvError) {
+        $script:FatalEnvError = if ($Detail.Hint) { $Detail.Hint } else { $summaryLine }
+        Write-Host "[SA_STAGE] INSTALL_FAILED"
+        Write-Host ("[SA_PROGRESS] " + $script:FatalEnvError)
+        Write-Host ("[错误] " + $script:FatalEnvError) -ForegroundColor Red
+        [Console]::Error.WriteLine("PyTorch DLL/system environment error: $summaryLine")
+        return $true
+    }
+    return $false
 }
 
 function Get-RequirementsHash {
@@ -326,8 +420,14 @@ function Clear-PipEnvOverrides {
 }
 
 function Find-BasePython {
-    $pyLauncher = Join-Path $env:SystemRoot "py.exe"
-    if (Test-Path -LiteralPath $pyLauncher) {
+    # Probe standard py.exe launchers including WindowsApps (PEP 773 pymanager) and per-user Launcher.
+    $pyLaunchers = @(
+        (Join-Path $env:SystemRoot "py.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Launcher\py.exe"),
+        (Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\py.exe")
+    )
+    foreach ($pyLauncher in $pyLaunchers) {
+        if (-not (Test-Path -LiteralPath $pyLauncher)) { continue }
         # Prefer Python 3.11 / 3.12 / 3.10 / 3.13 (best 64-bit PyTorch wheel coverage), then generic -3.
         foreach ($tag in @("-3.11", "-3.12", "-3.10", "-3.13", "-3")) {
             if (Test-PythonSupportsVenv @($pyLauncher, $tag)) {
@@ -345,9 +445,11 @@ function Find-BasePython {
         }
     }
 
-    # Also probe standard Windows Python installation directories (for users who did not check "Add to PATH").
+    # Also probe standard Windows Python, PEP 773 pymanager (pythoncore-3.*), and Microsoft Store Python directories.
     $probeGlobs = @(
         (Join-Path $env:LOCALAPPDATA "Programs\Python\Python3*\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Python\pythoncore-3.*\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\PythonSoftwareFoundation.Python.3.*\python.exe"),
         "C:\Python3*\python.exe",
         (Join-Path $env:ProgramFiles "Python3*\python.exe")
     )
@@ -873,24 +975,41 @@ function Install-VenvRequirements {
             }
         }
 
+        $forceHealAttempted = $false
+
         if ($downloadedWheel) {
             # Install local verified torch wheel + remaining deps (numpy, etc.) from the fastest mirrors (zero double-download).
             $installOrder = @($wheelSource) + @($sources | Where-Object { $_.IndexUrl -ne $wheelSource.IndexUrl })
             foreach ($src in $installOrder) {
                 Write-Host "[SA_PROGRESS] 正在通过 $($src.Name) 安装 PyTorch / NumPy…"
                 Write-Host "[安装] 正在使用本地 PyTorch 轮子并通过 $($src.Name) 安装其余依赖..." -ForegroundColor Cyan
+                if ($RepairExisting) { Clear-BrokenDistInfo -PyExe $PyExe }
                 $rc = Invoke-PipInstallAttempt -PyExe $PyExe -ReqFile $ReqFile -Source $src -LocalTorchWheel $downloadedWheel -NonTorchReqFile $otherReqArg -ForceReinstall:$RepairExisting
                 if ($rc -eq 0) {
-                    if (Test-PythonHasDeps -PyExe $PyExe) {
+                    $depCheck = Test-PythonDepsDetail -PyExe $PyExe
+                    if ($depCheck.Ok) {
                         Write-DepsSentinel -PyExe $PyExe -ReqFile $ReqFile
                         return $true
                     }
-                    Write-Host "[提示] 检测到依赖残留损坏，正在使用本地 PyTorch 轮子 + --force-reinstall 自愈重装（$($src.Name)）..." -ForegroundColor Yellow
-                    $rcRepair = Invoke-PipInstallAttempt -PyExe $PyExe -ReqFile $ReqFile -Source $src -LocalTorchWheel $downloadedWheel -NonTorchReqFile $otherReqArg -ForceReinstall
-                    if ($rcRepair -eq 0 -and (Test-PythonHasDeps -PyExe $PyExe)) {
-                        Write-DepsSentinel -PyExe $PyExe -ReqFile $ReqFile
-                        return $true
+                    if (Report-DepsFailureAndMaybeCircuitBreak -Detail $depCheck) {
+                        return $false
                     }
+                    if ((-not $RepairExisting) -and (-not $forceHealAttempted)) {
+                        $forceHealAttempted = $true
+                        Clear-BrokenDistInfo -PyExe $PyExe
+                        Write-Host "[提示] 检测到依赖残留损坏，正在清理残留并使用本地 PyTorch 轮子自愈重装一次（$($src.Name)）..." -ForegroundColor Yellow
+                        $rcRepair = Invoke-PipInstallAttempt -PyExe $PyExe -ReqFile $ReqFile -Source $src -LocalTorchWheel $downloadedWheel -NonTorchReqFile $otherReqArg -ForceReinstall
+                        if ($rcRepair -eq 0) {
+                            $depCheck2 = Test-PythonDepsDetail -PyExe $PyExe
+                            if ($depCheck2.Ok) {
+                                Write-DepsSentinel -PyExe $PyExe -ReqFile $ReqFile
+                                return $true
+                            }
+                            $null = Report-DepsFailureAndMaybeCircuitBreak -Detail $depCheck2
+                        }
+                    }
+                    # Verified local wheel already installed with exit 0 yet import still failed: do NOT loop across mirrors.
+                    return $false
                 }
             }
         }
@@ -904,32 +1023,33 @@ function Install-VenvRequirements {
             }
             $first = $false
             Write-Host "[SA_PROGRESS] 正在通过 $($src.Name) 安装 PyTorch / NumPy…"
-            $rc = Invoke-PipInstallAttempt -PyExe $PyExe -ReqFile $ReqFile -Source $src
+            if ($RepairExisting) { Clear-BrokenDistInfo -PyExe $PyExe }
+            $rc = Invoke-PipInstallAttempt -PyExe $PyExe -ReqFile $ReqFile -Source $src -ForceReinstall:$RepairExisting
             if ($rc -eq 0) {
-                if (Test-PythonHasDeps -PyExe $PyExe) {
+                $depCheck = Test-PythonDepsDetail -PyExe $PyExe
+                if ($depCheck.Ok) {
                     Write-DepsSentinel -PyExe $PyExe -ReqFile $ReqFile
                     return $true
                 }
-                Write-Host "[提示] 检测到依赖残留损坏，正在使用 --force-reinstall --no-cache-dir 自愈重装（$($src.Name)）..." -ForegroundColor Yellow
-                $rcRepair = Invoke-PipInstallAttempt -PyExe $PyExe -ReqFile $ReqFile -Source $src -ForceReinstall
-                if ($rcRepair -eq 0 -and (Test-PythonHasDeps -PyExe $PyExe)) {
-                    Write-DepsSentinel -PyExe $PyExe -ReqFile $ReqFile
-                    return $true
+                if (Report-DepsFailureAndMaybeCircuitBreak -Detail $depCheck) {
+                    return $false
                 }
-            }
-        }
-
-        if ($RepairExisting) {
-            foreach ($src in $sources) {
-                Write-Host ""
-                Write-Host "[SA_PROGRESS] 正在通过 $($src.Name) 强制修复依赖…"
-                Write-Host "[提示] 正在使用 --force-reinstall --no-cache-dir 强制修复依赖（$($src.Name)）..." -ForegroundColor Yellow
-                $whlArg = if ($downloadedWheel) { $downloadedWheel } else { "" }
-                $rcRepair = Invoke-PipInstallAttempt -PyExe $PyExe -ReqFile $ReqFile -Source $src -LocalTorchWheel $whlArg -NonTorchReqFile $otherReqArg -ForceReinstall
-                if ($rcRepair -eq 0 -and (Test-PythonHasDeps -PyExe $PyExe)) {
-                    Write-DepsSentinel -PyExe $PyExe -ReqFile $ReqFile
-                    return $true
+                if ((-not $RepairExisting) -and (-not $forceHealAttempted)) {
+                    $forceHealAttempted = $true
+                    Clear-BrokenDistInfo -PyExe $PyExe
+                    Write-Host "[提示] 检测到依赖残留损坏，正在清理残留并使用 --force-reinstall 自愈重装一次（$($src.Name)）..." -ForegroundColor Yellow
+                    $rcRepair = Invoke-PipInstallAttempt -PyExe $PyExe -ReqFile $ReqFile -Source $src -ForceReinstall
+                    if ($rcRepair -eq 0) {
+                        $depCheck2 = Test-PythonDepsDetail -PyExe $PyExe
+                        if ($depCheck2.Ok) {
+                            Write-DepsSentinel -PyExe $PyExe -ReqFile $ReqFile
+                            return $true
+                        }
+                        $null = Report-DepsFailureAndMaybeCircuitBreak -Detail $depCheck2
+                    }
                 }
+                # pip install already exited 0 yet import torch/numpy failed: abort instead of repeating across mirrors.
+                return $false
             }
         }
 
@@ -981,6 +1101,7 @@ function Resolve-ServerPython {
                 if (Install-VenvRequirements -PyExe $portablePy -ReqFile $reqTxt -RepairExisting) {
                     return $portablePy
                 }
+                if ($script:FatalEnvError) { exit 1 }
                 $portableInstallFailed = $true
             } else {
                 Write-Host "[提示] 检测到便携版 Python 已损坏，正在清理重建: $portablePyDir" -ForegroundColor Yellow
@@ -1002,6 +1123,7 @@ function Resolve-ServerPython {
                 if (Install-VenvRequirements -PyExe $userPy -ReqFile $reqTxt -RepairExisting) {
                     return $userPy
                 }
+                if ($script:FatalEnvError) { exit 1 }
                 Write-Host "[警告] 已有虚拟环境依赖安装失败，将尝试回退至绿色便携版 Python 3.11..." -ForegroundColor Yellow
                 $skipSystemVenv = $true
             } else {
@@ -1026,6 +1148,7 @@ function Resolve-ServerPython {
                 if (Install-VenvRequirements -PyExe $userPy -ReqFile $reqTxt) {
                     return $userPy
                 }
+                if ($script:FatalEnvError) { exit 1 }
                 Write-Host "[警告] 系统 Python 虚拟环境依赖安装失败，将自动回退至绿色便携版 Python 3.11..." -ForegroundColor Yellow
             }
         }
@@ -1058,6 +1181,7 @@ function Resolve-ServerPython {
         if (Install-VenvRequirements -PyExe $pPy -ReqFile $reqTxt) {
             return $pPy
         }
+        if ($script:FatalEnvError) { exit 1 }
 
         Write-Host "[SA_STAGE] INSTALL_FAILED"
         Write-Host ""

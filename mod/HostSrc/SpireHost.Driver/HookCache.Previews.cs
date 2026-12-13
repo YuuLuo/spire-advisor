@@ -798,10 +798,11 @@ internal sealed partial class HookCache
         }
         if (runGlobalHooks)
         {
-            num = ModifyDamage(card.Owner.RunState, card.CombatState, target, card.Owner.Creature, dv.BaseValue, dv.Props, card, null, ModifyDamageHookType.All, previewMode);
-            if (target != null)
+            Creature? effectiveTarget = dv.Props.HasFlag(ValueProp.IsAoe) ? null : target;
+            num = ModifyDamage(card.Owner.RunState, card.CombatState, effectiveTarget, card.Owner.Creature, dv.BaseValue, dv.Props, card, null, ModifyDamageHookType.All, previewMode);
+            if (effectiveTarget != null)
             {
-                num = PreviewDamageResultSum(card.Owner.RunState, card.CombatState, target, num, dv.Props, card.Owner.Creature, card);
+                num = PreviewDamageResultSum(card.Owner.RunState, card.CombatState, effectiveTarget, num, dv.Props, card.Owner.Creature, card);
             }
         }
         dv.PreviewValue = num;
@@ -809,7 +810,7 @@ internal sealed partial class HookCache
 
     private static decimal PreviewDamageResultSum(IRunState runState, ICombatState? combatState, Creature target, decimal damage, ValueProp props, Creature? dealer, CardModel cardSource)
     {
-        List<DamageResult> list = CreatureCmd.GetDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource);
+        List<DamageResult> list = CreatureCmd.GetDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource, DamagePreviewTiming.Immediate);
         int sum = 0;
         for (int i = 0; i < list.Count; i++)
         {

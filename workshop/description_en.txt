@@ -1,21 +1,20 @@
-[h1]SpireAdvisor v1.8.0 — Real-Time 6-Role AI Advisor & Watchable Auto-Play for Slay the Spire 2[/h1]
+[h1]SpireAdvisor v1.9.0 — Real-Time 6-Role AI Advisor & Watchable Auto-Play for Slay the Spire 2[/h1]
 
-[b]SpireAdvisor[/b] brings trained [url=https://github.com/YuuLuo/spirenet]SpireNet[/url] reinforcement-learning agents for all 6 characters (Standard & Dread modes, up to [code]Calc6r6[/code]) directly into [b]Slay the Spire 2 (v0.114.0)[/b]. At every decision point, see ranked action probabilities, win chance [b]P(Win)[/b], native top-bar live win rate, state value [b]V[/b], and on-screen Top-K highlights — or toggle watchable auto-play at any time.
+[b]SpireAdvisor[/b] brings trained [url=https://github.com/YuuLuo/spirenet]SpireNet[/url] reinforcement-learning agents for all 6 characters (Standard & Dread modes, up to [code]Calc6r6[/code]) directly into [b]Slay the Spire 2 (v0.115.0)[/b]. At every decision point, see ranked action probabilities, win chance [b]P(Win)[/b], native top-bar live win rate, state value [b]V[/b], and on-screen Top-K highlights — or toggle watchable auto-play at any time.
 
 [b]Zero-Hassle Bundled Server:[/b] The pure-Python local inference server is bundled right inside the Workshop mod — it [b]starts automatically when you launch the game[/b] and [b]exits cleanly when you close the game[/b].
 
-[h2]🆕 What's New in v1.8.0 (including v1.7.4–v1.7.5)[/h2]
+[h2]🆕 What's New in v1.9.0[/h2]
 [list]
-[*][b]Calc6r6 Encoder & Pure-Python Inference Support (v1.8.0)[/b]: Upgraded to [code]calc6r6[/code] ([code]reset_flags=268434203[/code], 34 tables) with 6 new pure-Python inference modules while preserving 100% dynamic backward compatibility with [code]Calc6r4 / 1207 / w3ult / v2.1 / v2.0[/code] checkpoints.
-[*][b]Dread Auto-Restart & Standard-vs-Dread Auto Model Selection Fixes (v1.8.0)[/b]: Fixed Auto-Restart switching Dread runs back to Standard A10 (added F11 Restart Mode: Follow Last / Standard / Dread + rotating Dread support); fixed Standard A10 auto-selection wrongly preferring Dread checkpoints over Standard weights for the same character, with bidirectional Standard ↔ Dread hot-switching.
-[*][b]Training-Engine Parity, Live Sync & Cross-PyTorch Gate (v1.7.5–v1.8.0)[/b]: Fixed ShrinkPower cache pollution, English localization baseline + duplicate-VARS guard, 7 deck-select source attributions, Stratagem shuffle tracking, [code]prev_step_id[/code] validation, preview-cancel CycleBan loop, M-key map peek tracker preservation, and UXGuard pre-inference refresh; verified zero-flip fp32 parity across PyTorch 2.11–2.15.
-[*][b]Native Top-Bar Live Win-Rate Indicator (v1.7.4)[/b]: Styled natively next to the run timer, stays live even when the HUD is hidden (F8), and toggleable anytime in F11 Settings (ON by default).
+[*][b]Slay the Spire 2 v0.115.0 Adaptation[/b]: Updated observation encoder hooks and English localization baseline for [code]v0.115.0[/code] with 100% compatibility for all existing SpireNet weights.
+[*][b]Critical Stability & Gameplay Fixes[/b]: Fixed Windows save-file handle inheritance lock (Win32 handle allowlist), shop 0.4s [code]DoRelicFlash[/code] NRE crash, port-47800 foreign-service collision (hello probe + auto free-port fallback), installer [code]import torch[/code] DLL retry loop & Store Python discovery, [code]TheGambitPower[/code] lethal cliff, UXGuard safeguards (Dolly's Mirror Curse ban, Fiddle + Gambling Chip, Lava Lamp / Wing Charm, Ectoplasm, v0.114/v0.115 counter relics), and Apple Silicon MPS [code]int32[/code] scatter_reduce compatibility.
+[*][b]UI, Language & Handheld Upgrades[/b]: Full Mod version and untruncated model filename + training step display; F11 Custom Speed Presets (save/load/delete all 12 timers), single-language UI selector (Follow Game / Chinese / English), live HUD Scale (65%–180%) & Top-N / Top-P filtering, plus clickable HUD Details & Fold-to-mini-pill buttons for handheld/touch play.
 [/list]
 
 [h2]🚀 2-Step Setup (No Manual Server Scripts Needed)[/h2]
 [olist]
 [*][b]Subscribe[/b] on Steam Workshop and enable SpireAdvisor in [b]Settings → Mods[/b] (restart once on first-time mod approval).
-[*]Download one or more [code].pt[/code] model checkpoints for game v0.114.0 from GitHub Releases:
+[*]Download one or more [code].pt[/code] model checkpoints (compatible with v0.115.0 / v0.114.0) from GitHub Releases:
 [url=https://github.com/YuuLuo/spirenet/releases]https://github.com/YuuLuo/spirenet/releases[/url]
 (supports all 6 characters — Ironclad, Silent, Defect, Regent, Necrobinder, Fool — including the new 6-role 19M EMA weights and legacy v2.0 weights; one file per character; multiple characters hot-switch automatically).
 [*]Launch the game and click [b]"📂 Open Models Folder"[/b] on the HUD panel (stored safely in [code]%LOCALAPPDATA%\SpireAdvisor\models\[/code] so Workshop updates never wipe your weights). Drop the [code].pt[/code] file(s) in — [b]no game restart needed[/b], SpireAdvisor detects them within seconds and boots the local server automatically!

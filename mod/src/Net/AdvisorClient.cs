@@ -29,7 +29,7 @@ public sealed class Request
 public sealed class AdvisorClient : IDisposable
 {
     private readonly string _host;
-    private readonly int _port;
+    private int _port;
     private readonly bool _cloud;
     private readonly string _token;
     private readonly string _tlsPin;
@@ -52,6 +52,7 @@ public sealed class AdvisorClient : IDisposable
     private int _disposed;
 
     public volatile bool Connected;
+    public int Port => Volatile.Read(ref _port);
     public int ConnectGeneration => Volatile.Read(ref _connectGeneration);
     public volatile string Status = "";
     public JsonObject? Hello
@@ -98,6 +99,21 @@ public sealed class AdvisorClient : IDisposable
         try { _wake.Set(); } catch (ObjectDisposedException) { }
     }
 
+    /// <summary>Updates the target port (e.g., when ManagedServer picks a fallback port) and reconnects immediately.</summary>
+    public void SetPort(int port)
+    {
+        if (port is < 1 or > 65535) return;
+        int prev = Interlocked.Exchange(ref _port, port);
+        if (prev == port) return;
+        TcpClient? tcp;
+        lock (_lock)
+        {
+            tcp = _activeTcp;
+        }
+        try { tcp?.Close(); } catch { }
+        WakeReconnect();
+    }
+
     /// <summary>Signals the client to exit reconnect backoff early and attempt reconnecting immediately.</summary>
     public void WakeReconnect()
     {
@@ -139,9 +155,10 @@ public sealed class AdvisorClient : IDisposable
         {
             try
             {
-                if (string.IsNullOrWhiteSpace(_host) || _port <= 0 || _port > 65535)
+                int port = Volatile.Read(ref _port);
+                if (string.IsNullOrWhiteSpace(_host) || port <= 0 || port > 65535)
                 {
-                    throw new InvalidDataException($"invalid server endpoint '{_host}:{_port}'");
+                    throw new InvalidDataException($"invalid server endpoint '{_host}:{port}'");
                 }
 
                 using TcpClient tcp = new TcpClient { NoDelay = true };
@@ -154,7 +171,7 @@ public sealed class AdvisorClient : IDisposable
                 {
                     using CancellationTokenSource connectCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
                     connectCts.CancelAfter(5000);
-                    tcp.ConnectAsync(_host.Trim(), _port, connectCts.Token).AsTask().GetAwaiter().GetResult();
+                    tcp.ConnectAsync(_host.Trim(), port, connectCts.Token).AsTask().GetAwaiter().GetResult();
 
                     using NetworkStream network = tcp.GetStream();
                     network.ReadTimeout = 90000;
@@ -197,6 +214,11 @@ public sealed class AdvisorClient : IDisposable
                     if (_cloud && hello["server"]?.GetValue<string>() != "advisor/1")
                         throw new InvalidDataException("unsupported cloud protocol");
                     if (_cloud) _sessionId = hello["session_id"]?.GetValue<string>();
+                    string? serverTag = hello["server"] is JsonValue sv && sv.TryGetValue(out string? st) ? st : null;
+                    if (string.IsNullOrEmpty(serverTag) || !serverTag.StartsWith("advisor/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException($"unexpected non-advisor service on {_host}:{port}");
+                    }
 
                     // Discard stale pre-connect inference and control requests so CheckReconnect() always
                     // applies Hello's reset_flags and re-syncs saved model selection cleanly.

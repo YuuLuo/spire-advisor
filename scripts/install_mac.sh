@@ -7,7 +7,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 SRC_MOD="$REPO_DIR/dist/SpireAdvisor"
-GAME_VERSION="v0.114.0"
+GAME_VERSION="v0.115.0"
 DEFAULT_APP="$HOME/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app"
 APP_PATH="${STS2_APP:-$DEFAULT_APP}"
 
@@ -45,7 +45,7 @@ if [ ! -f "$RELEASE_INFO" ]; then
     exit 1
 fi
 
-if ! grep -Eq '"version"[[:space:]]*:[[:space:]]*"v0\.114\.0"' "$RELEASE_INFO"; then
+if ! grep -Eq '"version"[[:space:]]*:[[:space:]]*"v0\.115\.0"' "$RELEASE_INFO"; then
     echo "Error: game version mismatch in $RELEASE_INFO (expected $GAME_VERSION)" >&2
     exit 1
 fi

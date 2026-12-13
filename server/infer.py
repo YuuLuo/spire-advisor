@@ -1472,7 +1472,7 @@ class AdvisorEngine:
             init_parent if (self.model.ckpt_path.is_file() and init_parent not in search_resolved) else None
         )
         self.ux_guard_enabled = bool(ux_guard)
-        self.ux_guard = UXGuard(self.model.vocab, schema_mod)
+        self.ux_guard = UXGuard(self.model.vocab, schema_mod, catalog=self.model.catalog)
         self.games: dict[str, GameTrackers] = {}
 
     @property
@@ -1538,7 +1538,7 @@ class AdvisorEngine:
             init_parent if (model.ckpt_path.is_file() and init_parent not in search_resolved) else None
         )
         inst.ux_guard_enabled = bool(ux_guard)
-        inst.ux_guard = UXGuard(model.vocab, schema_mod)
+        inst.ux_guard = UXGuard(model.vocab, schema_mod, catalog=model.catalog)
         inst.games = {}
         return inst
 
@@ -2064,7 +2064,7 @@ class AdvisorEngine:
             self.model = new_model
             if self.selection_mode == "manual":
                 self.selected_model = matched_id
-            self.ux_guard = UXGuard(self.model.vocab, schema_mod)
+            self.ux_guard = UXGuard(self.model.vocab, schema_mod, catalog=self.model.catalog)
             self.games.clear()
             return self.hello()
 

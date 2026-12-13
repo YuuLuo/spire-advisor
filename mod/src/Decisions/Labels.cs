@@ -24,12 +24,47 @@ public static class Labels
 
     public static void Detect(string setting)
     {
-        Chinese = setting switch
+        Chinese = Config.NormalizeLanguage(setting) switch
         {
             "zh" => true,
             "en" => false,
             _ => (LocManager.Instance?.Language ?? "").StartsWith("zh", StringComparison.OrdinalIgnoreCase),
         };
+    }
+
+    /// <summary>
+    /// Formats a model name with its training step (<c>vXXXXXX</c>) and optional protocol tag without duplicating
+    /// an embedded step already present in the filename.
+    /// </summary>
+    public static string FormatModelVersion(string modelName, int version, string? protocolTag = null)
+    {
+        if (string.IsNullOrWhiteSpace(modelName))
+        {
+            return "";
+        }
+        string clean = modelName.Trim();
+        string verTag = version > 0 ? $"v{version}" : "";
+        bool hasVer = !string.IsNullOrEmpty(verTag)
+            && clean.Contains(verTag, StringComparison.OrdinalIgnoreCase);
+        string core = !string.IsNullOrEmpty(verTag) && !hasVer
+            ? $"{clean} · {verTag}"
+            : clean;
+        return !string.IsNullOrEmpty(protocolTag) ? $"{core} [{protocolTag}]" : core;
+    }
+
+    /// <summary>
+    /// Smart middle-ellipsis for very long checkpoint identifiers that ALWAYS preserves the leading character/mode
+    /// prefix and the trailing <c>vXXXXXX</c> step suffix.
+    /// </summary>
+    public static string MiddleEllipsis(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || maxChars < 12 || text.Length <= maxChars)
+        {
+            return text;
+        }
+        int keepTail = Math.Min(20, (maxChars - 1) / 2);
+        int keepHead = Math.Max(6, maxChars - 1 - keepTail);
+        return text.Substring(0, keepHead) + "…" + text.Substring(text.Length - keepTail);
     }
 
     private static string T(string zh, string en) => Chinese ? zh : en;

@@ -88,6 +88,7 @@ UNSAFE_PLAYER_POWERS = frozenset({
     "QUIETUS", "QUIETUS_POWER",
     "UNDERWORLD", "UNDERWORLD_POWER",
     "GRAVITY", "GRAVITY_POWER",
+    "THE_GAMBIT", "THE_GAMBIT_POWER",
 })
 
 END_TURN_DAMAGE_CARDS = frozenset({
@@ -99,12 +100,14 @@ META_OR_HEAL_CARDS = frozenset({
     "SPOILS_MAP", "SPUR", "THE_HUNT", "WISH", "BANDAGE_UP", "BITE", "REAPER",
     "SELF_REPAIR", "LESSON_LEARNED", "RITUAL_DAGGER", "THE_SCYTHE",
     "BRIGHTEST_FLAME", "PROTECTOR", "SACRIFICE",
+    "SHOW_OFF", "GOOPY", "MAD_SCIENCE", "FORBIDDEN_GRIMOIRE", "ROYALTIES",
 })
 
 COUNTER_OR_HEAL_RELICS = frozenset({
     "BOOK_OF_FIVE_RINGS", "NUNCHAKU", "PEN_NIB", "IRON_CLUB", "TUNING_FORK",
     "BYRDPIP", "PAELS_LEGION", "RAZOR_TOOTH", "JOSS_PAPER", "INK_BOTTLE",
-    "SUNDIAL", "HAPPY_FLOWER", "INCENSE_BURNER", "BIRD_FACED_URN",
+    "SUNDIAL", "HAPPY_FLOWER", "FAKE_HAPPY_FLOWER", "INCENSE_BURNER",
+    "BIRD_FACED_URN", "PENDULUM", "POLLINOUS_CORE", "GALACTIC_DUST",
 })
 
 # Post-victory events (AbstractRoom.IsVictoryRoom in sts2.dll v0.114.0)
@@ -150,6 +153,8 @@ REWARD_RELIC_BEFORE_CARD_RELICS = frozenset({
     "TOXIC_EGG",
     "FROZEN_EGG",
     "FRESNEL_LENS",
+    "LAVA_LAMP",
+    "WING_CHARM",
 })
 
 # Relics whose OnRelicObtained / TryModifyCardRewardOptions(Late) / TryModifyCardRewardAlternatives
@@ -998,6 +1003,20 @@ def build_card_reward_preinfer_frame(
     return parse_frame(bytes(buf), verify_hashes=False)
 
 
+# Fallback Curse card names when Catalog is not passed to UXGuard
+CURSE_CARD_FALLBACK = frozenset({
+    "ASCENDERS_BANE", "BAD_LUCK", "CLUMSY", "CURSE_OF_THE_BELL", "DEBT",
+    "DECAY", "DOUBT", "ENTHUSIASM", "FOOLISH", "GREED", "GUILT", "INJURY",
+    "NECROCURSE", "NORMALITY", "PAIN", "PARASITE", "POOR_SLEEP", "REGRET",
+    "SHAME", "SPORES", "WRITHE",
+})
+
+# Relics/cards that still gain direct benefit from discarding under Fiddle (draw blocked)
+DISCARD_BENEFIT_RELICS = frozenset({"TINGSHA", "TOUGH_BANDAGES"})
+DISCARD_BENEFIT_CARDS = frozenset({"REFLEX", "TACTICIAN"})
+_KW_BIT_SLY = 1 << 5
+
+
 @dataclass
 class UXGuardConfig:
     fix_poison_lethal: bool = True
@@ -1006,6 +1025,8 @@ class UXGuardConfig:
     fix_reward_relic_order: bool = True
     fix_pointless_potion_discard: bool = True
     fix_trial_double_down: bool = True
+    fix_dollys_mirror_curse: bool = True
+    fix_fiddle_gambling_chip: bool = True
 
 
 @dataclass
@@ -1019,6 +1040,8 @@ class UXGuardStats:
     reward_preinfer_reopens: int = 0
     potion_discards_blocked: int = 0
     trial_double_down_blocked: int = 0
+    dollys_mirror_curse_blocked: int = 0
+    fiddle_gambling_chip_blocked: int = 0
     # Granular breakdown of potion_discards_blocked (sum == potion_discards_blocked)
     potion_reward: int = 0
     potion_map: int = 0
@@ -1037,6 +1060,8 @@ class UXGuardStats:
             + self.reward_relic_order_fixes
             + self.potion_discards_blocked
             + self.trial_double_down_blocked
+            + self.dollys_mirror_curse_blocked
+            + self.fiddle_gambling_chip_blocked
         )
 
     def record_relic_order_fix(self, relic_label: str) -> None:
@@ -1075,6 +1100,8 @@ class UXGuardStats:
             "reward_preinfer_reopens": self.reward_preinfer_reopens,
             "potion_discards_blocked": self.potion_discards_blocked,
             "trial_double_down_blocked": self.trial_double_down_blocked,
+            "dollys_mirror_curse_blocked": self.dollys_mirror_curse_blocked,
+            "fiddle_gambling_chip_blocked": self.fiddle_gambling_chip_blocked,
             "potion_breakdown": {
                 "reward": self.potion_reward,
                 "map": self.potion_map,
@@ -1157,7 +1184,7 @@ class _EpisodeState:
 class UXGuard:
     """Stateful per-env / per-session fair-play inference UX guard."""
 
-    def __init__(self, vocab: Any, schema_mod: Any, cfg: UXGuardConfig | None = None) -> None:
+    def __init__(self, vocab: Any, schema_mod: Any, cfg: UXGuardConfig | None = None, *, catalog: Any = None) -> None:
         self.cfg = cfg or UXGuardConfig()
         self.S = schema_mod
         self.stats = UXGuardStats()
@@ -1256,6 +1283,38 @@ class UXGuard:
             for name, idx_val in pt_cat.index.items():
                 if name.lower() == "debuff":
                     self.power_debuff_id = idx_val
+
+        # Dolly's Mirror & Gambling Chip × Fiddle prompt / relic / card IDs
+        pk_cat = vocab.categories.get("prompt_key")
+        self.dollys_mirror_prompt_id = (
+            int(pk_cat.index.get("relics/DOLLYS_MIRROR.selectionScreenPrompt", -1))
+            if pk_cat is not None else -1
+        )
+        self.gambling_chip_prompt_id = (
+            int(pk_cat.index.get("relics/GAMBLING_CHIP.selectionScreenPrompt", -1))
+            if pk_cat is not None else -1
+        )
+        self.fiddle_relic_id = int(rel_cat.index.get("FIDDLE", -1)) if rel_cat is not None else -1
+        self.discard_benefit_relics = _ids("relic", DISCARD_BENEFIT_RELICS)
+        self.discard_benefit_cards = _ids("card", DISCARD_BENEFIT_CARDS)
+        self.curse_card_ids: set[int] = _ids("card", CURSE_CARD_FALLBACK)
+        if catalog is not None:
+            raw_cats = (
+                catalog.raw.get("categories")
+                if isinstance(getattr(catalog, "raw", None), dict)
+                else getattr(catalog, "categories", None)
+            )
+            card_entries = raw_cats.get("card") if isinstance(raw_cats, dict) else None
+            if isinstance(card_entries, dict):
+                for cid_key, lvls in card_entries.items():
+                    if not lvls:
+                        continue
+                    info0 = lvls[0] if isinstance(lvls, list) else lvls
+                    if isinstance(info0, dict) and str(info0.get("type", "")).lower() == "curse":
+                        try:
+                            self.curse_card_ids.add(int(cid_key))
+                        except (TypeError, ValueError):
+                            pass
 
     def reset_env(self, env_id: Any) -> None:
         self._ep.pop(env_id, None)
@@ -1878,6 +1937,80 @@ class UXGuard:
 
         return {}
 
+    def _dollys_mirror_curse_bans(self, frame: Any, acts: np.ndarray) -> set[int]:
+        """Issue #9: On Dolly's Mirror card duplication prompt, ban duplicating Curse cards when any non-Curse exists."""
+        S = self.S
+        if self.dollys_mirror_prompt_id < 0 or not self.curse_card_ids:
+            return set()
+        if int(frame.gvals[int(S.G.PROMPT_KEY)]) != self.dollys_mirror_prompt_id:
+            return set()
+        cards = frame.tables[int(S.Table.CARDS)]
+        if cards is None or len(cards) == 0:
+            return set()
+        sel_verb = int(S.Verb.SELECT_CARD)
+        curse_acts: set[int] = set()
+        non_curse_found = False
+        for ai in range(len(acts)):
+            if int(acts[ai, int(S.ActionCol.VERB)]) != sel_verb:
+                continue
+            crow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
+            if not (0 <= crow < len(cards)):
+                continue
+            cid = int(cards[crow, int(S.CardCol.CARD_ID)])
+            if cid in self.curse_card_ids:
+                curse_acts.add(ai)
+            else:
+                non_curse_found = True
+        return curse_acts if (curse_acts and non_curse_found) else set()
+
+    def _fiddle_gambling_chip_bans(self, frame: Any, acts: np.ndarray) -> set[int]:
+        """Issue #11: Under Fiddle (cannot draw mid-turn), Gambling Chip discards cards and draws 0.
+        Ban discarding when Confirm(0 cards) is legal and no discard-trigger relic/card (Tingsha/ToughBandages/Sly/Reflex/Tactician) is present."""
+        S = self.S
+        if self.gambling_chip_prompt_id < 0 or self.fiddle_relic_id < 0:
+            return set()
+        if int(frame.gvals[int(S.G.PROMPT_KEY)]) != self.gambling_chip_prompt_id:
+            return set()
+        rels = frame.tables[int(S.Table.RELICS)]
+        if rels is None or len(rels) == 0:
+            return set()
+        act_seat = int(frame.gvals[int(S.G.ACTING_SEAT)])
+        owned_zone = int(S.ItemZone.OWNED)
+        has_fiddle = False
+        for rr in range(len(rels)):
+            if int(rels[rr, int(S.RelicCol.ZONE)]) != owned_zone:
+                continue
+            rseat = int(rels[rr, int(S.RelicCol.SEAT)])
+            if rseat >= 0 and act_seat >= 0 and rseat != act_seat:
+                continue
+            rid = int(rels[rr, int(S.RelicCol.RELIC_ID)])
+            if rid == self.fiddle_relic_id:
+                has_fiddle = True
+            elif rid in self.discard_benefit_relics:
+                return set()
+        if not has_fiddle:
+            return set()
+
+        sel_verb = int(S.Verb.SELECT_CARD)
+        conf_verb = int(S.Verb.CONFIRM_SELECTION)
+        has_confirm = False
+        sel_acts: set[int] = set()
+        cards = frame.tables[int(S.Table.CARDS)]
+        for ai in range(len(acts)):
+            v = int(acts[ai, int(S.ActionCol.VERB)])
+            if v == conf_verb:
+                has_confirm = True
+            elif v == sel_verb:
+                sel_acts.add(ai)
+                if cards is not None:
+                    crow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
+                    if 0 <= crow < len(cards):
+                        cid = int(cards[crow, int(S.CardCol.CARD_ID)])
+                        kw = int(cards[crow, int(S.CardCol.KEYWORD_BITS)])
+                        if cid in self.discard_benefit_cards or (kw & _KW_BIT_SLY) != 0:
+                            return set()
+        return sel_acts if (has_confirm and sel_acts) else set()
+
     def _is_safe_poison_lethal(self, frame: Any) -> int | None:
         """Return Verb.END_TURN action index if safe guaranteed poison lethal, else None."""
         S = self.S
@@ -2105,10 +2238,20 @@ class UXGuard:
             potion_ban_reasons = self._potion_discard_bans(st, kind, frame, acts, owned_by_slot, slots)
         potion_ban = set(potion_ban_reasons.keys())
 
+        # --- Rule 4: Block duplicating Curse cards on Dolly's Mirror (Issue #9) ---
+        mirror_curse_ban: set[int] = set()
+        if self.cfg.fix_dollys_mirror_curse and kind == int(S.Kind.CARD_SELECT):
+            mirror_curse_ban = self._dollys_mirror_curse_bans(frame, acts)
+
+        # --- Rule 5: Block 0-draw Gambling Chip discards under Fiddle (Issue #11) ---
+        fiddle_chip_ban: set[int] = set()
+        if self.cfg.fix_fiddle_gambling_chip and kind == int(S.Kind.CARD_SELECT):
+            fiddle_chip_ban = self._fiddle_gambling_chip_bans(frame, acts)
+
         # Combine ban groups safely: never mask all legal actions (always keep >= 1 legal option).
         already_illegal = {ai for ai in range(n_act) if not np.isfinite(scores[ai])}
         effective_ban: set[int] = set()
-        for group in (unsafe_event_ban, relic_order_ban, reopen_ban, potion_ban):
+        for group in (unsafe_event_ban, relic_order_ban, reopen_ban, potion_ban, mirror_curse_ban, fiddle_chip_ban):
             if not group:
                 continue
             cand = effective_ban | group
@@ -2128,6 +2271,12 @@ class UXGuard:
             elif chosen in potion_ban:
                 event = "pointless_potion_discard"
                 reason = potion_ban_reasons[chosen]
+            elif chosen in mirror_curse_ban:
+                event = "dollys_mirror_curse"
+                reason = "curse_copy"
+            elif chosen in fiddle_chip_ban:
+                event = "fiddle_gambling_chip"
+                reason = "fiddle_no_draw"
             applied_ban = set(effective_ban)
             for ai in effective_ban:
                 scores[ai] = -np.inf
@@ -2159,6 +2308,10 @@ class UXGuard:
                 self.stats.reward_reopens_blocked += 1
             elif event == "pointless_potion_discard":
                 self.stats.record_potion_block(reason or "combat")
+            elif event == "dollys_mirror_curse":
+                self.stats.dollys_mirror_curse_blocked += 1
+            elif event == "fiddle_gambling_chip":
+                self.stats.fiddle_gambling_chip_blocked += 1
             elif event == "poison_lethal":
                 self.stats.poison_shortcuts += 1
 

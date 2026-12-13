@@ -124,9 +124,22 @@ public sealed class Scanner
 
     private bool DeferAutoGoldFor(Decision d)
     {
-        if (!_frames.Encoder.Options.UseBowlerHatOrderFix || d.Kind != DecisionKind.Reward)
+        if (d.Kind != DecisionKind.Reward)
         {
             return false;
+        }
+        // Issue #5: if acting player owns Ectoplasm (blocks all gold gain), no need to defer AutoGold.
+        RunState? run = d.Episode?.Run;
+        if (run != null && d.ActingSeat >= 0 && d.ActingSeat < run.Players.Count)
+        {
+            IReadOnlyList<RelicModel> rels = run.Players[d.ActingSeat].Relics;
+            for (int r = 0; r < rels.Count; r++)
+            {
+                if (string.Equals(rels[r].Id.Entry, "ECTOPLASM", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
         }
         List<LegalAction> actions = d.Actions;
         for (int i = 0; i < actions.Count; i++)

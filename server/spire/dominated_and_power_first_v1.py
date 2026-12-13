@@ -1094,9 +1094,9 @@ class DominatedAndPowerFirstV1Module(nn.Module):
             cr_mask_bk_f = torch.zeros(B_CR + p_sink, device=dev, dtype=torch.float32).index_add(
                 0, cr_k_dst, cr_in_cap.float()
             )[:B_CR].clamp(0.0, 1.0)
-            cr_tok_raw = torch.zeros(B_CR + p_sink, device=dev, dtype=torch.long).scatter_reduce(
-                0, cr_k_dst, torch.where(cr_in_cap, tok_dst, 0), reduce="amax", include_self=True,
-            )[:B_CR]
+            cr_tok_raw = torch.zeros(B_CR + p_sink, device=dev, dtype=torch.int32).scatter_reduce(
+                0, cr_k_dst, torch.where(cr_in_cap, tok_dst, 0).to(torch.int32), reduce="amax", include_self=True,
+            )[:B_CR].long()
             cr_tok_bk = torch.where(cr_mask_bk_f > 0.5, cr_tok_raw.clamp(0, bt_max), _spread_dummy_tok(K_CR))
             cr_mask_bk = cr_mask_bk_f.to(dtype)
 
@@ -1117,13 +1117,13 @@ class DominatedAndPowerFirstV1Module(nn.Module):
                 & rel0_ok
                 & (raw[:, self._rf_cat].long() == int(RefCategory.RELIC))
             )
-            ref_rid_bt = torch.zeros(BT + p_sink, device=dev, dtype=torch.long).scatter_reduce(
+            ref_rid_bt = torch.zeros(BT + p_sink, device=dev, dtype=torch.int32).scatter_reduce(
                 0,
                 torch.where(is_ref_rel, rel0_clamped, sink_bt),
-                torch.where(is_ref_rel, (raw[:, self._rf_vid].long() - self._ref_relic_off).clamp(0, max(self._n_relic_rows - 1, 0)), 0),
+                torch.where(is_ref_rel, (raw[:, self._rf_vid].long() - self._ref_relic_off).clamp(0, max(self._n_relic_rows - 1, 0)), 0).to(torch.int32),
                 reduce="amax",
                 include_self=True,
-            )[:BT]
+            )[:BT].long()
             opt_linked_rid = torch.where(direct_rid > 1, direct_rid, torch.where(is_sh_opt, ref_rid_bt[tok_dst], 0))
 
             real_m = is_real_merch_b[f_id]
@@ -1188,9 +1188,9 @@ class DominatedAndPowerFirstV1Module(nn.Module):
             sh_mask_bk_f = torch.zeros(B_SH + p_sink, device=dev, dtype=torch.float32).index_add(
                 0, sh_k_dst, sh_in_cap.float()
             )[:B_SH].clamp(0.0, 1.0)
-            sh_tok_raw = torch.zeros(B_SH + p_sink, device=dev, dtype=torch.long).scatter_reduce(
-                0, sh_k_dst, torch.where(sh_in_cap, tok_dst, 0), reduce="amax", include_self=True,
-            )[:B_SH]
+            sh_tok_raw = torch.zeros(B_SH + p_sink, device=dev, dtype=torch.int32).scatter_reduce(
+                0, sh_k_dst, torch.where(sh_in_cap, tok_dst, 0).to(torch.int32), reduce="amax", include_self=True,
+            )[:B_SH].long()
             sh_tok_bk = torch.where(sh_mask_bk_f > 0.5, sh_tok_raw.clamp(0, bt_max), _spread_dummy_tok(K_SH))
             sh_mask_bk = sh_mask_bk_f.to(dtype)
 
@@ -1340,9 +1340,9 @@ class DominatedAndPowerFirstV1Module(nn.Module):
             dim=1,
         ) * is_hand.float().unsqueeze(1)
 
-        h_int = torch.zeros((BH + p_sink, 3), device=dev, dtype=torch.long).scatter_reduce(
-            0, h_dst.unsqueeze(1).expand(-1, 3), h_int_m, reduce="amax", include_self=True,
-        )[:BH]
+        h_int = torch.zeros((BH + p_sink, 3), device=dev, dtype=torch.int32).scatter_reduce(
+            0, h_dst.unsqueeze(1).expand(-1, 3), h_int_m.to(torch.int32), reduce="amax", include_self=True,
+        )[:BH].long()
         h_flt = torch.zeros((BH + p_sink, 2), device=dev, dtype=torch.float32).scatter_reduce(
             0, h_dst.unsqueeze(1).expand(-1, 2), h_flt_m, reduce="amax", include_self=True,
         )[:BH]

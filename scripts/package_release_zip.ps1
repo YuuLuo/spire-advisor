@@ -1,6 +1,6 @@
 ﻿<#
 Package a clean, self-contained QQ-group player release ZIP of SpireAdvisor (non-broadcast edition)
-at dist\SpireAdvisor-v<Version>-STS2-v0.114.0.zip.
+at dist\SpireAdvisor-v<Version>-STS2-v0.115.0.zip.
 
 By default, produces a slim weight-free archive (no *.pt files bundled; leaves a clear placeholder
 in models\ instructing players to drop downloaded .pt weights there). Pass -IncludeModels to bundle
@@ -20,12 +20,12 @@ param(
     [switch]$IncludeModels,
     [string]$ModelsSourceDir = "",
     [string[]]$ModelFiles = @(
-        "IRONCLAD-S49-v41954-ema.pt",
-        "SILENT-S35v3-v133333-ema.pt",
-        "DEFECT-S48-v31332-ema.pt",
-        "REGENT-S58-v8515-ema.pt",
-        "NECROBINDER-S50-v43692-ema.pt",
-        "FOOL-S44f-v186154-ema.pt"
+        "IRONCLAD-s49r4-h18-v97070-ema.pt",
+        "SILENT-s59r4-h18-v244774-ema.pt",
+        "DEFECT-s48d12-h15-v104813-ema.pt",
+        "REGENT-s58r4-h15-v64618-ema.pt",
+        "NECROBINDER-s50r4-h12-v107696-ema.pt",
+        "FOOL-s44fr4-h15-v255133-ema.pt"
     )
 )
 
@@ -148,9 +148,10 @@ $crlf = "`r`n"
 $modelsPlaceholder = @(
     '请将下载好的模型权重文件（.pt）直接放入本目录（models\）或游戏内 HUD「打开模型目录」指向的目录即可自动识别：',
     '',
-    '  - 本版本（v1.8.0，游戏 v0.114.0）新增 Calc6r6（reset_flags=268434203，34 张表）编码器与纯 Python 推理架构支持（100% 向后兼容 Calc6r4 / 134216475 及更早版本），修复恐惧模式结算自动重开切回标准模式、修复标准进阶 10 自动选模误优先恐惧权重（支持标准/恐惧模式感知自动热切换），并通过跨 PyTorch 2.11–2.15 英文词表基线零漂移验证：',
-    '      支持最新 Calc6r6 愚者权重与全 6 角色 1207 专精控制/Wave3Ult（Calc5/Calc6/Calc6r4）标准权重',
-    '      支持恐惧模式（Dread）最新权重（如 DEFECT S61 Dread / SILENT S54 Dread），可与同角色标准权重共存并按当前对局模式自动切换',
+    '  - 本版本（v1.9.0，适配游戏 v0.115.0）保持全部现有 SpireNet 权重 100% 兼容（词表与模型 ID 无破坏性变更），完整支持 Calc6r6（reset_flags=268434203，34 张表）、全 6 角色 1207 专精控制（v2.2 / Calc6r4 / 134216475）与恐惧模式（Dread）权重：',
+    '      六角色推荐 EMA 权重（v2.2）：DEFECT-s48d12-h15-v104813-ema.pt / SILENT-s59r4-h18-v244774-ema.pt /',
+    '      REGENT-s58r4-h15-v64618-ema.pt / NECROBINDER-s50r4-h12-v107696-ema.pt / IRONCLAD-s49r4-h18-v97070-ema.pt / FOOL-s44fr4-h15-v255133-ema.pt',
+    '      同时支持最新 Calc6r6 及恐惧模式（Dread）权重，标准/恐惧自动双向热切换',
     '  - 100% 向后兼容 1130all（Calc3/Calc4）、GitHub SpireNet v2.0 / v2.1 权重及旧版 v1.1（rf=795，已内置 v0.113.1 兼容表），发布页：',
     '      https://github.com/YuuLuo/spirenet/releases',
     '  - 支持同角色同时放入 1 个标准权重与 1 个恐惧权重，自动模式会按当前对局自动匹配（也可在 F11 设置菜单中手动固定）。',
@@ -217,42 +218,6 @@ $batAuto = @(
 )
 Write-PureAsciiBat -Path (Join-Path $pkgDir '启动推理服务.bat') -Lines $batAuto
 
-$batSilent = @(
-    '@echo off',
-    'setlocal',
-    'pushd "%~dp0"',
-    'set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"',
-    'if not exist "%PS_EXE%" set "PS_EXE=powershell.exe"',
-    '"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0server\start_server.ps1" -Model silent %*',
-    'set "EXIT_CODE=%ERRORLEVEL%"',
-    'popd',
-    'if not "%EXIT_CODE%"=="0" (',
-    '    echo.',
-    '    echo [SpireAdvisor] Server exited with code %EXIT_CODE%. Please review the messages above.',
-    '    pause',
-    ')',
-    'endlocal & exit /b %EXIT_CODE%'
-)
-Write-PureAsciiBat -Path (Join-Path $pkgDir '启动推理服务_仅猎手Silent.bat') -Lines $batSilent
-
-$batDefect = @(
-    '@echo off',
-    'setlocal',
-    'pushd "%~dp0"',
-    'set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"',
-    'if not exist "%PS_EXE%" set "PS_EXE=powershell.exe"',
-    '"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0server\start_server.ps1" -Model defect %*',
-    'set "EXIT_CODE=%ERRORLEVEL%"',
-    'popd',
-    'if not "%EXIT_CODE%"=="0" (',
-    '    echo.',
-    '    echo [SpireAdvisor] Server exited with code %EXIT_CODE%. Please review the messages above.',
-    '    pause',
-    ')',
-    'endlocal & exit /b %EXIT_CODE%'
-)
-Write-PureAsciiBat -Path (Join-Path $pkgDir '启动推理服务_仅机器人Defect.bat') -Lines $batDefect
-
 $modelsSection = if ($bundledModels.Count -gt 0) {
     $lines = ($bundledModels | ForEach-Object { "  - $_" }) -join "`n"
 @"
@@ -262,12 +227,12 @@ $lines
 } else {
 @"
 本压缩包【不含 .pt 模型权重文件】，请将下载好的角色权重直接放入模型目录即可自动识别：
-  1) 全 6 角色最新 Calc6r6 / Wave3Ult（Calc5 / Calc6 / Calc6r4）与恐惧模式（Dread / orb_control_v1）19M EMA 权重（游戏 v0.114.0）：
+  1) 全 6 角色最新 SpireNet v2.2（1207 控制架构）与 Calc6r6 / 恐惧模式（Dread）19M EMA 权重（兼容游戏 v0.115.0 / v0.114.0）：
        支持 铁甲战士 / 静默猎手 / 故障机器人 / 储君 / 亡灵契约师 / 愚者 全部标准与恐惧模式权重，
-       同角色同时存放标准与恐惧权重时会自动按当前对局模式精准匹配（标准 A10 不再误选恐惧权重）。
+       同角色同时存放标准与恐惧权重时会自动按当前对局模式精准匹配。
   2) 100% 向后兼容 1130all（Calc3/Calc4）、GitHub SpireNet v2.0 / v2.1 / v1.1 权重：
        https://github.com/YuuLuo/spirenet/releases
-       （已内置 v0.114.0 与 v0.113.1 兼容词表）
+       （已内置 v0.115.0/v0.114.0 与 v0.113.1 兼容词表）
 
 支持同时放入全部 6 个角色的 .pt 权重，并支持运行时热添加新角色权重：
 开局选对应角色与模式时会自动热切换模型并动态协商观测协议（795 / 6939 / 16775963 / 33553179 / 67107611 / 134216475 / 268434203），无需手动改配置或重启服务！
@@ -343,7 +308,7 @@ $modelsSection
    3. 选牌界面每步延迟             默认  900 ms（范围 50 ~ 15000 ms）
    4. 选地图路线延迟               默认 1500 ms（范围 50 ~ 30000 ms）
    5. 商店/事件/火堆/奖励延迟      默认 1500 ms（范围 50 ~ 30000 ms）
-   6. 打开商店货架等待             默认  800 ms（范围 100 ~ 15000 ms）
+   6. 打开商店货架等待             默认  800 ms（范围 600 ~ 15000 ms）
    7. 自动推进 / 拾金币延迟        默认  500 ms（范围 50 ~ 15000 ms）
    8. 结算界面停留时长             默认 4000 ms（范围 500 ~ 30000 ms）
    9. 主菜单自动开局等待           默认 2500 ms（范围 500 ~ 30000 ms）
@@ -354,11 +319,19 @@ $modelsSection
 --------------------------------------------------------------------
 五、v$ver 主要更新与修复
 --------------------------------------------------------------------
-  - 新增 Calc6r6（reset_flags=268434203，34 张表）编码器与 6 个纯 Python 推理模块（calc6r6_inputs_v1 / draw_top_select_v1 / dominated_and_power_first_v1 / enchant_select_v1 / pile_forecast_v2 / macro_pubrun_fix_v1），与全部现有 Calc6r4（134216475）及历史版本权重 100% 逐字节动态兼容。
-  - 修复恐惧模式（Dread）结算后自动重开切回标准进阶 10 的问题：自动记录上局模式与轮换角色状态，完整支持通过恐惧入口重开、自动处理恐惧说明弹窗与连胜动画，并在 F11 设置新增「重开模式（跟随上局 / 标准 / 恐惧）」选项。
-  - 修复标准模式（Standard A0–A10）自动选模误优先恐惧权重的问题：区分标准/恐惧权重发现，自动按当前对局模式（标准 <-> 恐惧）热切换对应模型；F11 模型列表清晰标注 [恐惧]/[Dread] 并在手动固定模式不一致时温和提示。
-  - 通过跨 PyTorch 2.11–2.15 + 英文词表基线（fair-localization-eng.json）严格逐帧一致性验证。
-  - 完整保留 v1.7.5 全部训练引擎对拍修复（ShrinkPower 缓存污染、LocText 英文基线、prev_step_id、UiConfirmOnly、MapPeek、UXGuard 预推理等）与 v1.7.4 顶栏实时胜率、潘多拉魔盒 RNG 安全修复及全 6 角色 1207 专精控制模块。
+  - 全面适配《杀戮尖塔2》官方 v0.115.0（更新 MelodyCmd.Walk / ConductorsBaton / YahPower / DamagePreviewTiming 编码接口并刷新 v0.115.0 英文词表基线；现有全部权重 100% 兼容免重训）。
+  - 稳定性与核心 Bug 修复：
+      * 修复 Windows 托管服务子进程继承游戏存档句柄导致的 progress.save / current_run.save 存档锁故障（采用 Win32 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 精准白名单隔离并剥离 SENTRY_GODOT_LIB_PATH）。
+      * 修复自动爬塔打开商店后在 0.4s 遗物闪烁动画期间触发购买引发的 NMerchantCard.DoRelicFlash 空指针崩溃（Harmony 异步等待 + 商店打开最小延迟保护 600ms）。
+      * 修复 47800 端口被其他软件占用时误判为推理服务的假连接问题（改用协议 hello 握手探测，遇到非 SpireAdvisor 占用时自动回退可用空闲端口）。
+      * 修复首次安装 torch/numpy 依赖自检吞错导致的 1+ 小时循环重装问题（支持 Microsoft Store Python / pymanager 识别，捕获真实 import torch 报错，识别 VC++/DLL/虚拟内存错误立即熔断并给出清晰指引）。
+      * 修复孤注一掷（TheGambitPower）防斩杀悬崖计算盲区、补齐 UXGuard 对多莉之镜禁复制诅咒 / 提琴×赌博筹码防空弃 / 熔岩灯与飞翼吊坠遗物顺序 / 异质菌与星尘免毒杀等护航规则，修复 Apple Silicon MPS int64 scatter_reduce 兼容问题。
+  - 界面与易用性升级：
+      * HUD 与 F11 设置栏完整展示 Mod 版本号、完整模型文件名与训练步数 vXXXXXX 及协议标签（不再裁切尾部版本号）。
+      * F11 新增「自定义速度模板」（一键命名保存、覆盖、切换、删除全部 12 项时长与扫描参数）。
+      * F11 新增「界面语言」单语言切换（跟随游戏 / 简体中文 / English，无中英混排，实时刷新）。
+      * 掌机与高缩放体验优化：HUD 标题栏新增可点击「详情」「收起（折叠为可点击迷你条）」按钮；F11 新增实时 HUD 缩放滑块（65%–180%）、显示条数 Top-N、概率截断 Top-P 与战斗附带行开关，并优化窄屏流式换行与滚动条防溢出。
+  - 清理历史遗留的仅猎手/仅机器人旧批处理启动器，统一使用【启动推理服务.bat】与游戏内自动热切换。
 
 --------------------------------------------------------------------
 六、历史版本要点（v1.5.0 / v1.4.0 / v1.3.0 / v1.2.0）

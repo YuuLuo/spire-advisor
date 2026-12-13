@@ -1,10 +1,13 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Godot;
@@ -113,6 +116,7 @@ public sealed class ManagedServer : IDisposable
 
     private Thread? _thread;
     private Process? _proc;
+    private Win32ProcessLauncher.SpawnedProcess? _winProc;
     private StreamWriter? _bootLog;
     private IntPtr _jobHandle = IntPtr.Zero;
     private bool _jobInitAttempted;
@@ -121,10 +125,14 @@ public sealed class ManagedServer : IDisposable
     private volatile bool _started;
     private volatile ManagedServerState _state = ManagedServerState.Idle;
     private volatile string _detail = "";
+    private int _effectivePort;
     private int _crashCount;
 
     public ManagedServerState State => _state;
     public string Detail => _detail;
+    public int EffectivePort => Volatile.Read(ref _effectivePort);
+    public event Action<int>? EffectivePortChanged;
+    public event Action? ServerReady;
     public string ModelsDir { get; }
     public string BootstrapLogPath { get; }
     public string ServerLogPath { get; }
@@ -135,6 +143,10 @@ public sealed class ManagedServer : IDisposable
         {
             lock (_lock)
             {
+                if (_winProc != null)
+                {
+                    try { return !_winProc.HasExited; } catch { return false; }
+                }
                 if (_proc == null) return false;
                 try { return !_proc.HasExited; } catch { return false; }
             }
@@ -146,11 +158,22 @@ public sealed class ManagedServer : IDisposable
         _cfg = cfg;
         _modDir = modDir;
         _dataDir = dataDir;
+        _effectivePort = cfg.ServerPort is >= 1 and <= 65535 ? cfg.ServerPort : 47800;
         ModelsDir = string.IsNullOrWhiteSpace(cfg.ModelsDir)
             ? Path.Combine(dataDir, "models")
             : cfg.ModelsDir.Trim();
         BootstrapLogPath = Path.Combine(dataDir, "server_bootstrap.log");
         ServerLogPath = Path.Combine(dataDir, "server_auto.log");
+    }
+
+    private void SetEffectivePort(int port)
+    {
+        if (port is < 1 or > 65535) return;
+        int prev = Interlocked.Exchange(ref _effectivePort, port);
+        if (prev != port)
+        {
+            try { EffectivePortChanged?.Invoke(port); } catch { }
+        }
     }
 
     public void Start()
@@ -211,6 +234,17 @@ public sealed class ManagedServer : IDisposable
         {
             TrySignalKillOwnedLocked();
             CloseJobObjectLocked();
+            if (_winProc != null)
+            {
+                try
+                {
+                    if (!_winProc.HasExited)
+                    {
+                        _winProc.WaitForExit(1500);
+                    }
+                }
+                catch { }
+            }
             if (_proc != null)
             {
                 try
@@ -307,18 +341,17 @@ public sealed class ManagedServer : IDisposable
             {
                 string text =
                     "请把下载好的 SpireNet 模型权重（.pt 文件）直接放到本文件夹中：\r\n" +
-                    $"  GitHub 发布页（游戏 v0.114.0）：{WeightsReleaseUrl}\r\n" +
+                    $"  GitHub 发布页（支持 STS2 v0.115.0 / v0.114.0）：{WeightsReleaseUrl}\r\n" +
                     "  支持全部 6 角色（铁甲战士 Ironclad / 静默猎手 Silent / 故障机器人 Defect / 储君 Regent / 亡灵契约师 Necrobinder / 愚者 Fool）：\r\n" +
-                    "    - 新版六角色 19M EMA 权重：IRONCLAD-S49-v41954-ema.pt / SILENT-S35v3-v133333-ema.pt / DEFECT-S48-v31332-ema.pt /\r\n" +
-                    "      REGENT-S58-v8515-ema.pt / NECROBINDER-S50-v43692-ema.pt / FOOL-S44f-v186154-ema.pt\r\n" +
-                    "    - 完全向后兼容 SpireNet v2.0 权重：silent-19m-ema.pt / defect-19m-ema.pt / ironclad-4m-ema.pt / fool-19m-ema.pt\r\n" +
-                    "  提示：按需放入，同一角色只放 1 个 .pt 文件；支持同时放多个角色，游戏内自动热切换。\r\n" +
+                    "    - 六角色 1207 控制架构 EMA 权重（v2.2）：DEFECT-s48d12-h15-v104813-ema.pt / SILENT-s59r4-h18-v244774-ema.pt /\r\n" +
+                    "      REGENT-s58r4-h15-v64618-ema.pt / NECROBINDER-s50r4-h12-v107696-ema.pt / IRONCLAD-s49r4-h18-v97070-ema.pt / FOOL-s44fr4-h15-v255133-ema.pt\r\n" +
+                    "    - 同时支持 Calc6r6 新架构及恐惧模式（Dread）权重，标准/恐惧自动区分切换。\r\n" +
+                    "  提示：按需放入，同一角色同模式建议只放 1 个 .pt 文件；支持同时放多个角色，游戏内自动热切换。\r\n" +
                     "  放好后无需重启游戏，Mod 会在几秒内自动检测到模型并启动本地推理服务！\r\n\r\n" +
-                    "Place downloaded SpireNet .pt checkpoints here (STS2 v0.114.0):\r\n" +
+                    "Place downloaded SpireNet .pt checkpoints here (STS2 v0.115.0 / v0.114.0):\r\n" +
                     $"  GitHub Releases: {WeightsReleaseUrl}\r\n" +
-                    "  Supports all 6 characters (Ironclad, Silent, Defect, Regent, Necrobinder, Fool):\r\n" +
-                    "    - New 6-role 19M EMA weights (PublicInputsV2 / FoolMech / StructuredObs) and legacy v2.0 weights.\r\n" +
-                    "  One .pt per character; multiple characters auto-switch in-game.\r\n" +
+                    "  Supports all 6 characters (Ironclad, Silent, Defect, Regent, Necrobinder, Fool), Calc6r4 / Calc6r6, and Dread weights.\r\n" +
+                    "  One .pt per character/mode; multiple characters auto-switch in-game.\r\n" +
                     "  No game restart needed — SpireAdvisor auto-detects new .pt files and starts automatically.\r\n";
                 File.WriteAllText(readme, text, new UTF8Encoding(false));
             }
@@ -336,19 +369,130 @@ public sealed class ManagedServer : IDisposable
         return h == "127.0.0.1" || h == "localhost" || h == "::1";
     }
 
-    private static bool IsPortReachable(string host, int port, int timeoutMs = 250)
+    private enum PortProbeResult
     {
-        if (string.IsNullOrWhiteSpace(host) || port <= 0 || port > 65535) return false;
+        Free,
+        AdvisorServer,
+        ForeignService,
+    }
+
+    private static PortProbeResult ProbePort(string host, int port, int timeoutMs = 450)
+    {
+        if (string.IsNullOrWhiteSpace(host) || port <= 0 || port > 65535) return PortProbeResult.Free;
         try
         {
-            using TcpClient tcp = new TcpClient();
+            using TcpClient tcp = new TcpClient { NoDelay = true };
             using CancellationTokenSource cts = new CancellationTokenSource(timeoutMs);
             tcp.ConnectAsync(host.Trim(), port, cts.Token).AsTask().GetAwaiter().GetResult();
-            return tcp.Connected;
+            if (!tcp.Connected) return PortProbeResult.Free;
+
+            using NetworkStream s = tcp.GetStream();
+            s.ReadTimeout = timeoutMs;
+            s.WriteTimeout = timeoutMs;
+
+            byte[] json = Encoding.UTF8.GetBytes("{\"op\":\"hello\",\"client\":\"SpireAdvisor/probe\"}");
+            byte[] msg = new byte[8 + json.Length];
+            BinaryPrimitives.WriteUInt32LittleEndian(msg.AsSpan(0, 4), (uint)(4 + json.Length));
+            BinaryPrimitives.WriteUInt32LittleEndian(msg.AsSpan(4, 4), (uint)json.Length);
+            json.CopyTo(msg, 8);
+            s.Write(msg);
+
+            byte[] lenBuf = new byte[4];
+            int got = 0;
+            while (got < 4)
+            {
+                int k = s.Read(lenBuf, got, 4 - got);
+                if (k <= 0) return PortProbeResult.ForeignService;
+                got += k;
+            }
+            int n = (int)BinaryPrimitives.ReadUInt32LittleEndian(lenBuf);
+            if (n <= 0 || n > (1 << 20)) return PortProbeResult.ForeignService;
+            byte[] body = new byte[n];
+            got = 0;
+            while (got < n)
+            {
+                int k = s.Read(body, got, n - got);
+                if (k <= 0) return PortProbeResult.ForeignService;
+                got += k;
+            }
+            if (JsonNode.Parse(body) is JsonObject obj
+                && obj["server"] is JsonValue sv
+                && sv.TryGetValue(out string? serverTag)
+                && !string.IsNullOrEmpty(serverTag)
+                && serverTag.StartsWith("advisor/", StringComparison.OrdinalIgnoreCase))
+            {
+                return PortProbeResult.AdvisorServer;
+            }
+            return PortProbeResult.ForeignService;
+        }
+        catch (SocketException)
+        {
+            return PortProbeResult.Free;
+        }
+        catch (OperationCanceledException)
+        {
+            return PortProbeResult.Free;
+        }
+        catch
+        {
+            return PortProbeResult.ForeignService;
+        }
+    }
+
+    private static bool CanBindLoopback(string host, int port)
+    {
+        if (port <= 0 || port > 65535) return false;
+        IPAddress addr = string.Equals(host?.Trim(), "::1", StringComparison.Ordinal)
+            ? IPAddress.IPv6Loopback
+            : IPAddress.Loopback;
+        TcpListener? listener = null;
+        try
+        {
+            listener = new TcpListener(addr, port);
+            listener.Start();
+            return true;
         }
         catch
         {
             return false;
+        }
+        finally
+        {
+            try { listener?.Stop(); } catch { }
+        }
+    }
+
+    private static int PickAvailableLoopbackPort(string host, int preferredPort)
+    {
+        if (CanBindLoopback(host, preferredPort) && ProbePort(host, preferredPort, 200) == PortProbeResult.Free)
+        {
+            return preferredPort;
+        }
+        for (int delta = 1; delta <= 24; delta++)
+        {
+            int cand = preferredPort + delta;
+            if (cand <= 65535 && CanBindLoopback(host, cand) && ProbePort(host, cand, 200) == PortProbeResult.Free)
+            {
+                return cand;
+            }
+        }
+        IPAddress addr = string.Equals(host?.Trim(), "::1", StringComparison.Ordinal)
+            ? IPAddress.IPv6Loopback
+            : IPAddress.Loopback;
+        TcpListener? ephem = null;
+        try
+        {
+            ephem = new TcpListener(addr, 0);
+            ephem.Start();
+            return ((IPEndPoint)ephem.LocalEndpoint).Port;
+        }
+        catch
+        {
+            return preferredPort;
+        }
+        finally
+        {
+            try { ephem?.Stop(); } catch { }
         }
     }
 
@@ -557,17 +701,31 @@ public sealed class ManagedServer : IDisposable
                     continue;
                 }
 
-                // Never spawn or hijack if an external inference server is already listening on our target port.
-                if (!IsOwnedRunning && IsPortReachable(_cfg.ServerHost, _cfg.ServerPort))
+                // Verify via protocol hello handshake before attaching passively: never mistake WSL/WinNAT or
+                // another local app on the same port for an external SpireAdvisor server.
+                int desiredPort = _cfg.ServerPort is >= 1 and <= 65535 ? _cfg.ServerPort : 47800;
+                if (!IsOwnedRunning)
                 {
-                    if (_state != ManagedServerState.ExternalRunning)
+                    PortProbeResult probe = ProbePort(_cfg.ServerHost, desiredPort);
+                    if (probe == PortProbeResult.AdvisorServer)
                     {
-                        Log.Info($"managed server: external server already listening on {_cfg.ServerHost}:{_cfg.ServerPort}; attaching passively");
+                        SetEffectivePort(desiredPort);
+                        if (_state != ManagedServerState.ExternalRunning)
+                        {
+                            Log.Info($"managed server: verified external advisor server on {_cfg.ServerHost}:{desiredPort}; attaching passively");
+                        }
+                        _state = ManagedServerState.ExternalRunning;
+                        _detail = "";
+                        _wake.WaitOne(15000);
+                        continue;
                     }
-                    _state = ManagedServerState.ExternalRunning;
-                    _detail = "";
-                    _wake.WaitOne(15000);
-                    continue;
+                    int launchPort = desiredPort;
+                    if (probe == PortProbeResult.ForeignService || !CanBindLoopback(_cfg.ServerHost, desiredPort))
+                    {
+                        launchPort = PickAvailableLoopbackPort(_cfg.ServerHost, desiredPort);
+                        Log.Warn($"managed server: port {desiredPort} unavailable ({probe}); auto-switching managed server to {_cfg.ServerHost}:{launchPort}");
+                    }
+                    SetEffectivePort(launchPort);
                 }
 
                 string? serverDir = FindBundledServerDir();
@@ -676,7 +834,7 @@ public sealed class ManagedServer : IDisposable
         }
     }
 
-    private ProcessStartInfo? BuildStartInfo(string serverDir, string effectiveModels, IReadOnlyList<string> extraModelsDirs, string vocabDir, int gamePid)
+    private ProcessStartInfo? BuildStartInfo(string serverDir, string effectiveModels, IReadOnlyList<string> extraModelsDirs, string vocabDir, int gamePid, int port)
     {
         string dev = string.IsNullOrWhiteSpace(_cfg.ServerDevice) ? "auto" : _cfg.ServerDevice.Trim();
         ProcessStartInfo psi;
@@ -710,7 +868,7 @@ public sealed class ManagedServer : IDisposable
             psi.ArgumentList.Add("-Bind");
             psi.ArgumentList.Add(_cfg.ServerHost);
             psi.ArgumentList.Add("-Port");
-            psi.ArgumentList.Add(_cfg.ServerPort.ToString());
+            psi.ArgumentList.Add(port.ToString());
             psi.ArgumentList.Add("-Device");
             psi.ArgumentList.Add(dev);
             psi.ArgumentList.Add("-ModelsDir");
@@ -756,7 +914,7 @@ public sealed class ManagedServer : IDisposable
             psi.ArgumentList.Add("--bind");
             psi.ArgumentList.Add(_cfg.ServerHost);
             psi.ArgumentList.Add("--port");
-            psi.ArgumentList.Add(_cfg.ServerPort.ToString());
+            psi.ArgumentList.Add(port.ToString());
             psi.ArgumentList.Add("--device");
             psi.ArgumentList.Add(dev);
             psi.ArgumentList.Add("--models-dir");
@@ -783,6 +941,7 @@ public sealed class ManagedServer : IDisposable
 
         psi.Environment["PYTHONUTF8"] = "1";
         psi.Environment["PYTHONUNBUFFERED"] = "1";
+        psi.Environment.Remove("SENTRY_GODOT_LIB_PATH");
         return psi;
     }
 
@@ -790,7 +949,8 @@ public sealed class ManagedServer : IDisposable
     {
         string vocabDir = FindVocabDir(serverDir) ?? Path.Combine(_modDir, "vocab");
         int gamePid = System.Environment.ProcessId;
-        ProcessStartInfo? psi = BuildStartInfo(serverDir, effectiveModels, extraModelsDirs, vocabDir, gamePid);
+        int launchPort = EffectivePort;
+        ProcessStartInfo? psi = BuildStartInfo(serverDir, effectiveModels, extraModelsDirs, vocabDir, gamePid, launchPort);
         if (psi == null)
         {
             return;
@@ -809,7 +969,7 @@ public sealed class ManagedServer : IDisposable
             _detail = "";
         }
 
-        Log.Info($"managed server: launching ({psi.FileName}) models={effectiveModels} vocab={vocabDir} port={_cfg.ServerPort} parentPid={gamePid}");
+        Log.Info($"managed server: launching ({psi.FileName}) models={effectiveModels} vocab={vocabDir} port={launchPort} parentPid={gamePid}");
 
         try
         {
@@ -818,7 +978,7 @@ public sealed class ManagedServer : IDisposable
             {
                 CloseBootLogLocked();
                 _bootLog = new StreamWriter(BootstrapLogPath, append: false, new UTF8Encoding(false)) { AutoFlush = true };
-                _bootLog.WriteLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] Launching SpireAdvisor managed server (models={effectiveModels}, port={_cfg.ServerPort}, parentPid={gamePid})");
+                _bootLog.WriteLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] Launching SpireAdvisor managed server (models={effectiveModels}, port={launchPort}, parentPid={gamePid})");
             }
         }
         catch (Exception e)
@@ -830,6 +990,7 @@ public sealed class ManagedServer : IDisposable
         {
             if (string.IsNullOrEmpty(line)) return;
             string? stageLog = null;
+            bool notifyReady = false;
             lock (_lock)
             {
                 try { _bootLog?.WriteLine((isErr ? "[ERR] " : "[OUT] ") + line); } catch { }
@@ -876,7 +1037,8 @@ public sealed class ManagedServer : IDisposable
                     if (prog.Length > 0 && _state is ManagedServerState.InstallingPython
                         or ManagedServerState.CreatingVenv
                         or ManagedServerState.InstallingDeps
-                        or ManagedServerState.Starting)
+                        or ManagedServerState.Starting
+                        or ManagedServerState.InstallFailed)
                     {
                         _detail = prog;
                         stageLog = "managed server progress: " + prog;
@@ -889,6 +1051,7 @@ public sealed class ManagedServer : IDisposable
                     _crashCount = 0;
                     stageAtExit = "READY";
                     stageLog = "managed server stage: READY";
+                    notifyReady = true;
                 }
                 else if (line.Contains("[SA_STAGE] NO_PYTHON", StringComparison.Ordinal))
                 {
@@ -905,7 +1068,7 @@ public sealed class ManagedServer : IDisposable
                     stageAtExit = "INSTALL_FAILED";
                     _state = ManagedServerState.InstallFailed;
                 }
-                else if (isErr || line.Contains("ERROR", StringComparison.OrdinalIgnoreCase) || line.Contains("Error:", StringComparison.Ordinal))
+                else if (isErr || line.Contains("ERROR", StringComparison.OrdinalIgnoreCase) || line.Contains("Error:", StringComparison.Ordinal) || line.Contains("[诊断]", StringComparison.Ordinal))
                 {
                     string trimmed = line.Trim();
                     if (trimmed.Length > 0 && !trimmed.StartsWith("Traceback", StringComparison.Ordinal))
@@ -918,23 +1081,17 @@ public sealed class ManagedServer : IDisposable
             {
                 Log.Info(stageLog);
             }
+            if (notifyReady)
+            {
+                try { ServerReady?.Invoke(); } catch { }
+            }
         }
 
         TaskCompletionSource<bool> outEof = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<bool> errEof = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        Process proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        proc.OutputDataReceived += (_, e) =>
-        {
-            if (e.Data == null) outEof.TrySetResult(true);
-            else HandleLine(e.Data, isErr: false);
-        };
-        proc.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data == null) errEof.TrySetResult(true);
-            else HandleLine(e.Data, isErr: true);
-        };
-
+        Win32ProcessLauncher.SpawnedProcess? winProc = null;
+        Process? proc = null;
         bool started = false;
         try
         {
@@ -943,75 +1100,187 @@ public sealed class ManagedServer : IDisposable
                 return;
             }
 
-            if (!proc.Start())
+            if (OperatingSystem.IsWindows())
             {
-                _state = ManagedServerState.Failed;
-                _detail = "process failed to start";
-                return;
-            }
-            started = true;
-            TryAssignToJobObject(proc);
-
-            bool cancelledEarly;
-            lock (_lock)
-            {
-                cancelledEarly = _stopRequested || _restartRequested || !CanManage;
-                if (!cancelledEarly)
+                // Issue #6: Launch with explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST containing ONLY
+                // [NUL, stdout, stderr] so Godot's open progress.save / current_run.save handles are never inherited.
+                List<string> argList = new List<string>(psi.ArgumentList.Count);
+                for (int i = 0; i < psi.ArgumentList.Count; i++) argList.Add(psi.ArgumentList[i]);
+                Dictionary<string, string?> envOverrides = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
                 {
-                    _proc = proc;
-                }
-            }
-            if (cancelledEarly)
-            {
-                TryKillProcessTree(proc);
-                return;
-            }
-
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
-
-            while (!_stopRequested && !_restartRequested && CanManage && !proc.HasExited)
-            {
-                if (proc.WaitForExit(400))
+                    ["PYTHONUTF8"] = "1",
+                    ["PYTHONUNBUFFERED"] = "1",
+                };
+                string[] envRemove = new[] { "SENTRY_GODOT_LIB_PATH" };
+                try
                 {
-                    break;
-                }
-            }
-
-            if (_stopRequested || _restartRequested || !CanManage)
-            {
-                TryKillProcessTree(proc);
-                try { proc.WaitForExit(2000); } catch { }
-                if (!_cfg.AutoManageServer && !_stopRequested)
-                {
+                    winProc = Win32ProcessLauncher.Launch(psi.FileName, argList, psi.WorkingDirectory, envOverrides, envRemove);
+                    started = true;
+                    TryAssignToJobObject(winProc.NativeHandle);
+                    bool cancelledEarly;
                     lock (_lock)
                     {
-                        _state = ManagedServerState.Disabled;
-                        _detail = "";
-                        _crashCount = 0;
+                        cancelledEarly = _stopRequested || _restartRequested || !CanManage;
+                        if (!cancelledEarly)
+                        {
+                            _winProc = winProc;
+                        }
+                    }
+                    if (cancelledEarly)
+                    {
+                        winProc.KillTree();
+                        return;
+                    }
+
+                    Win32ProcessLauncher.SpawnedProcess wp = winProc;
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            string? ln;
+                            while ((ln = wp.StdOut.ReadLine()) != null)
+                            {
+                                HandleLine(ln, isErr: false);
+                            }
+                        }
+                        catch { }
+                        finally { outEof.TrySetResult(true); }
+                    });
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            string? ln;
+                            while ((ln = wp.StdErr.ReadLine()) != null)
+                            {
+                                HandleLine(ln, isErr: true);
+                            }
+                        }
+                        catch { }
+                        finally { errEof.TrySetResult(true); }
+                    });
+
+                    while (!_stopRequested && !_restartRequested && CanManage && !wp.HasExited)
+                    {
+                        if (wp.WaitForExit(400))
+                        {
+                            break;
+                        }
+                    }
+
+                    if (_stopRequested || _restartRequested || !CanManage)
+                    {
+                        wp.KillTree();
+                        try { wp.WaitForExit(2000); } catch { }
+                        if (!CanManage && !_stopRequested)
+                        {
+                            lock (_lock)
+                            {
+                                _state = ManagedServerState.Disabled;
+                                _detail = "";
+                                _crashCount = 0;
+                            }
+                        }
+                        return;
+                    }
+
+                    try
+                    {
+                        Task.WhenAll(outEof.Task, errEof.Task).Wait(2000);
+                    }
+                    catch { }
+                }
+                catch (Exception e)
+                {
+                    Log.Error("managed server Win32 launcher failed: " + e.Message);
+                    _state = ManagedServerState.Failed;
+                    _detail = e.Message;
+                    return;
+                }
+            }
+            else
+            {
+                proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                proc.OutputDataReceived += (_, e) =>
+                {
+                    if (e.Data == null) outEof.TrySetResult(true);
+                    else HandleLine(e.Data, isErr: false);
+                };
+                proc.ErrorDataReceived += (_, e) =>
+                {
+                    if (e.Data == null) errEof.TrySetResult(true);
+                    else HandleLine(e.Data, isErr: true);
+                };
+
+                if (!proc.Start())
+                {
+                    _state = ManagedServerState.Failed;
+                    _detail = "process failed to start";
+                    return;
+                }
+                started = true;
+
+                bool cancelledEarly;
+                lock (_lock)
+                {
+                    cancelledEarly = _stopRequested || _restartRequested || !CanManage;
+                    if (!cancelledEarly)
+                    {
+                        _proc = proc;
                     }
                 }
-                return;
-            }
-
-            // Flush async stdout/stderr callbacks before inspecting [SA_STAGE] / lastErrLine or closing boot log.
-            try
-            {
-                if (Task.WhenAll(outEof.Task, errEof.Task).Wait(2000))
+                if (cancelledEarly)
                 {
-                    proc.WaitForExit();
+                    TryKillProcessTree(proc);
+                    return;
                 }
-            }
-            catch { }
 
-            int code = proc.ExitCode;
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                while (!_stopRequested && !_restartRequested && CanManage && !proc.HasExited)
+                {
+                    if (proc.WaitForExit(400))
+                    {
+                        break;
+                    }
+                }
+
+                if (_stopRequested || _restartRequested || !CanManage)
+                {
+                    TryKillProcessTree(proc);
+                    try { proc.WaitForExit(2000); } catch { }
+                    if (!CanManage && !_stopRequested)
+                    {
+                        lock (_lock)
+                        {
+                            _state = ManagedServerState.Disabled;
+                            _detail = "";
+                            _crashCount = 0;
+                        }
+                    }
+                    return;
+                }
+
+                // Flush async stdout/stderr callbacks before inspecting [SA_STAGE] / lastErrLine or closing boot log.
+                try
+                {
+                    if (Task.WhenAll(outEof.Task, errEof.Task).Wait(2000))
+                    {
+                        proc.WaitForExit();
+                    }
+                }
+                catch { }
+            }
+
+            int code = winProc != null ? winProc.ExitCode : (proc?.ExitCode ?? -1);
             string stage;
             string err;
             lock (_lock)
             {
-                if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
+                if (_stopRequested || _restartRequested || !CanManage)
                 {
-                    if (!_cfg.AutoManageServer && !_stopRequested)
+                    if (!CanManage && !_stopRequested)
                     {
                         _state = ManagedServerState.Disabled;
                         _detail = "";
@@ -1023,14 +1292,14 @@ public sealed class ManagedServer : IDisposable
                 err = lastErrLine;
             }
 
-            bool externalOnPort = code == 3 && IsPortReachable(_cfg.ServerHost, _cfg.ServerPort);
+            bool externalOnPort = code == 3 && ProbePort(_cfg.ServerHost, launchPort) == PortProbeResult.AdvisorServer;
             Log.Warn($"managed server process exited with code {code} (stage={stage}, err={err})");
 
             lock (_lock)
             {
-                if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
+                if (_stopRequested || _restartRequested || !CanManage)
                 {
-                    if (!_cfg.AutoManageServer && !_stopRequested)
+                    if (!CanManage && !_stopRequested)
                     {
                         _state = ManagedServerState.Disabled;
                         _detail = "";
@@ -1051,7 +1320,10 @@ public sealed class ManagedServer : IDisposable
                 else if (stage == "INSTALL_FAILED")
                 {
                     _state = ManagedServerState.InstallFailed;
-                    _detail = string.IsNullOrEmpty(err) ? "pip install failed" : err;
+                    if (string.IsNullOrEmpty(_detail))
+                    {
+                        _detail = string.IsNullOrEmpty(err) ? "pip install failed" : err;
+                    }
                 }
                 else if (externalOnPort)
                 {
@@ -1070,31 +1342,51 @@ public sealed class ManagedServer : IDisposable
         {
             if (started)
             {
-                try
+                if (winProc != null)
                 {
-                    if (!proc.HasExited)
+                    try
                     {
-                        proc.Kill(entireProcessTree: true);
-                        proc.WaitForExit(2000);
+                        if (!winProc.HasExited)
+                        {
+                            winProc.KillTree();
+                            winProc.WaitForExit(2000);
+                        }
                     }
+                    catch { }
                 }
-                catch { }
+                if (proc != null)
+                {
+                    try
+                    {
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill(entireProcessTree: true);
+                            proc.WaitForExit(2000);
+                        }
+                    }
+                    catch { }
+                }
             }
             lock (_lock)
             {
-                if (ReferenceEquals(_proc, proc))
+                if (winProc != null && ReferenceEquals(_winProc, winProc))
+                {
+                    _winProc = null;
+                }
+                if (proc != null && ReferenceEquals(_proc, proc))
                 {
                     _proc = null;
                 }
                 CloseBootLogLocked();
             }
-            try { proc.Dispose(); } catch { }
+            try { winProc?.Dispose(); } catch { }
+            try { proc?.Dispose(); } catch { }
         }
     }
 
-    private void TryAssignToJobObject(Process proc)
+    private void TryAssignToJobObject(IntPtr processHandle)
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!OperatingSystem.IsWindows() || processHandle == IntPtr.Zero) return;
         try
         {
             lock (_lock)
@@ -1131,7 +1423,7 @@ public sealed class ManagedServer : IDisposable
                         Log.Warn($"managed server: CreateJobObjectW failed (win32={winErr}); relying on parent-pid watchdog");
                     }
                 }
-                if (_jobHandle != IntPtr.Zero && !AssignProcessToJobObject(_jobHandle, proc.Handle))
+                if (_jobHandle != IntPtr.Zero && !AssignProcessToJobObject(_jobHandle, processHandle))
                 {
                     int winErr = Marshal.GetLastWin32Error();
                     Log.Warn($"managed server: AssignProcessToJobObject failed (win32={winErr}); relying on parent-pid watchdog");
@@ -1166,6 +1458,21 @@ public sealed class ManagedServer : IDisposable
 
     private void TrySignalKillOwnedLocked()
     {
+        if (_winProc != null)
+        {
+            try
+            {
+                if (!_winProc.HasExited)
+                {
+                    Log.Info($"managed server: signaling termination of owned process tree (pid={_winProc.Id})");
+                    _winProc.KillTree();
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Warn("managed server: kill signal error (safe to ignore if already exited): " + e.Message);
+            }
+        }
         if (_proc == null) return;
         try
         {

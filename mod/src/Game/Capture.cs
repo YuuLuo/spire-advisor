@@ -665,15 +665,17 @@ public static class PreviewCloneGuard
 }
 
 /// <summary>
-/// Tracks in-flight async <see cref="RelicCmd.Obtain(RelicModel, Player, int)"/> and
-/// <see cref="RewardsSetSynchronizer.SelectLocalReward"/> tasks so <see cref="Decisions.Scanner"/> never emits
-/// premature Treasure Proceed or half-mutated Reward frames while an async reward / AfterObtained() is running.
+/// Tracks in-flight async <see cref="RelicCmd.Obtain(RelicModel, Player, int)"/>,
+/// <see cref="RewardsSetSynchronizer.SelectLocalReward"/>, and <see cref="MegaCrit.Sts2.Core.Nodes.Screens.Shops.NMerchantCard.DoRelicFlash"/>
+/// tasks so <see cref="Decisions.Scanner"/> and <see cref="Assist"/> never emit premature Treasure Proceed,
+/// half-mutated Reward frames, or clear a shop card entry before its 0.4s relic-flash timer completes.
 /// Read-only postfix instrumentation.
 /// </summary>
 public static class AsyncActivityTracker
 {
     private static readonly List<Task> _relicObtains = new List<Task>(4);
     private static readonly List<(Reward Reward, Task Task)> _rewardSelects = new List<(Reward, Task)>(4);
+    private static readonly List<Task> _shopRelicFlashes = new List<Task>(8);
 
     public static void Install(Harmony h)
     {
@@ -689,6 +691,13 @@ public static class AsyncActivityTracker
         if (selRew != null)
         {
             h.Patch(selRew, postfix: new HarmonyMethod(typeof(AsyncActivityTracker).GetMethod(nameof(AfterSelectReward), BindingFlags.NonPublic | BindingFlags.Static)));
+        }
+        MethodInfo? relicFlash = AccessTools.Method(typeof(MegaCrit.Sts2.Core.Nodes.Screens.Shops.NMerchantCard),
+            nameof(MegaCrit.Sts2.Core.Nodes.Screens.Shops.NMerchantCard.DoRelicFlash),
+            Type.EmptyTypes);
+        if (relicFlash != null)
+        {
+            h.Patch(relicFlash, postfix: new HarmonyMethod(typeof(AsyncActivityTracker).GetMethod(nameof(AfterShopRelicFlash), BindingFlags.NonPublic | BindingFlags.Static)));
         }
     }
 
@@ -706,6 +715,48 @@ public static class AsyncActivityTracker
         {
             _rewardSelects.Add((reward, __result));
         }
+    }
+
+    private static void AfterShopRelicFlash(Task? __result)
+    {
+        if (__result != null && !__result.IsCompleted)
+        {
+            _shopRelicFlashes.Add(__result);
+        }
+    }
+
+    public static bool HasPendingShopRelicFlash()
+    {
+        for (int i = _shopRelicFlashes.Count - 1; i >= 0; i--)
+        {
+            if (_shopRelicFlashes[i].IsCompleted)
+            {
+                _shopRelicFlashes.RemoveAt(i);
+            }
+        }
+        return _shopRelicFlashes.Count > 0;
+    }
+
+    public static async Task WaitPendingShopRelicFlashesAsync(int maxWaitMs = 700)
+    {
+        if (!HasPendingShopRelicFlash())
+        {
+            return;
+        }
+        Task[] snapshot = _shopRelicFlashes.ToArray();
+        if (snapshot.Length == 0)
+        {
+            return;
+        }
+        try
+        {
+            await Task.WhenAny(Task.WhenAll(snapshot), Task.Delay(Math.Clamp(maxWaitMs, 100, 2000)));
+        }
+        catch
+        {
+            // Ignore errors from individual flash tasks; we only wait for timer settlement.
+        }
+        HasPendingShopRelicFlash();
     }
 
     public static bool HasPendingRelicObtain()
@@ -741,5 +792,6 @@ public static class AsyncActivityTracker
     {
         _relicObtains.Clear();
         _rewardSelects.Clear();
+        _shopRelicFlashes.Clear();
     }
 }

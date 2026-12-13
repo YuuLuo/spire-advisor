@@ -507,7 +507,8 @@ public sealed partial class ObsEncoder
         ReadOnlySpan<bool> foeDeadOverride = default,
         ReadOnlySpan<int> midTurnUnpoweredHits = default,
         int eotBlockSplit = -1,
-        bool allFoesDeadAfterMidTurn = false)
+        bool allFoesDeadAfterMidTurn = false,
+        bool playerGambit = false)
     {
         int curBlock = eotBlockSplit >= 0 ? Math.Max(0, availBlock - eotBlockSplit) : availBlock;
         int curWuppy = wuppyHp;
@@ -593,6 +594,11 @@ public sealed partial class ObsEncoder
             if (rem > 0)
             {
                 totalLoss += rem;
+                if (powered && playerGambit)
+                {
+                    // TheGambitPower.AfterDamageReceived: any unblocked powered attack damage (> 0, even 1 under Intangible) kills Owner immediately.
+                    totalLoss = Math.Max(totalLoss, playerHp);
+                }
                 if (curRemCap != int.MaxValue)
                 {
                     curRemCap = Math.Max(0, curRemCap - rem);
@@ -2328,11 +2334,11 @@ public sealed partial class ObsEncoder
             }
             else if (!c.HasHits && card is WahBlast)
             {
-                // WahBlast.cs: hitCount = HitsTwice ? 2 : 1, where HitsTwice = PlayedChoThisTurn || PlayedKiThisTurn.
+                // WahBlast.cs: hitCount = HitsTwice ? 2 : 1, where HitsTwice = HasChoMelody || HasKiMelody.
                 // SEATS.MELODY_BITS packs Wah=1, Cho=2, Ki=4 for FOOL (ObsEncoder.Combat.cs:32-52).
                 bool hitsTwice = (melodyBits & 6) != 0
                     || (melodyBits == 0 && player.Character.Id.Entry != "FOOL"
-                        && (MelodyCmd.PlayedChoThisTurn(player) || MelodyCmd.PlayedKiThisTurn(player)));
+                        && (MelodyCmd.HasChoMelody(player) || MelodyCmd.HasKiMelody(player)));
                 h = hitsTwice ? 2 : 1;
                 if (hitsTwice && card.CombatState != null && card.Owner != null)
                 {
@@ -3047,8 +3053,9 @@ public sealed partial class ObsEncoder
         // ---- 1.5 TURN row ----
         int effPlayerDoom = Options.CalcNecroRegentTruth && playerSide ? playerDoom : 0;
         int effFlameBarrier = Options.CalcClassTruthMisc && playerSide ? flameBarrier : 0;
+        bool effPlayerGambit = playerSide && player.Creature.HasPower<TheGambitPower>();
         int aNow = block + endBlock;
-        int lossNow = CalcSimLoss(nHits, aNow, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom);
+        int lossNow = CalcSimLoss(nHits, aNow, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, foeHpSpan, foeBlockSpan, foeCanDie, foeExplosive, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom, playerGambit: effPlayerGambit);
 
         void SolveBlockBudget(
             int bEnergy, int bStars, in CalcLimits bLim,
@@ -3078,7 +3085,7 @@ public sealed partial class ObsEncoder
                         ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawBestEnd, shadowmeldAmt) : rawBestEnd) + csFrostEff
                         : 0;
                     int aBest = Math.Max(bANow, bBlock + bestAlwaysEndBlock + outBlockReachable);
-                    outLossMin = Math.Min(bLossNow, CalcSimLoss(nHits, aBest, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom));
+                    outLossMin = Math.Min(bLossNow, CalcSimLoss(nHits, aBest, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom, playerGambit: effPlayerGambit));
                 }
                 else
                 {
@@ -3092,7 +3099,7 @@ public sealed partial class ObsEncoder
                         + (cloakClasp ? Math.Max(0, bHandCount - (bFreeCount + cardsA + exhA)) * _cCloakClaspBlock : 0)
                         + (rippleBasin && attacksPlayedTurn == 0 && !(bFreeUsedAttack || atkA) ? _cRippleBasinBlock : 0);
                     int endA = playerSide ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawEndA, shadowmeldAmt) : rawEndA) + csFrostEff : 0;
-                    int lossA = Math.Min(bLossNow, CalcSimLoss(nHits, Math.Max(bANow, bBlock + endA + brA), hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom));
+                    int lossA = Math.Min(bLossNow, CalcSimLoss(nHits, Math.Max(bANow, bBlock + endA + brA), hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom, playerGambit: effPlayerGambit));
 
                     // World B: exactly 1 Osty sacrifice played (ostyHp = 0)
                     int bestB = CalcBest(bNk, bEnergy, bStars, arrows, bLim, null, null, 0, freePbBonus: 0, dupStacks: dupStacks, shivMode: false,
@@ -3107,7 +3114,7 @@ public sealed partial class ObsEncoder
                             + (cloakClasp ? Math.Max(0, bHandCount - (bFreeCount + cardsB + exhB)) * _cCloakClaspBlock : 0)
                             + (rippleBasin && attacksPlayedTurn == 0 && !(bFreeUsedAttack || atkB) ? _cRippleBasinBlock : 0);
                         int endB = playerSide ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(rawEndB, shadowmeldAmt) : rawEndB) + csFrostEff : 0;
-                        lossB = CalcSimLoss(nHits, bBlock + endB + brB, hp, wuppyHp, 0, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom);
+                        lossB = CalcSimLoss(nHits, bBlock + endB + brB, hp, wuppyHp, 0, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom, playerGambit: effPlayerGambit);
                     }
                     outBlockReachable = Math.Max(brA, brB);
                     outLossMin = Math.Min(lossA, lossB);
@@ -3136,7 +3143,7 @@ public sealed partial class ObsEncoder
                         in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
                         bNonAtkOther, hasAnyOstySacBlockCand ? 3 : 0, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
                         out outBlockReachable, out outLossMin,
-                        initPlays: initPlays, initTaintedPlays: initTaintedPlays, initSkillPlays: initSkillPlays);
+                        initPlays: initPlays, initTaintedPlays: initTaintedPlays, initSkillPlays: initSkillPlays, playerGambit: effPlayerGambit);
                 }
                 else
                 {
@@ -3156,7 +3163,7 @@ public sealed partial class ObsEncoder
                         in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
                         bNonAtkOther, 1, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
                         out int brA, out int lmA,
-                        initPlays: initPlays, initTaintedPlays: initTaintedPlays, initSkillPlays: initSkillPlays);
+                        initPlays: initPlays, initTaintedPlays: initTaintedPlays, initSkillPlays: initSkillPlays, playerGambit: effPlayerGambit);
                     CalcBestJointBlock(
                         player, bHandCount, bNk, nHits, nFoe,
                         bEnergy, bStars, arrows, in bLim,
@@ -3173,7 +3180,7 @@ public sealed partial class ObsEncoder
                         in replay, in onceBlk, shadowmeldAmt, csFrostEff, effFlameBarrier, effPlayerDoom,
                         bNonAtkOther, 2, hasAnyParticleWallCand, hasAnySecondWindCand, bloodWallActive,
                         out int brB, out int lmB,
-                        initPlays: initPlays, initTaintedPlays: initTaintedPlays, initSkillPlays: initSkillPlays);
+                        initPlays: initPlays, initTaintedPlays: initTaintedPlays, initSkillPlays: initSkillPlays, playerGambit: effPlayerGambit);
                     if (lmB < lmA || (lmB == lmA && brB > brA))
                     {
                         outLossMin = lmB;
@@ -3387,7 +3394,7 @@ public sealed partial class ObsEncoder
                         ? (Options.CalcBlockAndLethalGuards && shadowmeldAmt > 0 ? ApplyShadowmeld(feRawEnd, shadowmeldAmt) : feRawEnd) + csFrostEff
                         : 0;
                     int feANow = feBlock + feEndBlock;
-                    int feLossNow = CalcSimLoss(nHits, feANow, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom);
+                    int feLossNow = CalcSimLoss(nHits, feANow, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, flameBarrier: effFlameBarrier, playerDoom: effPlayerDoom, playerGambit: effPlayerGambit);
                     BuildBlockCands(in remLim, feNonAtkOther, excludeCi: feCi, out int feFreeSum, out int feFreeCount, out int feFreeStretch, out bool feFreeAtk, out int feNk);
                     bool feWither = Options.CalcWitheringPresence && playerSide && nWitherPw > 0;
                     bool feTainted = Options.CalcTainted && playerSide && totalVitalSpark > 0 && survivingAttackHits > 0 && cc.IsTainted;
@@ -4247,7 +4254,7 @@ public sealed partial class ObsEncoder
         {
             num = _hooks.ModifyDamage(_run, _cs, target, player.Creature, baseDmg, ValueProp.Move, shivCard, null, ModifyDamageHookType.All, CardPreviewMode.Normal);
         }
-        List<DamageResult> results = CreatureCmd.GetDamageResultsPreview(_run, _cs, target, num, ValueProp.Move, player.Creature, shivCard);
+        List<DamageResult> results = CreatureCmd.GetDamageResultsPreview(_run, _cs, target, num, ValueProp.Move, player.Creature, shivCard, DamagePreviewTiming.Immediate);
         int sum = 0;
         for (int i = 0; i < results.Count; i++)
         {
@@ -4308,7 +4315,7 @@ public sealed partial class ObsEncoder
     private int CalcCardDmgWithSkip(Player player, Creature enemy, CardModel card, decimal rawBase, ValueProp props, Creature? dealer, int skipMask)
     {
         decimal num = _hooks.ModifyDamageSkipping(_run, _cs, enemy, dealer, rawBase, props, card, skipMask);
-        List<DamageResult> results = CreatureCmd.GetDamageResultsPreview(_run, _cs, enemy, num, props, player.Creature, card);
+        List<DamageResult> results = CreatureCmd.GetDamageResultsPreview(_run, _cs, enemy, num, props, player.Creature, card, DamagePreviewTiming.Immediate);
         int sum = 0;
         for (int i = 0; i < results.Count; i++)
         {
@@ -6200,7 +6207,8 @@ public sealed partial class ObsEncoder
         out int lossMin,
         int initPlays = 0,
         int initTaintedPlays = 0,
-        int initSkillPlays = 0)
+        int initSkillPlays = 0,
+        bool playerGambit = false)
     {
         bool useOnceBlk = onceBlk.Active;
         bool useCalc3Replay = replay.HasCalc3 || (replay.HasAny && (useOnceBlk || hasParticleWall || bloodWallActive || enrageActive));
@@ -6487,7 +6495,7 @@ public sealed partial class ObsEncoder
                 extraEnrageDmg = _enrageExtraDmgBuf[si];
             }
             int loss = CalcSimLoss(nHits, availBlk, hp, wuppyHp, ostyHp, intangible, tungstenRod, beatingRemCap, buffers, thorns, reflect, nFoe, fHp, fBlk, fCanDie, fExp, wBuf[..nWitherHits], hitOverride,
-                flameBarrier: flameBarrier, playerDoom: playerDoom, selfUnblockableCount: bwPlays, selfUnblockableDmg: bwDmg);
+                flameBarrier: flameBarrier, playerDoom: playerDoom, selfUnblockableCount: bwPlays, selfUnblockableDmg: bwDmg, playerGambit: playerGambit);
             int extraWitherDmg = withersInHand * witherHitDmg;
             int netBlock = Math.Max(0, rawBlkGain - extraTaintedDmg - extraEnrageDmg - extraWitherDmg);
             if (loss < bestLoss || (loss == bestLoss && netBlock > bestNetBlock))

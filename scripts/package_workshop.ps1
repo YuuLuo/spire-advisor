@@ -22,7 +22,7 @@ param(
     [switch]$NoBuild,
     [ValidateSet("zh", "en", "both")][string]$DescriptionLang = "zh",
     [ValidateSet("unchanged", "private", "friends_only", "public", "unlisted")][string]$Visibility = "unchanged",
-    [string]$ChangeNote = "v1.8.0: Add Calc6r6 (reset_flags=268434203, 34 tables) encoder & pure-Python inference modules with 100% Calc6r4 (134216475) dynamic backward compatibility; fix Dread-mode auto-restart switching back to Standard A10 and add F11 Restart Mode setting (Follow Last / Standard / Dread) with rotating Dread support; fix Standard A10 vs Dread mode-aware auto model selection; cross-PyTorch & fair-localization-eng.json parity verified; preserves all v1.7.5 parity, live-sync, and UXGuard fixes."
+    [string]$ChangeNote = "v1.9.0: Adapt to Slay the Spire 2 v0.115.0 (full weight compatibility); fix Windows save-file handle inheritance lock (Win32 handle allowlist), shop NMerchantCard.DoRelicFlash NRE crash, port-47800 foreign-service collision (hello probe + auto free-port fallback), start_server.ps1/.sh Store/pymanager discovery & torch DLL error circuit-breaker, TheGambitPower lethal cliff, UXGuard (Dolly's Mirror Curse ban, Fiddle+Gambling Chip, Lava Lamp/Wing Charm, Ectoplasm, v0.114/v0.115 counter relics), and Apple Silicon MPS int32 scatter_reduce; add F11 Custom Speed Presets, single-language UI selector, live HUD Scale/Top-N/Top-P controls, clickable HUD Details/Fold mini-pill, and full Mod + model step version display."
 )
 
 $ErrorActionPreference = 'Stop'

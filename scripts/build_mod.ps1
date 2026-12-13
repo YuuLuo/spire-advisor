@@ -26,7 +26,7 @@ $proj = Join-Path $repoDir 'mod\SpireAdvisor.csproj'
 $dist = Join-Path $repoDir 'dist\SpireAdvisor'
 $vocabDir = Join-Path $repoDir 'vocab'
 $manifest = Join-Path $repoDir 'mod\SpireAdvisor.json'
-$GameVersion = 'v0.114.0'
+$GameVersion = 'v0.115.0'
 
 function Find-SteamGame {
     $candidates = @()
@@ -69,7 +69,7 @@ if (-not $NoBuild -and -not $Uninstall) {
     Copy-Item -LiteralPath (Join-Path $repoDir 'mod\bin\Release\net9.0\SpireAdvisor.dll') -Destination $dist
     Copy-Item -LiteralPath $manifest -Destination $dist
 
-    # Bundle full v0.114.0 + v0.113.1 vocab/catalog/removal/localization tables
+    # Bundle full v0.115.0/v0.114.0 + v0.113.1 vocab/catalog/removal/localization tables
     foreach ($vf in @('vocab.json', 'catalog.json', 'removal-ratings.json', 'fair-localization-eng.json')) {
         Copy-Item -LiteralPath (Join-Path $vocabDir $vf) -Destination (Join-Path $dist "vocab\$vf")
     }

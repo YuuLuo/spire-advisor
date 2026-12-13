@@ -8,5 +8,5 @@
   ],
   "dependencies": [],
   "contentDescriptors": [],
-  "changeNote": "v1.8.0: Add Calc6r6 (reset_flags=268434203, 34 tables) encoder & pure-Python inference modules with 100% Calc6r4 (134216475) dynamic backward compatibility; fix Dread-mode auto-restart switching back to Standard A10 and add F11 Restart Mode setting (Follow Last / Standard / Dread) with rotating Dread support; fix Standard A10 vs Dread mode-aware auto model selection; cross-PyTorch & fair-localization-eng.json parity verified; includes all v1.7.4 top-bar win-rate & v1.7.5 parity/live-sync/UXGuard fixes."
+  "changeNote": "v1.9.0: Adapt to Slay the Spire 2 v0.115.0; fix Windows save-file handle lock, shop DoRelicFlash NRE crash, port-47800 collision fallback, installer torch DLL retry loop & Store Python discovery, TheGambitPower lethal cliff, UXGuard edge cases, and Apple MPS scatter_reduce; add F11 Custom Speed Presets, single-language UI selector, live HUD Scale/Top-N/Top-P, handheld clickable Details/Fold mini-pill, and full Mod & model step version display."
 }

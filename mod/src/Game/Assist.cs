@@ -870,6 +870,9 @@ public static class Assist
                 await Frames(15);
             }
         }
+        // Issue #13: wait for any in-flight NMerchantCard.DoRelicFlash() (0.4s timer from Egg/FresnelLens)
+        // before PurchaseLocalEntry clears _cardEntry.CreationResult to null.
+        await AsyncActivityTracker.WaitPendingShopRelicFlashesAsync(700);
         MerchantEntry entry = a.Source.ShopEntry;
         // NMerchantSlot.OnSelected: the purchase entry point of the open inventory
         // NMerchantSlot.OnSelected starts the purchase and returns; a card removal then waits for its selection screen.

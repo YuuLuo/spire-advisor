@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start the SpireAdvisor (v1.8.0 / STS2 v0.114.0) local TCP inference server on macOS (Apple Silicon / Intel) or Linux.
+# Start the SpireAdvisor (v1.9.0 / STS2 v0.115.0) local TCP inference server on macOS (Apple Silicon / Intel) or Linux.
 # Creates ~/.spireadvisor/venv (Python 3.10-3.13, or auto-downloads portable Python 3.11)
 # and installs torch + numpy on first run.
 set -eu
@@ -172,8 +172,24 @@ venv_healthy() {
     [ -x "$VENV_DIR/bin/python" ] && "$VENV_DIR/bin/python" -c 'import sys, ssl, pip; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
 }
 
+FATAL_ENV_ERR=0
+
 venv_has_deps() {
     [ -x "$VENV_DIR/bin/python" ] && "$VENV_DIR/bin/python" -c 'import sys, torch, numpy; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
+}
+
+check_venv_deps_verbose() {
+    [ -x "$VENV_DIR/bin/python" ] || return 1
+    ERR_OUT=$("$VENV_DIR/bin/python" -c 'import sys, torch, numpy; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>&1) && return 0
+    echo "[诊断] import torch/numpy failed: $ERR_OUT" >&2
+    case "$ERR_OUT" in
+        *libgomp*|*GLIBCXX*|*GLIBC_*|*"cannot open shared object file"*|*"Library not loaded"*|*"Illegal instruction"*)
+            FATAL_ENV_ERR=1
+            echo "[SA_STAGE] INSTALL_FAILED"
+            echo "[SA_PROGRESS] PyTorch system library load failed; check server_bootstrap.log"
+            ;;
+    esac
+    return 1
 }
 
 find_python3() {
@@ -533,14 +549,18 @@ install_reqs() {
     rm -rf -- "$WHEEL_DIR"
     mkdir -p "$WHEEL_DIR"
 
-    if run_pip_install_with_mirrors "" "$WHEEL_DIR" && venv_has_deps; then
+    if run_pip_install_with_mirrors "" "$WHEEL_DIR" && check_venv_deps_verbose; then
         rm -rf -- "$WHEEL_DIR"
         date -u '+%Y-%m-%dT%H:%M:%SZ' > "$VENV_DIR/.deps_ready" 2>/dev/null || true
         return 0
     fi
+    if [ "$FATAL_ENV_ERR" = "1" ]; then
+        rm -rf -- "$WHEEL_DIR"
+        return 1
+    fi
 
-    echo "Dependency verification failed; retrying with --force-reinstall --no-cache-dir..." >&2
-    if run_pip_install_with_mirrors "--force-reinstall --no-cache-dir" "$WHEEL_DIR" && venv_has_deps; then
+    echo "Dependency verification failed; retrying once with --force-reinstall --no-cache-dir..." >&2
+    if run_pip_install_with_mirrors "--force-reinstall --no-cache-dir" "$WHEEL_DIR" && check_venv_deps_verbose; then
         rm -rf -- "$WHEEL_DIR"
         date -u '+%Y-%m-%dT%H:%M:%SZ' > "$VENV_DIR/.deps_ready" 2>/dev/null || true
         return 0
