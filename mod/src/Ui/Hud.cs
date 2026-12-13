@@ -56,7 +56,9 @@ public sealed class Hud : IDisposable
     private readonly CanvasLayer _layer;
     private readonly PanelContainer _panel;
     private readonly VBoxContainer _expandedRoot;
+    private readonly VBoxContainer _miniRoot;
     private readonly HBoxContainer _miniBar;
+    private readonly Label _miniRecommendation, _miniStatus, _miniWarning, _miniAuto;
     private readonly Label _miniWin;
     private readonly Button _miniExpandBtn;
     private readonly Button _miniSettingsBtn;
@@ -94,6 +96,7 @@ public sealed class Hud : IDisposable
     private Vector2 _dragOffset;
     private int _visibleRowCount;
     private double? _lastPwin;
+    private string _minimalKey = "F5";
     private string _detailKey = "F7";
     private string _toggleKey = "F8";
     private string _settingsKey = "F11";
@@ -159,11 +162,14 @@ public sealed class Hud : IDisposable
         _headerBtnActive = MakeBtnBox(new Color(accent, 0.28f), new Color(accent, 0.92f));
 
         // ---- Mini-Pill Bar (shown when Collapsed == true; still draggable, clickable to expand) ----
-        _miniBar = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = Collapsed };
+        _miniRoot = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = Collapsed };
+        _miniRoot.AddThemeConstantOverride("separation", (int)(3 * _scale));
+        outer.AddChild(_miniRoot);
+        _miniBar = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         _miniBar.AddThemeConstantOverride("separation", (int)(8 * _scale));
-        outer.AddChild(_miniBar);
+        _miniRoot.AddChild(_miniBar);
 
-        MakeLabel(_miniBar, $"◆ v{Entry.Version}", 14, accent, bold: true);
+        MakeLabel(_miniBar, "◆ AI", 14, accent, bold: true);
         if (Entry.IsBetaVersion)
         {
             _miniBar.AddChild(CreateBetaBadge(_scale));
@@ -173,6 +179,10 @@ public sealed class Hud : IDisposable
         _miniExpandBtn.Pressed += () => SetCollapsed(false, notify: true);
         _miniSettingsBtn = MakeHeaderButton(_miniBar, "⚙");
         _miniSettingsBtn.Pressed += () => OpenSettings?.Invoke();
+        _miniAuto = MakeCompactLabel(13, Good);
+        _miniRecommendation = MakeCompactLabel(14, Cream);
+        _miniStatus = MakeCompactLabel(12, Mid);
+        _miniWarning = MakeCompactLabel(12, Bad);
 
         // ---- Full Expanded HUD ----
         _expandedRoot = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = !Collapsed };
@@ -351,8 +361,9 @@ public sealed class Hud : IDisposable
         }
     }
 
-    public void SetKeysHint(string detail, string toggle, string settings = "F11")
+    public void SetKeysHint(string detail, string toggle, string settings = "F11", string minimal = "F5")
     {
+        _minimalKey = minimal;
         _detailKey = detail;
         _toggleKey = toggle;
         _settingsKey = settings;
@@ -364,12 +375,13 @@ public sealed class Hud : IDisposable
         bool zh = SpireAdvisor.Decisions.Labels.Chinese;
         _detailBtn.Text = zh ? "详情" : "Details";
         _detailBtn.TooltipText = zh ? $"切换详细数据 ({_detailKey})" : $"Toggle detailed metrics ({_detailKey})";
-        _collapseBtn.Text = zh ? "收起" : "Fold";
-        _collapseBtn.TooltipText = zh ? $"折叠为迷你悬浮条（按 {_toggleKey} 可完全隐藏）" : $"Collapse to mini pill (press {_toggleKey} to fully hide)";
+        _collapseBtn.Text = zh ? "极简" : "Minimal";
+        string hint = string.IsNullOrEmpty(_minimalKey) ? "" : $" ({_minimalKey})";
+        _collapseBtn.TooltipText = (zh ? "切换极简模式" : "Toggle minimal mode") + hint;
         _settingsBtn.Text = "⚙";
         _settingsBtn.TooltipText = zh ? $"打开 SpireAdvisor 设置 ({_settingsKey})" : $"Open SpireAdvisor settings ({_settingsKey})";
         _miniExpandBtn.Text = zh ? "展开" : "Show";
-        _miniExpandBtn.TooltipText = zh ? "展开 SpireAdvisor 面板" : "Expand SpireAdvisor overlay";
+        _miniExpandBtn.TooltipText = (zh ? "展开 SpireAdvisor 面板" : "Expand SpireAdvisor overlay") + hint;
         _miniSettingsBtn.TooltipText = _settingsBtn.TooltipText;
         UpdateDetailButtonVisual();
         UpdateMiniWinLabel();
@@ -447,7 +459,7 @@ public sealed class Hud : IDisposable
         }
         Collapsed = collapsed;
         _expandedRoot.Visible = !collapsed;
-        _miniBar.Visible = collapsed;
+        _miniRoot.Visible = collapsed;
         ApplyPanelMinWidth(GetViewportSize(_panel));
         ResetSize();
         if (notify)
@@ -470,7 +482,7 @@ public sealed class Hud : IDisposable
     {
         if (Collapsed)
         {
-            _panel.CustomMinimumSize = Vector2.Zero;
+            _panel.CustomMinimumSize = new Vector2(Math.Min(260f * _scale, Math.Max(0f, vp.X - 24f)), 0);
             return;
         }
         float maxW = Math.Max(340f, vp.X - 24f);
@@ -510,6 +522,32 @@ public sealed class Hud : IDisposable
     {
         Detailed = !Detailed;
         UpdateDetailButtonVisual();
+    }
+
+    private Label MakeCompactLabel(int size, Color color)
+    {
+        Label label = MakeLabel(_miniRoot, "", size, color);
+        label.ClipText = true;
+        label.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+        label.Visible = false;
+        return label;
+    }
+
+    private void SetCompactText(Label label, string text)
+    {
+        label.Text = text;
+        label.TooltipText = text;
+        label.Visible = !string.IsNullOrEmpty(text);
+    }
+
+    public void SetMiniAutoState(bool enabled, bool paused)
+    {
+        bool zh = SpireAdvisor.Decisions.Labels.Chinese;
+        string text = !enabled ? "" : paused ? (zh ? "自动爬塔 · 已暂停" : "Auto-play paused") : (zh ? "自动爬塔 · 运行中" : "Auto-play running");
+        if (_miniAuto.Text == text) return;
+        SetCompactText(_miniAuto, text);
+        _miniAuto.AddThemeColorOverride("font_color", paused ? Mid : Good);
+        if (Collapsed) ResetSize();
     }
 
     private HBoxContainer Row(Control parent, int sep)
@@ -622,6 +660,8 @@ public sealed class Hud : IDisposable
         {
             _warningPanel.Visible = vis;
             _warning.Text = t;
+            SetCompactText(_miniWarning, t);
+            _miniWarning.AddThemeColorOverride("font_color", severe ? Bad : Mid);
             _warningSevere = severe;
             Color accent = severe ? Bad : Mid;
             _warningStyle.BgColor = severe
@@ -641,6 +681,8 @@ public sealed class Hud : IDisposable
         {
             _status.Visible = vis;
             _status.Text = t;
+            SetCompactText(_miniStatus, t);
+            if (vis) SetCompactText(_miniRecommendation, "");
             ResetSize();
         }
     }
@@ -713,6 +755,19 @@ public sealed class Hud : IDisposable
     /// <summary>The ranked rows, then the extra rows (end turn / potions outside the top N) under a small header.</summary>
     public void SetRows(IReadOnlyList<HudRow> rows, IReadOnlyList<HudRow> extra, string extraTitle, string footer)
     {
+        bool zh = SpireAdvisor.Decisions.Labels.Chinese;
+        string recommendation = "";
+        foreach (HudRow row in rows)
+        {
+            if (row.Best && !row.Pending && !row.Banned)
+            {
+                recommendation = (zh ? "推荐： " : "Best: ") + row.Text + $" · {row.Prob * 100:0.#}%";
+                break;
+            }
+        }
+        if (recommendation.Length == 0 && rows.Count > 0 && rows[0].Pending)
+            recommendation = zh ? "推理中…" : "Thinking…";
+        SetCompactText(_miniRecommendation, _status.Visible ? "" : recommendation);
         int n = 0;
         for (int i = 0; i < rows.Count && n < MaxRows; i++, n++)
         {
@@ -761,6 +816,7 @@ public sealed class Hud : IDisposable
             _rowNodes[i].Root.Visible = false;
         }
         _visibleRowCount = 0;
+        SetCompactText(_miniRecommendation, "");
         _extraHeader.Visible = false;
         _footer.Visible = false;
         ResetSize();

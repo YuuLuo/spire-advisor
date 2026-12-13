@@ -1,0 +1,13 @@
+.git
+.gitignore
+cloud-data
+.env*
+models
+**/*.pt
+**/__pycache__
+mod
+.venv
+.coding-tools
+**/node_modules
+**/dist
+.pytest_cache

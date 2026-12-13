@@ -136,6 +136,7 @@ public sealed class ManagedServer : IDisposable
     public string ModelsDir { get; }
     public string BootstrapLogPath { get; }
     public string ServerLogPath { get; }
+    private bool CanManage => !_cfg.IsCloud && _cfg.AutoManageServer;
     public bool IsOwnedRunning
     {
         get
@@ -183,7 +184,7 @@ public sealed class ManagedServer : IDisposable
             _started = true;
             _stopRequested = false;
         }
-        EnsureModelsDirWithReadme();
+        if (!_cfg.IsCloud) EnsureModelsDirWithReadme();
         _thread = new Thread(MonitorLoop) { IsBackground = true, Name = "SpireAdvisor.srv" };
         _thread.Start();
     }
@@ -202,7 +203,7 @@ public sealed class ManagedServer : IDisposable
 
     public void ApplyAutoManageSetting(bool enabled)
     {
-        if (!enabled)
+        if (!enabled || _cfg.IsCloud)
         {
             lock (_lock)
             {
@@ -662,7 +663,7 @@ public sealed class ManagedServer : IDisposable
 
     private void WaitUntilRestartOrStop()
     {
-        while (!_stopRequested && !_restartRequested && _cfg.AutoManageServer)
+        while (!_stopRequested && !_restartRequested && CanManage)
         {
             _wake.WaitOne(1000);
         }
@@ -679,7 +680,7 @@ public sealed class ManagedServer : IDisposable
                     _restartRequested = false;
                 }
 
-                if (!_cfg.AutoManageServer)
+                if (!CanManage)
                 {
                     lock (_lock)
                     {
@@ -691,6 +692,7 @@ public sealed class ManagedServer : IDisposable
                     continue;
                 }
 
+                EnsureModelsDirWithReadme();
                 if (!IsLoopbackHost(_cfg.ServerHost))
                 {
                     _state = ManagedServerState.ExternalRemote;
@@ -757,7 +759,7 @@ public sealed class ManagedServer : IDisposable
                     break;
                 }
 
-                if (!_cfg.AutoManageServer)
+                if (!CanManage)
                 {
                     lock (_lock)
                     {
@@ -959,7 +961,7 @@ public sealed class ManagedServer : IDisposable
 
         lock (_lock)
         {
-            if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
+            if (_stopRequested || _restartRequested || !CanManage)
             {
                 return;
             }
@@ -992,7 +994,7 @@ public sealed class ManagedServer : IDisposable
             lock (_lock)
             {
                 try { _bootLog?.WriteLine((isErr ? "[ERR] " : "[OUT] ") + line); } catch { }
-                if (_stopRequested || !_cfg.AutoManageServer)
+                if (_stopRequested || !CanManage)
                 {
                     return;
                 }
@@ -1093,7 +1095,7 @@ public sealed class ManagedServer : IDisposable
         bool started = false;
         try
         {
-            if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
+            if (_stopRequested || _restartRequested || !CanManage)
             {
                 return;
             }
@@ -1118,7 +1120,7 @@ public sealed class ManagedServer : IDisposable
                     bool cancelledEarly;
                     lock (_lock)
                     {
-                        cancelledEarly = _stopRequested || _restartRequested || !_cfg.AutoManageServer;
+                        cancelledEarly = _stopRequested || _restartRequested || !CanManage;
                         if (!cancelledEarly)
                         {
                             _winProc = winProc;
@@ -1158,7 +1160,7 @@ public sealed class ManagedServer : IDisposable
                         finally { errEof.TrySetResult(true); }
                     });
 
-                    while (!_stopRequested && !_restartRequested && _cfg.AutoManageServer && !wp.HasExited)
+                    while (!_stopRequested && !_restartRequested && CanManage && !wp.HasExited)
                     {
                         if (wp.WaitForExit(400))
                         {
@@ -1166,11 +1168,11 @@ public sealed class ManagedServer : IDisposable
                         }
                     }
 
-                    if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
+                    if (_stopRequested || _restartRequested || !CanManage)
                     {
                         wp.KillTree();
                         try { wp.WaitForExit(2000); } catch { }
-                        if (!_cfg.AutoManageServer && !_stopRequested)
+                        if (!CanManage && !_stopRequested)
                         {
                             lock (_lock)
                             {
@@ -1221,7 +1223,7 @@ public sealed class ManagedServer : IDisposable
                 bool cancelledEarly;
                 lock (_lock)
                 {
-                    cancelledEarly = _stopRequested || _restartRequested || !_cfg.AutoManageServer;
+                    cancelledEarly = _stopRequested || _restartRequested || !CanManage;
                     if (!cancelledEarly)
                     {
                         _proc = proc;
@@ -1236,7 +1238,7 @@ public sealed class ManagedServer : IDisposable
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
 
-                while (!_stopRequested && !_restartRequested && _cfg.AutoManageServer && !proc.HasExited)
+                while (!_stopRequested && !_restartRequested && CanManage && !proc.HasExited)
                 {
                     if (proc.WaitForExit(400))
                     {
@@ -1244,11 +1246,11 @@ public sealed class ManagedServer : IDisposable
                     }
                 }
 
-                if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
+                if (_stopRequested || _restartRequested || !CanManage)
                 {
                     TryKillProcessTree(proc);
                     try { proc.WaitForExit(2000); } catch { }
-                    if (!_cfg.AutoManageServer && !_stopRequested)
+                    if (!CanManage && !_stopRequested)
                     {
                         lock (_lock)
                         {
@@ -1276,9 +1278,9 @@ public sealed class ManagedServer : IDisposable
             string err;
             lock (_lock)
             {
-                if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
+                if (_stopRequested || _restartRequested || !CanManage)
                 {
-                    if (!_cfg.AutoManageServer && !_stopRequested)
+                    if (!CanManage && !_stopRequested)
                     {
                         _state = ManagedServerState.Disabled;
                         _detail = "";
@@ -1295,9 +1297,9 @@ public sealed class ManagedServer : IDisposable
 
             lock (_lock)
             {
-                if (_stopRequested || _restartRequested || !_cfg.AutoManageServer)
+                if (_stopRequested || _restartRequested || !CanManage)
                 {
-                    if (!_cfg.AutoManageServer && !_stopRequested)
+                    if (!CanManage && !_stopRequested)
                     {
                         _state = ManagedServerState.Disabled;
                         _detail = "";

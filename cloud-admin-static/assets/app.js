@@ -1,0 +1,41 @@
+'use strict';
+let token='', tab='概览', busy=false, generation=0, timer=null, currentView=0;
+const $=id=>document.getElementById(id);
+const tabs=['概览','模型','用户','会话','日志','设置'];
+const role={IRONCLAD:'铁甲战士',SILENT:'静默猎手',DEFECT:'故障机器人',REGENT:'储君',NECROBINDER:'亡灵契约师',FOOL:'愚者'};
+function node(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=String(text);if(cls)e.className=cls;return e;}
+function button(text,fn,cls){const b=node('button',text,cls);b.type='button';b.addEventListener('click',fn);return b;}
+function input(type,placeholder,value){const e=node('input');e.type=type;e.placeholder=placeholder||'';if(value!=null)e.value=String(value);return e;}
+function section(title){const a=node('article');if(title)a.append(node('h2',title));return a;}
+function row(...elements){const r=node('div',null,'row');r.append(...elements);return r;}
+function message(text,ok=false){$('message').textContent=text;$('message').className=ok?'notice':'error';}
+function bytes(v){return v==null?'—':(v/1048576).toFixed(1)+' MiB';}
+function num(v){return v==null?'—':Number(v).toFixed(1);}
+function date(v){return v==null?'—':new Date(v*1000).toLocaleString();}
+function table(headers,rows){const wrap=node('div',null,'scroll'),t=node('table'),h=node('thead'),tr=node('tr');headers.forEach(x=>tr.append(node('th',x)));h.append(tr);t.append(h);const body=node('tbody');rows.forEach(cells=>{const r=node('tr');cells.forEach(cell=>{const d=node('td');d.append(cell instanceof Node?cell:node('span',cell??'—'));r.append(d);});body.append(r);});t.append(body);wrap.append(t);return wrap;}
+function details(entries){const d=node('dl');for(const [k,v] of entries)d.append(node('dt',k),node('dd',v??'—'));return d;}
+async function api(path,options={}){const auth=token;const headers=new Headers(options.headers);headers.set('Authorization','Bearer '+auth);if(typeof options.body==='string')headers.set('Content-Type','application/json');const res=await fetch(path,{...options,headers,cache:'no-store'});if(res.status===401){if(auth===token)logout();throw new Error('管理员认证失败');}if(!res.ok){const err=await res.json().catch(()=>({}));throw new Error(typeof err.detail==='string'?err.detail:'请求失败 '+res.status);}return res.json();}
+function logout(){token='';generation++;currentView++;busy=false;clearInterval(timer);$('console').hidden=true;$('sidebar').hidden=true;$('login').hidden=false;$('content').replaceChildren();$('password').value='';}
+async function action(fn){if(busy)return;busy=true;const g=generation;let reveal=null;try{reveal=await fn();if(g===generation){message('操作成功',true);}}catch(e){if(g===generation)message(e.message);}finally{if(g===generation){busy=false;await refresh();if(reveal&&reveal.token&&tab==='用户'){const a=node('div',null,'token');a.append(node('strong','仅本次展示，请安全保存 Token'),node('code',reveal.token),button('关闭',()=>a.remove()));$('content').prepend(a);}}}}
+function select(t){tab=t;currentView++;$('title').textContent=t;for(const b of $('nav').children)b.classList.toggle('active',b.textContent===t);message('');void refresh();}
+async function refresh(){if(!token||busy)return;const g=generation,v=++currentView,t=tab;busy=true;try{
+let data;
+if(t==='概览')data=await api('/api/dashboard');
+if(t==='模型')data=await Promise.all([api('/api/models'),api('/api/models/official')]);
+if(t==='用户')data=await api('/api/users');
+if(t==='会话')data=await api('/api/sessions');
+if(t==='日志')data=await api('/api/logs');
+if(t==='设置')data=await api('/api/settings');
+if(g!==generation||v!==currentView||t!==tab)return;
+const root=$('content');root.replaceChildren();
+if(t==='概览'){const metrics=node('div',null,'metrics');for(const [label,val] of [['在线用户',data.online_users],['推理请求',data.requests],['成功率',data.success_rate==null?'—':(data.success_rate*100).toFixed(1)+'%'],['P95 延迟',num(data.p95_ms)+' ms']]){const a=section();a.append(node('small',label),node('strong',val));metrics.append(a);}const p=node('div',null,'panels'),a=section('推理性能'),b=section('系统资源');a.append(details([['平均延迟',num(data.mean_ms)+' ms'],['连接数',data.online_connections],['模型缓存',(data.cache_loaded??'—')+' / '+data.cache_capacity]]));b.append(details([['CPU 1 分钟负载',num(data.cpu_load_1m)],['进程 RSS',bytes(data.rss_bytes)],['内存限制',bytes(data.memory_limit_bytes)],['磁盘剩余',bytes(data.disk_free_bytes)]]));p.append(a,b);root.append(metrics,p);}
+if(t==='模型'){const [models,official]=data,a=section('已登记模型');a.append(table(['文件','角色 / 模式','状态','租约','操作'],models.map(m=>{const del=button('删除',()=>{if(confirm('删除 '+m.name+'？'))void action(()=>api('/api/models/'+encodeURIComponent(m.name),{method:'DELETE'}));});del.disabled=m.leases>0;return[m.name,(role[m.character]||m.character)+' / '+(m.is_dread?'恐惧':'标准'),m.loaded?'已加载':'待加载',m.leases,del];})));const b=section('官方模型 · v2.1'),cards=node('div',null,'cards');for(const m of official){const c=node('div',null,'model-card'),exists=models.some(x=>x.name===m.name),btn=button(exists?'已登记':'下载并校验',()=>action(()=>api('/api/models/official/'+m.character,{method:'POST'})));btn.disabled=exists;c.append(node('strong',role[m.character]),node('small',m.name),node('small',bytes(m.bytes)),btn);cards.append(c);}b.append(cards);const u=section('上传可信权重'),file=input('file'),hash=input('text','SHA-256（64 位小写十六进制）'),select=node('select'),dread=input('checkbox');file.accept='.pt';for(const [id,label] of Object.entries(role)){const opt=node('option',label);opt.value=id;select.append(opt);}const label=node('label','恐惧模式 ');label.append(dread);u.append(row(file,select,label),row(hash,button('上传验证',()=>{const f=file.files[0];if(!f||!(/^[0-9a-f]{64}$/).test(hash.value)){message('请选择模型并填写可信 SHA-256');return;}void action(()=>api('/api/models/upload/'+encodeURIComponent(f.name)+'?'+new URLSearchParams({sha256:hash.value,character:select.value,is_dread:String(dread.checked)}),{method:'PUT',body:f,headers:{'Content-Type':'application/octet-stream'}}));},'primary')));root.append(a,b,u);}
+if(t==='用户'){const a=section('创建访问账户'),name=input('text','账号 ID');a.append(row(name,button('生成 Token',()=>action(()=>api('/api/users',{method:'POST',body:JSON.stringify({name:name.value})})),'primary')));const b=section('用户与额度');b.append(table(['用户','启用','并发','请求/秒','突发','操作'],data.map(u=>{const enabled=input('checkbox');enabled.checked=!!u.enabled;const c=input('number','',u.connections),r=input('number','',u.rate),burst=input('number','',u.burst);[c,r,burst].forEach(e=>e.className='num');return[u.name,enabled,c,r,burst,row(button('保存',()=>action(()=>api('/api/users/'+encodeURIComponent(u.name),{method:'PUT',body:JSON.stringify({enabled:enabled.checked,connections:+c.value,rate:+r.value,burst:+burst.value})}))),button('重置 Token',()=>{if(confirm('重新生成 Token 会使原 Token 失效，继续？'))void action(()=>api('/api/users/'+encodeURIComponent(u.name)+'/rotate',{method:'POST'}));}))];})));root.append(a,b);}
+if(t==='会话'){const a=section('在线连接 ('+data.length+')');a.append(table(['账户','角色','模型','连接时间','操作'],data.map(s=>[s.account,s.character,s.model,date(s.connected_at),button('断开',()=>{if(confirm('断开会话？'))void action(()=>api('/api/sessions/'+s.id,{method:'DELETE'}));})])));if(!data.length)a.append(node('p','当前没有在线会话','muted'));root.append(a);}
+if(t==='日志'){for(const [title,entries] of [['审计日志',data.audit],['运行事件',data.runtime]]){const a=section(title);a.append(table(['时间','操作','对象'],entries.map(e=>[date(e.at??e.time),e.action,e.target])));root.append(a);}}
+if(t==='设置'){const a=section('服务器设置');a.append(node('p','运行配置由运维环境文件管理，修改后重启生效。','muted'),details(Object.entries(data)));root.append(a);}
+}catch(e){if(g===generation)message(e.message);}finally{if(g===generation){busy=false;if(t!==tab)void refresh();}}}
+for(const t of tabs)$('nav').append(button(t,()=>select(t)));
+$('theme').onclick=()=>document.documentElement.classList.toggle('dark');
+$('logout').onclick=logout;$('refresh').onclick=refresh;
+$('login').addEventListener('submit',async e=>{e.preventDefault();token=$('password').value.trim();$('password').value='';try{await api('/api/dashboard');generation++;$('login').hidden=true;$('sidebar').hidden=false;$('console').hidden=false;$('login-error').textContent='';select('概览');clearInterval(timer);timer=setInterval(()=>{if(['概览','会话'].includes(tab))void refresh();},5000);}catch(err){$('login-error').textContent=err.message;}});

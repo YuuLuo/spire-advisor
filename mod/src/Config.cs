@@ -57,6 +57,10 @@ public sealed class Config
     [JsonPropertyName("server_host")] public string ServerHost { get; set; } = "127.0.0.1";
     [JsonPropertyName("server_port")] public int ServerPort { get; set; } = 47800;
     [JsonPropertyName("auto_manage_server")] public bool AutoManageServer { get; set; } = true;
+    [JsonPropertyName("connection_mode")] public string ConnectionMode { get; set; } = "local";
+    [JsonPropertyName("access_token")] public string AccessToken { get; set; } = "";
+    [JsonPropertyName("tls_public_key_sha256")] public string TlsPublicKeySha256 { get; set; } = "";
+    [JsonIgnore] public bool IsCloud => string.Equals(ConnectionMode, "cloud", StringComparison.OrdinalIgnoreCase);
     [JsonPropertyName("models_dir")] public string ModelsDir { get; set; } = "";
     [JsonPropertyName("selected_model")] public string SelectedModel { get; set; } = "auto";
     [JsonPropertyName("server_device")] public string ServerDevice { get; set; } = "auto";
@@ -68,6 +72,7 @@ public sealed class Config
     [JsonPropertyName("show_combat_extra_rows")] public bool ShowCombatExtraRows { get; set; } = true;
 
     // ---- Hotkeys (Godot Key enum names) ----
+    [JsonPropertyName("minimal_key")] public string MinimalKey { get; set; } = "F5";
     [JsonPropertyName("highlight_key")] public string HighlightKey { get; set; } = "F6";
     [JsonPropertyName("detail_key")] public string DetailKey { get; set; } = "F7";
     [JsonPropertyName("toggle_key")] public string ToggleKey { get; set; } = "F8";
