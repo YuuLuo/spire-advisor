@@ -436,12 +436,25 @@ foreach ($relTop in @(
 
 # 6. Create clean ZIP archive
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory(
-    $stageRoot,
-    $zipPath,
-    [System.IO.Compression.CompressionLevel]::Optimal,
-    $false
-)
+# Windows PowerShell 5.1 can emit backslashes with CreateFromDirectory.
+$zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
+try {
+    $prefix = (Get-Item -LiteralPath $stageRoot).FullName.Length + 1
+    Get-ChildItem -LiteralPath $stageRoot -Recurse -Force | ForEach-Object {
+        $name = $_.FullName.Substring($prefix).Replace('\', '/')
+        if ($_.PSIsContainer) {
+            if (-not [System.IO.Directory]::GetFileSystemEntries($_.FullName).Length) {
+                [void]$zip.CreateEntry("$name/")
+            }
+        } else {
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $_.FullName, $name, [System.IO.Compression.CompressionLevel]::Optimal
+            )
+        }
+    }
+} finally {
+    $zip.Dispose()
+}
 
 # Clean staging folder
 Remove-Item -LiteralPath $stageRoot -Recurse -Force
