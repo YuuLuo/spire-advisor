@@ -385,8 +385,20 @@ pip_install_with_index() {
 
     # shellcheck disable=SC2086
     "$VENV_DIR/bin/python" -X utf8 -u -m pip install --isolated --prefer-binary --no-warn-script-location --timeout 30 --retries 2 $EXTRA_PIP_ARGS \
-        -i "$M_IDX" -r "$REQ_TXT"
+        -i "$M_IDX" -r "$OTHER_REQ"
     return $?
+}
+
+install_from_pypi_mirrors() {
+    while IFS='|' read -r M_NAME M_IDX M_HOST M_LAT M_WURL M_WFILE M_WSHA; do
+        [ -n "${M_IDX:-}" ] && [ "$M_IDX" != "-" ] || continue
+        [ "$M_IDX" = "$WHEEL_SRC_IDX" ] && continue
+        echo "[SA_PROGRESS] 正在通过 ${M_NAME} 安装 PyTorch / NumPy…"
+        if pip_install_with_index "$EXTRA_PIP_ARGS" "$M_IDX" "$M_HOST" "$1" "$OTHER_REQ" && venv_has_deps; then
+            return 0
+        fi
+    done < "$PYPI_LIST"
+    return 1
 }
 
 run_pip_install_with_mirrors() {
@@ -397,14 +409,20 @@ run_pip_install_with_mirrors() {
     TORCH_LIST="$WHEEL_DIR/_torch_mirrors.txt"
     OTHER_REQ="$WHEEL_DIR/_req_other.txt"
 
-    # On Linux without NVIDIA GPU, use CPU-only PyTorch index (~180 MB vs ~2.5 GB CUDA wheel).
+    # Explicit CPU takes precedence over NVIDIA detection on Linux.
     LINUX_CPU=0
-    if [ "$(uname -s)" = "Linux" ] && ! command -v nvidia-smi >/dev/null 2>&1; then
-        LINUX_CPU=1
+    CPU_ONLY=0
+    if [ "$(uname -s)" = "Linux" ]; then
+        if [ "$DEVICE" = "cpu" ]; then
+            CPU_ONLY=1
+            LINUX_CPU=1
+        elif ! command -v nvidia-smi >/dev/null 2>&1; then
+            LINUX_CPU=1
+        fi
     fi
 
     TORCH_OK=0
-    if [ -z "$EXTRA_PIP_ARGS" ] && "$VENV_DIR/bin/python" -X utf8 -c 'import torch' >/dev/null 2>&1; then
+    if { [ -z "$EXTRA_PIP_ARGS" ] || [ "$CPU_ONLY" = "1" ]; } && "$VENV_DIR/bin/python" -X utf8 -c 'import torch' >/dev/null 2>&1; then
         TORCH_OK=1
     fi
 
@@ -428,23 +446,28 @@ run_pip_install_with_mirrors() {
     # Build non-torch requirements list so pip never raises Double-Requirement when installing local torch .whl.
     "$VENV_DIR/bin/python" -X utf8 -c '
 import re, sys
-src, dst = sys.argv[1], sys.argv[2]
+src, dst, torch_dst = sys.argv[1:]
 kept = []
+torch_reqs = []
 with open(src, "r", encoding="utf-8") as f:
     for line in f:
         s = line.strip()
         if not s or s.startswith("#"):
             continue
         if re.match(r"^torch($|[\s\[<>=!~;])", s, re.I):
+            torch_reqs.append(s)
             continue
         kept.append(s)
 with open(dst, "w", encoding="utf-8") as out:
     if kept:
         out.write("\n".join(kept) + "\n")
-' "$REQ_TXT" "$OTHER_REQ"
+with open(torch_dst, "w", encoding="utf-8") as out:
+    out.writelines(s + "\n" for s in torch_reqs)
+' "$REQ_TXT" "$OTHER_REQ" "$WHEEL_DIR/_req_torch.txt" || return 1
 
     DOWNLOADED_WHEEL=""
     WHEEL_SRC_IDX=""
+    CPU_WHEEL_IDX=""
 
     # Pass 1: Pre-download torch wheel with anti-crawl speed limit (200 KB/s for 15s) via fastest probed mirrors.
     if [ "$TORCH_OK" = "0" ] && command -v curl >/dev/null 2>&1; then
@@ -472,6 +495,8 @@ with open(dst, "w", encoding="utf-8") as out:
                     DOWNLOADED_WHEEL="$FINAL_WHL"
                     if [ "$LINUX_CPU" = "0" ]; then
                         WHEEL_SRC_IDX="$M_IDX"
+                    elif [ "$CPU_ONLY" = "1" ]; then
+                        CPU_WHEEL_IDX="$M_IDX"
                     fi
                     break
                 fi
@@ -484,7 +509,7 @@ with open(dst, "w", encoding="utf-8") as out:
     fi
 
     # Install local verified torch wheel + remaining deps (numpy, etc.) from fastest PyPI mirrors (zero double-download).
-    if [ -n "$DOWNLOADED_WHEEL" ] && [ -f "$DOWNLOADED_WHEEL" ]; then
+    if [ -n "$DOWNLOADED_WHEEL" ] || { [ "$CPU_ONLY" = "1" ] && [ "$TORCH_OK" = "1" ]; }; then
         if [ -n "$WHEEL_SRC_IDX" ]; then
             while IFS='|' read -r M_NAME M_IDX M_HOST M_LAT M_WURL M_WFILE M_WSHA; do
                 [ "$M_IDX" = "$WHEEL_SRC_IDX" ] || continue
@@ -495,14 +520,30 @@ with open(dst, "w", encoding="utf-8") as out:
                 break
             done < "$PYPI_LIST"
         fi
+        if install_from_pypi_mirrors "$DOWNLOADED_WHEEL"; then
+            return 0
+        fi
+    fi
+
+    # Keep torch off mixed indexes, even when a downloaded wheel fails to install.
+    if [ "$CPU_ONLY" = "1" ]; then
+        [ "$TORCH_OK" = "0" ] || return 1
         while IFS='|' read -r M_NAME M_IDX M_HOST M_LAT M_WURL M_WFILE M_WSHA; do
-            [ -n "${M_IDX:-}" ] && [ "$M_IDX" != "-" ] || continue
-            [ "$M_IDX" = "$WHEEL_SRC_IDX" ] && continue
-            echo "[SA_PROGRESS] 正在通过 ${M_NAME} 安装 PyTorch / NumPy…"
-            if pip_install_with_index "$EXTRA_PIP_ARGS" "$M_IDX" "$M_HOST" "$DOWNLOADED_WHEEL" "$OTHER_REQ" && venv_has_deps; then
-                return 0
+            [ -n "$M_IDX" ] && [ "$M_IDX" != "-" ] || continue
+            [ "$M_IDX" != "$CPU_WHEEL_IDX" ] || continue
+            CPU_DIR=$(mktemp -d "$WHEEL_DIR/cpu.XXXXXXXX") || return 1
+            if "$VENV_DIR/bin/python" -X utf8 -u -m pip download --isolated --only-binary=:all: \
+                --no-deps --timeout 30 --retries 2 --index-url "$M_IDX" --dest "$CPU_DIR" \
+                -r "$WHEEL_DIR/_req_torch.txt"; then
+                set -- "$CPU_DIR"/torch-*.whl
+                [ "$#" -eq 1 ] && [ -f "$1" ] || continue
+                if install_from_pypi_mirrors "$1"; then
+                    return 0
+                fi
+                rm -f -- "$1"
             fi
-        done < "$PYPI_LIST"
+        done < "$TORCH_LIST"
+        return 1
     fi
 
     # Pass 2: Direct pip fallback (covers already-installed torch, very slow networks < 200 KB/s, or missing curl).
@@ -532,7 +573,7 @@ with open(dst, "w", encoding="utf-8") as out:
     while IFS='|' read -r M_NAME M_IDX M_HOST M_LAT M_WURL M_WFILE M_WSHA; do
         [ -n "${M_IDX:-}" ] && [ "$M_IDX" != "-" ] || continue
         echo "[SA_PROGRESS] 正在通过 ${M_NAME} 安装 PyTorch / NumPy…"
-        if pip_install_with_index "$EXTRA_PIP_ARGS" "$M_IDX" "$M_HOST" "" "$OTHER_REQ" && venv_has_deps; then
+        if pip_install_with_index "$EXTRA_PIP_ARGS" "$M_IDX" "$M_HOST" "" "$REQ_TXT" && venv_has_deps; then
             return 0
         fi
     done < "$PYPI_LIST"
