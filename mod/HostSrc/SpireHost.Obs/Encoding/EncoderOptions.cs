@@ -189,6 +189,8 @@ public sealed class EncoderStats
     public long ForecastUnknownHidden;
     public long ForecastUnknownTooMany;
     public long ForecastUnknownNoFollowUp;
+    /// <summary>Slots degraded to UNKNOWN because the enemy's state machine contains an unsupported (e.g. modded) MonsterState type.</summary>
+    public long ForecastUnknownUnsupportedState;
 
     /// <summary>Calc tables (notes/calc/contract.md): frames with a TURN row, FOE rows, ROUTE rows, knapsack maxima, CAPPED maxima.</summary>
     public long CalcTurnRows;

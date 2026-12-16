@@ -46,10 +46,35 @@ public sealed partial class ObsEncoder
     private readonly List<ForecastCand> _forecastStep = new List<ForecastCand>();
     private readonly List<MonsterState> _forecastLog = new List<MonsterState>();
 
+    /// <summary>Raised when a monster state machine contains a MonsterState subclass outside the vanilla move / conditional / random states (e.g. a modded state).</summary>
+    private sealed class UnsupportedForecastStateException : Exception
+    {
+        public UnsupportedForecastStateException(string message) : base(message)
+        {
+        }
+    }
+
     /// <summary>The FORECAST block of an enemy whose intents are encoded (called right after EncodeIntents): AHEAD 1 and 2.</summary>
     private void EncodeForecast(Creature enemy, int ownerRow)
     {
         Stats.ForecastBlocks++;
+        try
+        {
+            EncodeForecastCore(enemy, ownerRow);
+        }
+        catch (UnsupportedForecastStateException)
+        {
+            // A modded monster can use a custom MonsterState subclass that this encoder cannot walk
+            // (for example STS2_Things's NoRepeatBagBranchState). Degrade this enemy's two ahead rows to
+            // UNKNOWN instead of aborting the whole decision frame.
+            Stats.ForecastUnknownUnsupportedState += 2;
+            ForecastUnknownRow(ownerRow, 1, -1);
+            ForecastUnknownRow(ownerRow, 2, -1);
+        }
+    }
+
+    private void EncodeForecastCore(Creature enemy, int ownerRow)
+    {
         MonsterModel monster = enemy.Monster!;
         MonsterMoveStateMachine? m = monster.MoveStateMachine;
         if (m == null)
@@ -268,7 +293,7 @@ public sealed partial class ObsEncoder
                 return;
             }
             default:
-                throw new InvalidOperationException("forecast: state " + x.Id + " of type " + x.GetType().Name + " is no move / conditional / random state");
+                throw new UnsupportedForecastStateException("forecast: state " + x.Id + " of type " + x.GetType().Name + " is no move / conditional / random state");
         }
     }
 
