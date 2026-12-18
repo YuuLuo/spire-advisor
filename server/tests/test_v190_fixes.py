@@ -261,18 +261,18 @@ class V190UXGuardTests(unittest.TestCase):
         tingsha_id = self._relic_id("TINGSHA")
         bandages_id = self._relic_id("TOUGH_BANDAGES")
 
-        def _make_frame(relic_ids: list[int], card_names: list[str], sly_bit: bool = False):
+        def _make_frame(relic_ids: list[int], card_names: list[str], sly_bit: bool = False, sel_count: int = 0):
             fr = _mutable_frame(_pack_obs_frame(
                 vocab_hash=self.vocab.hash,
                 catalog_hash=self.catalog.hash,
                 kind=int(S.Kind.CARD_SELECT),
                 in_combat=True,
-                actions=[
-                    (int(S.Verb.SELECT_CARD), 0),
-                    (int(S.Verb.CONFIRM_SELECTION), 0),
-                ],
+                # As the mod builds it: a pick per card, then Skip at zero picks or Confirm after one.
+                actions=[(int(S.Verb.SELECT_CARD), i) for i in range(len(card_names))]
+                + [(int(S.Verb.CONFIRM_SELECTION if sel_count else S.Verb.SKIP), 0)],
                 cards=[(int(S.Zone.HAND), i, 1, self._card_id(cn), 0) for i, cn in enumerate(card_names)],
                 relics=[(int(S.ItemZone.OWNED), 0, rid, 0) for rid in relic_ids],
+                sel_count=sel_count,
             ))
             fr.gvals[int(S.G.PROMPT_KEY)] = pk_chip
             if sly_bit:
@@ -300,6 +300,19 @@ class V190UXGuardTests(unittest.TestCase):
         r5 = self.guard.evaluate("g_f5", _make_frame([fiddle_id], ["STRIKE_SILENT"], sly_bit=True), logits, peek=True)
         self.assertIsNone(r5.event)
         self.assertEqual(r5.chosen, 0)
+
+        r6 = self.guard.evaluate("g_f6", _make_frame([fiddle_id], ["STRIKE_SILENT"], sel_count=1), logits, peek=True)
+        self.assertEqual(r6.event, "fiddle_gambling_chip")
+        self.assertEqual(r6.chosen, 1)
+
+        r7 = self.guard.evaluate("g_f7", _make_frame([fiddle_id], ["DECAY"]), logits, peek=True)
+        self.assertIsNone(r7.event)
+        self.assertEqual(r7.chosen, 0)
+
+        mixed = np.array([6.0, 3.0, 1.0], dtype=np.float32)
+        r8 = self.guard.evaluate("g_f8", _make_frame([fiddle_id], ["STRIKE_SILENT", "DECAY"]), mixed, peek=True)
+        self.assertEqual(r8.event, "fiddle_gambling_chip")
+        self.assertEqual(r8.chosen, 1)
 
 
 class V190StartServerLauncherTests(unittest.TestCase):

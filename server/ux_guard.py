@@ -1298,6 +1298,7 @@ class UXGuard:
         self.discard_benefit_relics = _ids("relic", DISCARD_BENEFIT_RELICS)
         self.discard_benefit_cards = _ids("card", DISCARD_BENEFIT_CARDS)
         self.curse_card_ids: set[int] = _ids("card", CURSE_CARD_FALLBACK)
+        self.turn_end_in_hand_cards: set[int] = set()
         if catalog is not None:
             raw_cats = (
                 catalog.raw.get("categories")
@@ -1313,6 +1314,11 @@ class UXGuard:
                     if isinstance(info0, dict) and str(info0.get("type", "")).lower() == "curse":
                         try:
                             self.curse_card_ids.add(int(cid_key))
+                        except (TypeError, ValueError):
+                            pass
+                    if isinstance(info0, dict) and info0.get("has_turn_end_in_hand_effect"):
+                        try:
+                            self.turn_end_in_hand_cards.add(int(cid_key))
                         except (TypeError, ValueError):
                             pass
 
@@ -1965,7 +1971,8 @@ class UXGuard:
 
     def _fiddle_gambling_chip_bans(self, frame: Any, acts: np.ndarray) -> set[int]:
         """Issue #11: Under Fiddle (cannot draw mid-turn), Gambling Chip discards cards and draws 0.
-        Ban discarding when Confirm(0 cards) is legal and no discard-trigger relic/card (Tingsha/ToughBandages/Sly/Reflex/Tactician) is present."""
+        Ban discarding when the prompt can close (Skip at 0 picks, Confirm after) and no discard-trigger relic/card (Tingsha/ToughBandages/Sly/Reflex/Tactician) is present.
+        Cards with a turn-end-in-hand effect (Decay, Burn...) stay discardable: discarding them dodges that effect."""
         S = self.S
         if self.gambling_chip_prompt_id < 0 or self.fiddle_relic_id < 0:
             return set()
@@ -1992,16 +1999,15 @@ class UXGuard:
             return set()
 
         sel_verb = int(S.Verb.SELECT_CARD)
-        conf_verb = int(S.Verb.CONFIRM_SELECTION)
+        conf_verbs = (int(S.Verb.SKIP), int(S.Verb.CONFIRM_SELECTION))
         has_confirm = False
         sel_acts: set[int] = set()
         cards = frame.tables[int(S.Table.CARDS)]
         for ai in range(len(acts)):
             v = int(acts[ai, int(S.ActionCol.VERB)])
-            if v == conf_verb:
+            if v in conf_verbs:
                 has_confirm = True
             elif v == sel_verb:
-                sel_acts.add(ai)
                 if cards is not None:
                     crow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
                     if 0 <= crow < len(cards):
@@ -2009,6 +2015,9 @@ class UXGuard:
                         kw = int(cards[crow, int(S.CardCol.KEYWORD_BITS)])
                         if cid in self.discard_benefit_cards or (kw & _KW_BIT_SLY) != 0:
                             return set()
+                        if cid in self.turn_end_in_hand_cards:
+                            continue
+                sel_acts.add(ai)
         return sel_acts if (has_confirm and sel_acts) else set()
 
     def _is_safe_poison_lethal(self, frame: Any) -> int | None:
