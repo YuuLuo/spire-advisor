@@ -238,7 +238,7 @@ public sealed class Config
         HighlightTopK = Math.Clamp(HighlightTopK, 0, 16);
         AutoplayGameMode = NormalizeAutoplayGameMode(AutoplayGameMode);
         AutoplayCharacter = string.IsNullOrWhiteSpace(AutoplayCharacter) ? "AUTO" : AutoplayCharacter.Trim().ToUpperInvariant();
-        AutoplayAscension = Math.Clamp(AutoplayAscension, -1, 10);
+        AutoplayAscension = AutoplayAscension == -2 ? -2 : Math.Clamp(AutoplayAscension, -1, 10);
         ScanIntervalMs = Math.Clamp(ScanIntervalMs, 30, 2000);
         AutoplayDelayCombatCardMs = Math.Clamp(AutoplayDelayCombatCardMs, 50, 15000);
         AutoplayDelayCombatEndTurnMs = Math.Clamp(AutoplayDelayCombatEndTurnMs, 50, 15000);

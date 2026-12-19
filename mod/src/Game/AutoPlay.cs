@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
@@ -20,6 +21,8 @@ using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
+using MegaCrit.Sts2.Core.Nodes.Screens.Timeline;
+using MegaCrit.Sts2.Core.Nodes.Screens.Timeline.UnlockScreens;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using SpireAdvisor.Advisor;
@@ -41,6 +44,27 @@ public sealed class AutoPlay
     public string RestartGameMode { get; set; } = "AUTO";
     public string Character { get; set; } = "AUTO";
     public int Ascension { get; set; } = -1;
+
+    public bool IsClimbMode => Character == "ALL_A10";
+
+    private static string? PickClimbCharacter(IEnumerable<NCharacterSelectButton> buttons)
+    {
+        var unlocked = buttons.Where(b => b != null && GodotObject.IsInstanceValid(b) && !b.IsLocked && b.Visible && b.Character != null).ToList();
+        var candidates = new[] { "IRONCLAD", "SILENT", "DEFECT", "FOOL", "REGENT", "NECROBINDER" }
+            .Select(e => unlocked.FirstOrDefault(b => string.Equals(b.Character!.Id.Entry, e, StringComparison.OrdinalIgnoreCase))).Where(b => b != null).ToList();
+        var stats = SaveManager.Instance?.Progress?.CharacterStats;
+        int HighestWon(NCharacterSelectButton b) => stats != null && stats.TryGetValue(b.Character!.Id, out var s) ? s.HighestAscensionWon : 0;
+        var pick = candidates.FirstOrDefault(b => HighestWon(b!) < 10);
+        if (pick == null)
+        {
+            if (candidates.Count > 0) Log.Info("autoplay: ALL_A10 complete for all unlocked characters; stopping auto-restart");
+            else Log.Warn("autoplay: ALL_A10 found no unlocked character buttons; stopping auto-restart");
+            return null;
+        }
+        string? entry = pick.Character?.Id.Entry.ToUpperInvariant();
+        Log.Info($"autoplay: climb picked {entry ?? "NONE"}");
+        return entry;
+    }
 
     public int CombatCardMs { get; set; } = 650;
     public int CombatEndTurnMs { get; set; } = 800;
@@ -113,7 +137,7 @@ public sealed class AutoPlay
         }
         RestartGameMode = Config.NormalizeAutoplayGameMode(cfg.AutoplayGameMode);
         Character = string.IsNullOrWhiteSpace(cfg.AutoplayCharacter) ? "AUTO" : cfg.AutoplayCharacter.Trim().ToUpperInvariant();
-        Ascension = Math.Clamp(cfg.AutoplayAscension, -1, 10);
+        Ascension = cfg.AutoplayAscension == -2 ? -2 : Math.Clamp(cfg.AutoplayAscension, -1, 10);
         CombatCardMs = Math.Clamp(cfg.AutoplayDelayCombatCardMs, 50, 15000);
         CombatEndTurnMs = Math.Clamp(cfg.AutoplayDelayCombatEndTurnMs, 50, 15000);
         MapMs = Math.Clamp(cfg.AutoplayDelayMapMs, 50, 30000);
@@ -254,12 +278,14 @@ public sealed class AutoPlay
             _openedShopInventory = null;
             _pendingSig = 0;
             NMainMenu? mm = NGame.Instance?.MainMenu;
-            bool mainMenuClean = mm != null
+            bool menuReady = mm != null
                 && GodotObject.IsInstanceValid(mm)
                 && mm.IsVisibleInTree()
-                && !(mm.SubmenuStack?.SubmenusOpen ?? false)
                 && NModalContainer.Instance?.OpenModal == null;
-            if (AutoRestart && mainMenuClean && nowMs >= _menuBackoffUntilMs)
+            bool mainMenuClean = menuReady && !(mm!.SubmenuStack?.SubmenusOpen ?? false);
+            // A Timeline submenu left open (e.g. pushed after the post-run window) is resolved by StartFromMainMenuAsync instead of stalling here.
+            bool timelineOpen = menuReady && CurrentTimeline(mm) != null;
+            if (AutoRestart && (mainMenuClean || timelineOpen) && nowMs >= _menuBackoffUntilMs)
             {
                 if (_menuSeenMs < 0)
                 {
@@ -746,12 +772,9 @@ public sealed class AutoPlay
                 return;
             }
             mm = NGame.Instance?.MainMenu;
-            if (mm != null && GodotObject.IsInstanceValid(mm) && (mm.SubmenuStack?.SubmenusOpen ?? false))
-            {
-                // E.g. NTimelineScreen opened for discovered epochs; never hijack player submenus.
-                Log.Info("autoplay: main menu submenu is open after game over (e.g. Timeline); skipping auto-launch");
-                return;
-            }
+            // Newly discovered epochs make the game push the Timeline submenu shortly after showing this menu.
+            await WaitUntil(() => !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(mm) || (mm.SubmenuStack?.SubmenusOpen ?? false), 2);
+            if (!Enabled || !AutoRestart || !await ResolvePostRunTimelineAsync()) return;
             if (!await LaunchSoloRunOnMenuAsync() && Enabled && AutoRestart)
             {
                 RecordMenuFailure();
@@ -771,13 +794,102 @@ public sealed class AutoPlay
         }
     }
 
+    private async Task<bool> ResolvePostRunTimelineAsync()
+    {
+        NMainMenu? mm = NGame.Instance?.MainMenu;
+        if (mm == null || !GodotObject.IsInstanceValid(mm) || !(mm.SubmenuStack?.SubmenusOpen ?? false)) return true;
+        if (!await TryAutoResolvePostRunTimelineAsync(mm))
+        {
+            if (Enabled && AutoRestart) Log.Info("autoplay: main menu submenu is open (not an auto-resolvable Timeline); skipping auto-launch");
+            return false;
+        }
+        await Assist.Frames(12);
+        if (!Enabled || !AutoRestart) return false;
+        mm = NGame.Instance?.MainMenu;
+        if (GodotObject.IsInstanceValid(mm) && !(mm!.SubmenuStack?.SubmenusOpen ?? false)) return true;
+        Log.Warn("autoplay: Timeline did not close cleanly; skipping auto-launch");
+        return false;
+    }
+
+    private static NTimelineScreen? CurrentTimeline(NMainMenu? mm)
+        => mm?.SubmenuStack?.Peek() is NTimelineScreen timeline && GodotObject.IsInstanceValid(timeline) ? timeline : null;
+
+    private async Task<bool> TryAutoResolvePostRunTimelineAsync(NMainMenu? mm)
+    {
+        if (CurrentTimeline(mm) == null) return false;
+        const double timeoutSeconds = 150;
+        Log.Info("autoplay: Timeline unlock flow detected; auto-resolving");
+        double deadline = Time.GetTicksMsec() / 1000.0 + timeoutSeconds;
+        int actions = 0;
+        int idle = 0;
+        async Task<bool> ClickAsync(NClickableControl? control, string action, int settle = 12)
+        {
+            if (control == null || !Assist.Clickable(control)) return false;
+            control.ForceClick(); actions++; Log.Info($"autoplay timeline: {action}");
+            await Assist.Frames(settle);
+            return true;
+        }
+        while (Enabled && AutoRestart && mm != null && GodotObject.IsInstanceValid(mm) && Time.GetTicksMsec() / 1000.0 < deadline)
+        {
+            NTimelineScreen? timeline = CurrentTimeline(mm);
+            if (timeline == null) { Log.Info($"autoplay: post-run Timeline closed after {actions} auto actions"); return true; }
+            var tutorial = Assist.FindAll<NTimelineTutorial>(timeline).FirstOrDefault(GodotObject.IsInstanceValid);
+            var unlock = timeline.CurrentUnlockScreen;
+            var inspect = timeline._inspectScreen;
+            var obtained = Assist.FindAll<NEpochSlot>(timeline).FirstOrDefault(s => GodotObject.IsInstanceValid(s) && s.State == EpochSlotState.Obtained);
+            bool blocker = timeline._inputBlocker != null && GodotObject.IsInstanceValid(timeline._inputBlocker) && timeline._inputBlocker.Visible;
+            if (tutorial != null || (unlock != null && GodotObject.IsInstanceValid(unlock))
+                || (inspect != null && GodotObject.IsInstanceValid(inspect) && inspect.Visible)
+                || obtained != null || blocker)
+            {
+                idle = 0;
+            }
+            if (tutorial != null)
+            {
+                if (!await ClickAsync(tutorial.GetNodeOrNull<NAcknowledgeButton>("%AcknowledgeButton"), "dismissed Timeline tutorial")) await Assist.Frames(4);
+            }
+            else if (unlock != null && GodotObject.IsInstanceValid(unlock))
+            {
+                if (unlock is NUnlockTimelineScreen) await Assist.Frames(6); // closes itself; don't race its Close()
+                else if (!await ClickAsync(unlock.GetNodeOrNull<NUnlockConfirmButton>("ConfirmButton"), $"confirmed unlock screen {unlock.GetType().Name}")) await Assist.Frames(4);
+            }
+            else if (inspect != null && GodotObject.IsInstanceValid(inspect) && inspect.Visible)
+            {
+                var close = inspect._closeButton ?? inspect.GetNodeOrNull<NCloseButton>("%CloseButton") ?? Assist.FindAll<NCloseButton>(inspect).FirstOrDefault(GodotObject.IsInstanceValid);
+                if (await ClickAsync(close, "closed epoch inspect screen", 0))
+                    await WaitUntil(() => !GodotObject.IsInstanceValid(timeline) || !GodotObject.IsInstanceValid(inspect) || !inspect.Visible || timeline.CurrentUnlockScreen != null, 4);
+                await Assist.Frames(4);
+            }
+            else if (obtained != null)
+            {
+                if (blocker) await Assist.Frames(4);
+                else if (!await ClickAsync(obtained, "revealed obtained epoch slot")) await Assist.Frames(4);
+            }
+            else if (idle++ < 10)
+            {
+                // Nothing actionable yet (intro animation / unlock screen still being pushed): wait before pressing Back.
+                await Assist.Frames(6);
+            }
+            else if (!await ClickAsync(timeline._backButton ?? timeline.GetNodeOrNull<NBackButton>("BackButton"), "closed Timeline after resolving unlocks", 15)) await Assist.Frames(6);
+        }
+        if (!Enabled || !AutoRestart) return false;
+        if (mm == null || !GodotObject.IsInstanceValid(mm))
+        {
+            Log.Info($"autoplay: Timeline auto-resolve aborted because the main menu closed ({actions} actions)");
+            return false;
+        }
+        Log.Warn($"autoplay: post-run Timeline auto-resolve did not finish within {timeoutSeconds:0}s ({actions} actions)");
+        return false;
+    }
+
     private async Task StartFromMainMenuAsync()
     {
         try
         {
             if (Enabled && AutoRestart)
             {
-                bool started = await LaunchSoloRunOnMenuAsync();
+                bool resolved = await ResolvePostRunTimelineAsync();
+                bool started = resolved && await LaunchSoloRunOnMenuAsync();
                 if (!started && Enabled && AutoRestart)
                 {
                     RecordMenuFailure();
@@ -835,14 +947,15 @@ public sealed class AutoPlay
             Log.Warn("autoplay: SingleplayerButton not available or disabled on main menu (unrevealed epochs / locked state)");
             return false;
         }
-        string? targetChar = string.Equals(Character, "AUTO", StringComparison.OrdinalIgnoreCase)
-            ? (!string.IsNullOrEmpty(_lastRunCharacter) ? _lastRunCharacter : null)
-            : Character;
-        int targetAscCfg = Ascension < 0 ? _lastRunAscension : Ascension;
-        bool wantDread = string.Equals(RestartGameMode, "DREAD", StringComparison.OrdinalIgnoreCase)
-            || (string.Equals(RestartGameMode, "AUTO", StringComparison.OrdinalIgnoreCase) && _lastRunGameMode == GameMode.Dread);
+        string? targetChar = IsClimbMode ? null
+            : string.Equals(Character, "AUTO", StringComparison.OrdinalIgnoreCase)
+                ? (!string.IsNullOrEmpty(_lastRunCharacter) ? _lastRunCharacter : null)
+                : Character;
+        bool wantDread = !IsClimbMode && (string.Equals(RestartGameMode, "DREAD", StringComparison.OrdinalIgnoreCase)
+            || (string.Equals(RestartGameMode, "AUTO", StringComparison.OrdinalIgnoreCase) && _lastRunGameMode == GameMode.Dread));
 
-        Log.Info($"autoplay: starting new solo run (mode={(wantDread ? "Dread" : "Standard")} char={targetChar ?? "KEEP_CURRENT"} asc={(wantDread ? "A10(Dread)" : (targetAscCfg >= 0 ? "A" + targetAscCfg : "KEEP_CURRENT"))} rotating={_lastRunRotatingDread})");
+        int targetAscCfg = IsClimbMode ? -2 : Ascension == -1 ? _lastRunAscension : Ascension;
+        Log.Info($"autoplay: starting new solo run (mode={(wantDread ? "Dread" : "Standard")} char={targetChar ?? (IsClimbMode ? "ALL_A10" : "KEEP_CURRENT")} asc={(wantDread ? "A10(Dread)" : targetAscCfg == -2 ? "MAX_UNLOCKED" : targetAscCfg >= 0 ? "A" + targetAscCfg : "FOLLOW_LAST")} rotating={_lastRunRotatingDread})");
         spBtn.ForceClick();
 
         NCharacterSelectScreen? charSel = null;
@@ -935,6 +1048,20 @@ public sealed class AutoPlay
         }
 
         Node? container = screen.GetNodeOrNull("CharSelectButtons/ButtonContainer");
+        if (IsClimbMode)
+        {
+            if (container == null || !GodotObject.IsInstanceValid(container))
+            {
+                Log.Warn("autoplay: ALL_A10 could not locate character button container; skipping auto-start");
+                return false;
+            }
+            targetChar = PickClimbCharacter(Assist.FindAll<NCharacterSelectButton>(container));
+            if (targetChar == null)
+            {
+                AutoRestart = false;
+                return false;
+            }
+        }
         if (container != null && GodotObject.IsInstanceValid(container) && !string.IsNullOrEmpty(targetChar))
         {
             NCharacterSelectButton? btn = Assist.FindAll<NCharacterSelectButton>(container)
@@ -953,9 +1080,11 @@ public sealed class AutoPlay
         {
             return false;
         }
-        if (screen.Lobby != null && targetAscCfg >= 0)
+        if (screen.Lobby != null && targetAscCfg != -1)
         {
-            int targetAsc = Math.Clamp(targetAscCfg, 0, Math.Max(0, screen.Lobby.MaxAscension));
+            // -2 plays the character's highest unlocked ascension; a win at max makes it unlock the next one.
+            int maxAsc = Math.Max(0, screen.Lobby.MaxAscension);
+            int targetAsc = targetAscCfg < 0 ? maxAsc : Math.Clamp(targetAscCfg, 0, maxAsc);
             if (screen.Lobby.Ascension != targetAsc)
             {
                 screen.Lobby.SyncAscensionChange(targetAsc);

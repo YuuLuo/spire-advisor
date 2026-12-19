@@ -30,7 +30,7 @@
 [h2]✨ Key Features[/h2]
 [list]
 [*][b]Real-Time AI HUD[/b]: Ranked Top-8 legal actions, [b]P(Win)[/b], [b]V[/b], post-combat predicted HP, remaining floors, and millisecond latency. Left-drag to move (position auto-saved).
-[*][b]In-Game Settings Menu (F11 / HUD ⚙)[/b]: 4 speed presets, 12 delay sliders, auto-restart character/ascension selectors (default [code]AUTO / -1[/code] follows last run), plus one-click Open Models Folder & Restart Server buttons.
+[*][b]In-Game Settings Menu (F11 / HUD ⚙)[/b]: 4 speed presets, 12 delay sliders, auto-restart character/ascension selectors ([code]AUTO / -1[/code] follows last run, [code]-2[/code] max unlocked, [code]ALL_A10[/code] auto-climbs all characters to A10 in order), plus one-click Open Models Folder & Restart Server buttons.
 [*][b]On-Screen Top-K Highlights (F6)[/b]: Pulsing gold frame on #1 recommended card (with red target enemy marker), map node, potion, shop slot, event, rest, reward, or card selection.
 [*][b]Single-Step Assist (F9, OFF) & Watchable Auto-Play (F10, OFF)[/b]: Backed by enhanced [b]UXGuard[/b] zero-loss polish (safe poison-lethal auto End Turn, reward reopen guard, pointless potion discard guard).
 [*][b]Multi-Mod Compatible[/b]: Compatible with BaseLib and content mods; bilingual English / 中文; works on Windows & macOS.
