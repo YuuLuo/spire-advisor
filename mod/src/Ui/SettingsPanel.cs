@@ -408,6 +408,7 @@ public sealed class SettingsPanel : IDisposable
         (string Id, string Zh, string En)[] charOpts =
         {
             ("AUTO", "跟随上局", "Follow Last"),
+            ("ALL_A10", "全角色满进阶", "All Chars A10"),
             ("IRONCLAD", "铁甲战士", "Ironclad"),
             ("SILENT", "静默猎手", "Silent"),
             ("DEFECT", "故障机器人", "Defect"),
@@ -429,18 +430,25 @@ public sealed class SettingsPanel : IDisposable
             {
                 _cfg.AutoplayCharacter = charOpts[idx].Id;
                 NotifyChanged(immediateSave: true);
+                RefreshFromConfig();
             },
             idx => zh ? charOpts[idx].Zh : charOpts[idx].En,
             compact: true);
 
-        AddCycleSelector(restartFlow, zh ? "重开进阶:" : "Ascension:", 12,
-            () => Math.Clamp(_cfg.AutoplayAscension, -1, 10) + 1,
+        AddCycleSelector(restartFlow, zh ? "重开进阶:" : "Ascension:", 13,
+            () =>
+            {
+                if (string.Equals(_cfg.AutoplayCharacter, "ALL_A10", StringComparison.OrdinalIgnoreCase)) return 1;
+                int v = Math.Clamp(_cfg.AutoplayAscension, -2, 10);
+                return v < 0 ? -1 - v : v + 2;
+            },
             idx =>
             {
-                _cfg.AutoplayAscension = idx - 1;
+                if (string.Equals(_cfg.AutoplayCharacter, "ALL_A10", StringComparison.OrdinalIgnoreCase)) return;
+                _cfg.AutoplayAscension = idx < 2 ? -1 - idx : idx - 2;
                 NotifyChanged(immediateSave: true);
             },
-            idx => idx == 0 ? (zh ? "跟随上局" : "Follow Last") : $"A{idx - 1}",
+            idx => idx == 0 ? (zh ? "跟随上局" : "Follow Last") : idx == 1 ? (zh ? "最高解锁" : "Max Unlocked") : $"A{idx - 2}",
             compact: true);
 
         // ---- Section 3: Custom Speed Presets (TODO #2) ----
