@@ -170,7 +170,11 @@ public sealed class AdvisorLoop : IDisposable
     {
         _hud = new Hud(_root, _cfg.HudScale, hudPos, hudVisible, hudDetailed, hudCollapsed);
         _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey);
-        _marks = new Highlighter(_root, _cfg.HudScale) { Enabled = _cfg.HighlightEnabled };
+        _marks = new Highlighter(_root, _cfg.HudScale)
+        {
+            Enabled = _cfg.HighlightEnabled,
+            CombatEnabled = _cfg.CombatHighlightEnabled,
+        };
         _settings = new SettingsPanel(
             _root,
             _cfg,
@@ -198,6 +202,7 @@ public sealed class AdvisorLoop : IDisposable
         {
             _autoPlay.ApplyConfig(_cfg);
             _marks.Enabled = _cfg.HighlightEnabled;
+            _marks.CombatEnabled = _cfg.CombatHighlightEnabled;
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
             _topBarWinRate.Sync(IsInSoloRun());
             _lastMarked = -1;

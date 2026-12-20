@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -395,6 +396,7 @@ public sealed class Highlighter
     private double _t;
 
     public bool Enabled = true;
+    public bool CombatEnabled = true;
 
     public Highlighter(Node parent, float scale)
     {
@@ -443,12 +445,23 @@ public sealed class Highlighter
         _used = 0;
     }
 
+    public static bool IsCombatDecision(DecisionKind kind, CardSelectKind selKind)
+    {
+        if (kind == DecisionKind.Combat)
+        {
+            return true;
+        }
+        return kind == DecisionKind.CardSelect
+            && !SelectionRules.IsDeckKind(selKind)
+            && CombatManager.Instance?.IsInProgress == true;
+    }
+
     /// <summary>Marks the actions of <paramref name="ranked"/> (row index, probability, already merged by label) on the game UI.</summary>
     public void Set(DecisionKind kind, IReadOnlyList<LegalAction> actions, CardSelectKind selKind, IReadOnlyCollection<CardModel> picked, CardSelectBuilder? selection,
         IReadOnlyList<(int row, double prob)> ranked, bool auto)
     {
         Clear();
-        if (!Enabled)
+        if (!Enabled || (!CombatEnabled && IsCombatDecision(kind, selKind)))
         {
             return;
         }
