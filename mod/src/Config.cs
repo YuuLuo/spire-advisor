@@ -77,6 +77,7 @@ public sealed class Config
 
     // ---- In-Game Highlight & Single-Step Assist ----
     [JsonPropertyName("highlight_enabled")] public bool HighlightEnabled { get; set; } = true;
+    [JsonPropertyName("combat_highlight_enabled")] public bool CombatHighlightEnabled { get; set; } = true;
     [JsonPropertyName("highlight_top_k")] public int HighlightTopK { get; set; } = 3;
     [JsonPropertyName("assist_click_enabled")] public bool AssistClickEnabled { get; set; } = false;
 
@@ -279,6 +280,7 @@ public sealed class Config
         HudCollapsed = d.HudCollapsed;
         ScanIntervalMs = d.ScanIntervalMs;
         HighlightEnabled = d.HighlightEnabled;
+        CombatHighlightEnabled = d.CombatHighlightEnabled;
         HighlightTopK = d.HighlightTopK;
         AssistClickEnabled = d.AssistClickEnabled;
         ShowTopbarWinrate = d.ShowTopbarWinrate;

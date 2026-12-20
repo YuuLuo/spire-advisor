@@ -328,6 +328,14 @@ public sealed class SettingsPanel : IDisposable
             v => { _cfg.HighlightEnabled = v; NotifyChanged(immediateSave: true); },
             expand: false);
 
+        Button combatHlBtn = AddTogglePill(toggleFlow, zh ? "战斗内高亮" : "Combat Highlights",
+            () => _cfg.CombatHighlightEnabled,
+            v => { _cfg.CombatHighlightEnabled = v; NotifyChanged(immediateSave: true); },
+            expand: false);
+        combatHlBtn.TooltipText = zh
+            ? "关闭后仅隐藏战斗内（出牌、药水、结束回合及战斗中选牌）的高亮框；地图、奖励、商店、事件、营地等其他界面仍保留高亮"
+            : "When off, hides on-screen highlights only during combat (cards, potions, end turn, and mid-combat card selection); map, rewards, shop, events, and rest keep highlights";
+
         AddTogglePill(toggleFlow, zh ? $"单步辅助 ({cfg.AssistKey})" : $"Assist ({cfg.AssistKey})",
             () => _cfg.AssistClickEnabled,
             v => { _cfg.AssistClickEnabled = v; NotifyChanged(immediateSave: true); },
@@ -1189,7 +1197,7 @@ public sealed class SettingsPanel : IDisposable
         };
     }
 
-    private void AddTogglePill(Control parent, string label, Func<bool> getter, Action<bool> setter, bool expand = true)
+    private Button AddTogglePill(Control parent, string label, Func<bool> getter, Action<bool> setter, bool expand = true)
     {
         Color accent = Hud.ThemeAccent;
         Color accentDim = Hud.ThemeAccentDim;
@@ -1223,6 +1231,7 @@ public sealed class SettingsPanel : IDisposable
             Sync();
         };
         _refreshers.Add(Sync);
+        return b;
     }
 
     private void AddCycleSelector(
