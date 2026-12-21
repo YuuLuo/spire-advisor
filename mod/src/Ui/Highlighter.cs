@@ -199,7 +199,7 @@ public static class UiLocator
         {
             case Verb.SelectCard:
             {
-                HashSet<CardModel> instances = new HashSet<CardModel>();
+                List<CardModel> instances = new List<CardModel>();
                 if (b != null)
                 {
                     foreach (CardModel c in b.Raw)
@@ -220,7 +220,7 @@ public static class UiLocator
                 }
                 else if (top is Node screen && GodotObject.IsInstanceValid(screen))
                 {
-                    Add(into, Assist.FindAll<NCardHolder>(screen).FirstOrDefault(h => GodotObject.IsInstanceValid(h) && h.CardModel != null && instances.Contains(h.CardModel) && h.IsVisibleInTree())?.Hitbox, 0);
+                    Add(into, Assist.FindSelectionHolder(screen, instances)?.Hitbox, 0);
                 }
                 return;
             }

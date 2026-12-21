@@ -160,6 +160,23 @@ public static class Assist
         }
     }
 
+    // Focus moves a grid holder to the front of the scene tree. Resolve equivalent
+    // copies in prompt order so hovering cannot change the highlighted or clicked card.
+    internal static NCardHolder? FindSelectionHolder(Node screen, IReadOnlyList<CardModel> instances)
+    {
+        var holders = FindAll<NCardHolder>(screen);
+        foreach (CardModel card in instances)
+        {
+            var holder = holders.FirstOrDefault(h => GodotObject.IsInstanceValid(h) &&
+                !h.IsQueuedForDeletion() && h.CardModel == card && h.IsVisibleInTree());
+            if (holder != null)
+            {
+                return holder;
+            }
+        }
+        return null;
+    }
+
     public static List<T> FindAll<T>(Node start) where T : Node
     {
         List<T> found = new List<T>();
@@ -588,7 +605,7 @@ public static class Assist
                 {
                     return false;
                 }
-                NCardHolder? holder = FindAll<NCardHolder>(screen).FirstOrDefault(x => x.CardModel != null && instances.Contains(x.CardModel) && x.IsVisibleInTree());
+                NCardHolder? holder = FindSelectionHolder(screen, instances);
                 if (screen is NCardGridSelectionScreen grid && grid._grid != null)
                 {
                     NCardGrid cardGrid = grid._grid;
