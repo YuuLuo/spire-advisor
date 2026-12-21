@@ -910,7 +910,15 @@ class CycleBan:
         if index is not None:
             action = self.path[index][1]
             banned = self.bans.setdefault(key, [])
-            if action not in banned:
+            # A player can reopen the same shop from the map. If the only
+            # alternatives are potion discards, banning the exit forces a discard.
+            keep_exit = (
+                g[G.KIND] == Kind.SHOP
+                and frame.actions[action, ActionCol.VERB] == Verb.PROCEED
+                and all(i == action or verb == Verb.DISCARD_POTION
+                        for i, verb in enumerate(frame.actions[:, ActionCol.VERB]))
+            )
+            if not keep_exit and action not in banned:
                 if len(banned) < CYCLE_BAN_SLOTS:
                     assert action < 32767, "cycle action index exceeds the int16 side record"
                     banned.append(action)

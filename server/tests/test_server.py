@@ -1155,6 +1155,28 @@ class TestSpireHardening(unittest.TestCase):
             r_m, c_m = self.removal.choose(parse_frame(raw_mod))
             self.assertEqual((r_m, c_m), (1, "curse"))
 
+    def test_shop_reopen_keeps_exit_available(self) -> None:
+        cyc = CycleBan(self.vocab, mode="mask")
+        tok = Tokenizer(self.vocab, TokenizerConfig(cycle_ban=True))
+        guard = UXGuard(self.vocab, S)
+        # A full belt and no purchases available. The only alternative to leaving
+        # is discarding a potion. Reopening the same shop must not force that.
+        for step, kind in enumerate((S.Kind.SHOP, S.Kind.MAP, S.Kind.SHOP)):
+            actions = [(int(S.Verb.DISCARD_POTION), 0, int(S.Table.POTIONS)),
+                       (int(S.Verb.PROCEED), 0)] if kind == S.Kind.SHOP else [(int(S.Verb.TRAVEL), 0)]
+            frame = parse_frame(_pack_obs_frame(
+                vocab_hash=self.vocab.hash, catalog_hash=0, step_id=step, kind=int(kind),
+                in_combat=False, actions=actions, potion_slots=1,
+                potions=[(int(S.ItemZone.OWNED), 0, self.vocab.id("potion", "WEAK_POTION"))],
+            ))
+            cyc.observe(frame, tok.encode(frame))
+            if kind == S.Kind.SHOP:
+                self.assertNotIn(1, cyc.active_bans)
+                scores = np.array([2.0, 1.0])
+                scores[list(cyc.active_bans)] = -np.inf
+                self.assertEqual(guard.evaluate(1, frame, scores).chosen, 1)
+            cyc.record(frame, len(actions) - 1)
+
     def test_cycle_architect_oob_and_observe_exception_safety(self) -> None:
         cyc = CycleBan(self.vocab, removal=self.removal, mode="mask")
         raw = _pack_obs_frame(
