@@ -1129,7 +1129,7 @@ public sealed class SettingsPanel : IDisposable
             FlushSaveNow();
             UiRebuildRequested?.Invoke();
         }
-        AddTogglePill(parent, zh ? "触控模式（手机串流）" : "Touch Mode (Phone Streaming)", () => _cfg.HudTouchMode, enabled =>
+        AddTogglePill(parent, zh ? "触控模式（手机/触屏）" : "Touch Mode (Phone / Touch)", () => _cfg.HudTouchMode, enabled =>
         {
             _cfg.HudTouchMode = enabled;
             Apply();
