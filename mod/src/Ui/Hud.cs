@@ -18,11 +18,11 @@ public struct HudRow
 /// <summary>
 /// The in-game overlay: a CanvasLayer above the game UI with one dark, gold-trimmed panel (or platinum-cyan frosted
 /// lab theme on beta builds) in the style of the game's own tooltips. No node subclass (a mod assembly has no Godot
-/// script glue): plain engine nodes, built once, updated in place; dragging through the panel's gui_input signal.
+/// script glue): plain engine controls updated in place, with an engine frame callback for title gestures.
 /// Supports clickable handheld/touch controls (Details, Fold to clickable mini-pill, Settings) and viewport-clamped
 /// row scrolling at any scale.
 /// </summary>
-public sealed class Hud : IDisposable
+public sealed partial class Hud : IDisposable
 {
     public static readonly Color Gold = new Color(0.86f, 0.70f, 0.38f);
     public static readonly Color GoldDim = new Color(0.62f, 0.50f, 0.30f);
@@ -90,8 +90,15 @@ public sealed class Hud : IDisposable
     private readonly Label _extraHeader;
     private readonly Label _footer;
     private readonly float _scale;
-    private bool _dragging;
-    private Vector2 _dragOffset;
+    private readonly HudPointer _pointer = new();
+    private readonly HudFrameDriver _frameDriver;
+    private readonly Window _window;
+    private readonly PanelContainer _desktopTitle, _desktopMiniTitle;
+    private readonly StyleBoxFlat _desktopIdle, _desktopPressed;
+    private readonly bool _touchMode;
+    private Vector2 _dragOrigin;
+    private Vector2 _lastViewport;
+    private bool _visible;
     private int _visibleRowCount;
     private double? _lastPwin;
     private string _detailKey = "F7";
@@ -102,7 +109,9 @@ public sealed class Hud : IDisposable
 
     public bool Collapsed { get; private set; }
 
-    public bool Visible => _layer.Visible;
+    public bool Visible => _visible;
+    public bool TouchMode => _touchMode;
+    public Action<bool>? VisibilityChanged;
 
     /// <summary>Called with the new position after a drag ends.</summary>
     public Action<Vector2>? Moved;
@@ -127,15 +136,18 @@ public sealed class Hud : IDisposable
         public Label Delta = null!;
     }
 
-    public Hud(Node parent, float scale, Vector2 position, bool visible, bool detailed, bool collapsed = false)
+    public Hud(Node parent, float scale, Vector2 position, bool visible, bool detailed, bool collapsed = false,
+        bool touchMode = false, float touchScale = 1f)
     {
+        _touchMode = touchMode;
+        _visible = visible;
         _scale = Math.Clamp(scale, 0.65f, 1.8f);
         Detailed = detailed;
         Collapsed = collapsed;
         Color accent = ThemeAccent;
         Color accentDim = ThemeAccentDim;
 
-        _layer = new CanvasLayer { Layer = 90, Name = "SpireAdvisorHud" };
+        _layer = new CanvasLayer { Layer = 90, Name = "SpireAdvisorHud", ProcessMode = Node.ProcessModeEnum.Always };
         parent.AddChild(_layer);
         _panel = new PanelContainer { Name = "Panel", MouseFilter = Control.MouseFilterEnum.Stop };
         StyleBoxFlat box = new StyleBoxFlat
@@ -163,12 +175,14 @@ public sealed class Hud : IDisposable
         _miniBar.AddThemeConstantOverride("separation", (int)(8 * _scale));
         outer.AddChild(_miniBar);
 
-        MakeLabel(_miniBar, $"◆ v{Entry.Version}", 14, accent, bold: true);
-        if (Entry.IsBetaVersion)
-        {
-            _miniBar.AddChild(CreateBetaBadge(_scale));
-        }
-        _miniWin = MakeLabel(_miniBar, "", 14, Muted, bold: true);
+        _desktopIdle = new StyleBoxFlat { BgColor = Colors.Transparent };
+        _desktopPressed = new StyleBoxFlat { BgColor = new Color(accent, 0.20f) };
+        _desktopPressed.SetCornerRadiusAll(6);
+        _desktopMiniTitle = MakeDesktopHit(_miniBar);
+        HBoxContainer miniText = Row(_desktopMiniTitle, 8);
+        MakeLabel(miniText, $"◆ v{Entry.Version}", 14, accent, bold: true);
+        if (Entry.IsBetaVersion) miniText.AddChild(CreateBetaBadge(_scale));
+        _miniWin = MakeLabel(miniText, "", 14, Muted, bold: true);
         _miniExpandBtn = MakeHeaderButton(_miniBar, "");
         _miniExpandBtn.Pressed += () => SetCollapsed(false, notify: true);
         _miniSettingsBtn = MakeHeaderButton(_miniBar, "⚙");
@@ -180,20 +194,16 @@ public sealed class Hud : IDisposable
         outer.AddChild(_expandedRoot);
 
         HBoxContainer head = Row(_expandedRoot, 6);
-        _title = MakeLabel(head, "◆ SpireAdvisor", 17, accent, bold: true);
-        _versionTag = MakeLabel(head, "v" + Entry.Version, 12, accentDim, bold: true);
-        if (Entry.IsBetaVersion)
-        {
-            head.AddChild(CreateBetaBadge(_scale));
-        }
-        Control headSpacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
-        head.AddChild(headSpacer);
+        _desktopTitle = MakeDesktopHit(head);
+        HBoxContainer titleText = Row(_desktopTitle, 6);
+        _title = MakeLabel(titleText, "◆ SpireAdvisor", 17, accent, bold: true);
+        _versionTag = MakeLabel(titleText, "v" + Entry.Version, 12, accentDim, bold: true);
+        if (Entry.IsBetaVersion) titleText.AddChild(CreateBetaBadge(_scale));
 
         _detailBtn = MakeHeaderButton(head, "");
         _detailBtn.Pressed += () =>
         {
             ToggleDetail();
-            DetailToggled?.Invoke();
         };
         _collapseBtn = MakeHeaderButton(head, "");
         _collapseBtn.Pressed += () => SetCollapsed(true, notify: true);
@@ -284,10 +294,19 @@ public sealed class Hud : IDisposable
         _footer.AutowrapMode = TextServer.AutowrapMode.WordSmart;
         _footer.Visible = false;
 
-        _panel.GuiInput += OnGuiInput;
-        _layer.Visible = visible;
+        Vector2 vp = _lastViewport = GetViewportSize(parent);
+        if (touchMode)
+        {
+            _panel.Hide();
+            BuildTouch(touchScale, position, vp);
+        }
+        else
+        {
+            _desktopTitle.GuiInput += OnDesktopTitleInput;
+            _desktopMiniTitle.GuiInput += OnDesktopMiniInput;
+            _layer.Visible = visible;
+        }
 
-        Vector2 vp = GetViewportSize(parent);
         ApplyPanelMinWidth(vp);
         _panel.ResetSize();
         if (position.X < 0)
@@ -301,6 +320,18 @@ public sealed class Hud : IDisposable
         SetKeysHint("F7", "F8", "F11");
         UpdateDetailButtonVisual();
         UpdateMiniWinLabel();
+        _window = parent.GetTree().Root;
+        _window.FocusExited += ResetPointer;
+        _frameDriver = new HudFrameDriver(_layer, () => Tick((long)Time.GetTicksMsec()));
+    }
+
+    private PanelContainer MakeDesktopHit(Control parent)
+    {
+        PanelContainer hit = new() { MouseFilter = Control.MouseFilterEnum.Stop,
+            MouseDefaultCursorShape = Control.CursorShape.PointingHand, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        hit.AddThemeStyleboxOverride("panel", _desktopIdle);
+        parent.AddChild(hit);
+        return hit;
     }
 
     public static PanelContainer CreateBetaBadge(float scale)
@@ -340,12 +371,21 @@ public sealed class Hud : IDisposable
         return pill;
     }
 
-    public Vector2 Position => _panel.Position;
+    public Vector2 Position => (_touchTitle as Control ?? _panel).Position;
 
     public void Dispose()
     {
+        _pointer.Reset();
+        _frameDriver.Dispose();
+        if (GodotObject.IsInstanceValid(_window)) _window.FocusExited -= ResetPointer;
         if (GodotObject.IsInstanceValid(_layer))
         {
+            if (_touchTitle != null) _touchTitle.GuiInput -= OnTouchTitleInput;
+            else
+            {
+                _desktopTitle.GuiInput -= OnDesktopTitleInput;
+                _desktopMiniTitle.GuiInput -= OnDesktopMiniInput;
+            }
             _layer.GetParent()?.RemoveChild(_layer);
             _layer.QueueFree();
         }
@@ -418,24 +458,36 @@ public sealed class Hud : IDisposable
         b.AddThemeStyleboxOverride("hover", MakeBtnBox(new Color(accent, 0.24f), new Color(accent, 0.90f)));
         b.AddThemeStyleboxOverride("pressed", MakeBtnBox(new Color(accent, 0.34f), accent));
         parent.AddChild(b);
+        GodotHudInput.BindNativeButton(b);
         return b;
     }
 
     public void Toggle()
     {
-        _layer.Visible = !_layer.Visible;
-        if (!_layer.Visible)
-        {
-            _dragging = false;
-        }
+        SetVisible(!Visible);
+        VisibilityChanged?.Invoke(Visible);
     }
 
     public void SetVisible(bool visible)
     {
-        _layer.Visible = visible;
-        if (!visible)
+        if (Visible == visible) return;
+        _visible = visible;
+        if (!visible) ResetPointer();
+        if (_touchMode) LayoutTouch();
+        else _layer.Visible = visible;
+    }
+
+    private void Tick(long nowMs)
+    {
+        Vector2 vp = GetViewportSize(_panel);
+        if (_lastViewport != vp)
         {
-            _dragging = false;
+            _lastViewport = vp;
+            ResetSize();
+        }
+        if (Visible && _pointer.Tick(nowMs) == TapResult.SingleTap)
+        {
+            SetCollapsed(!Collapsed, notify: true);
         }
     }
 
@@ -480,6 +532,11 @@ public sealed class Hud : IDisposable
 
     private void ResetSize()
     {
+        if (_touchMode)
+        {
+            LayoutTouch();
+            return;
+        }
         Vector2 vp = GetViewportSize(_panel);
         ApplyPanelMinWidth(vp);
         if (!Collapsed)
@@ -510,6 +567,8 @@ public sealed class Hud : IDisposable
     {
         Detailed = !Detailed;
         UpdateDetailButtonVisual();
+        LayoutTouch();
+        DetailToggled?.Invoke();
     }
 
     private HBoxContainer Row(Control parent, int sep)
@@ -574,31 +633,53 @@ public sealed class Hud : IDisposable
         return r;
     }
 
-    private void OnGuiInput(InputEvent e)
+    private void OnDesktopTitleInput(InputEvent e) => OnTitleInput(_desktopTitle, e);
+    private void OnDesktopMiniInput(InputEvent e) => OnTitleInput(_desktopMiniTitle, e);
+    private void OnTouchTitleInput(InputEvent e) => OnTitleInput(_touchTitle!, e);
+
+    private void ResetPointer()
     {
-        if (e is InputEventMouseButton mb && mb.ButtonIndex == MouseButton.Left)
+        _pointer.Reset();
+        UpdatePressVisual();
+    }
+
+    private void UpdatePressVisual()
+    {
+        if (_touchTitle != null)
+            _touchTitle.AddThemeStyleboxOverride("panel", _pointer.Pressed ? _touchTitlePressed : _touchTitleIdle);
+        else
         {
-            if (mb.Pressed)
-            {
-                _dragging = true;
-                _dragOffset = mb.GlobalPosition - _panel.Position;
-            }
-            else if (_dragging)
-            {
-                _dragging = false;
-                Moved?.Invoke(_panel.Position);
-            }
-            _panel.AcceptEvent();
+            StyleBoxFlat style = _pointer.Pressed ? _desktopPressed : _desktopIdle;
+            _desktopTitle.AddThemeStyleboxOverride("panel", style);
+            _desktopMiniTitle.AddThemeStyleboxOverride("panel", style);
         }
-        else if (e is InputEventMouseMotion mm && _dragging)
+    }
+
+    private void OnTitleInput(Control source, InputEvent e)
+    {
+        bool wasPressed = _pointer.Pressed;
+        PointerUpdate result = GodotHudInput.Route(source, _pointer, e);
+        if (!result.Handled) return;
+        Control panel = _touchTitle as Control ?? _panel;
+        if (!wasPressed && _pointer.Pressed)
         {
-            Vector2 vp = GetViewportSize(_panel);
-            Vector2 p = mm.GlobalPosition - _dragOffset;
-            p.X = Math.Clamp(p.X, 0, Math.Max(0, vp.X - _panel.Size.X));
-            p.Y = Math.Clamp(p.Y, 0, Math.Max(0, vp.Y - 40));
-            _panel.Position = p;
-            _panel.AcceptEvent();
+            _dragOrigin = panel.Position;
         }
+        if (_pointer.Pressed != wasPressed) UpdatePressVisual();
+
+        TapUpdate update = result.Update;
+        if (update.Result == TapResult.DoubleTap)
+        {
+            OpenSettings?.Invoke();
+        }
+        if (update.Result is not (TapResult.Dragging or TapResult.DragEnded)) return;
+        Vector2 vp = GetViewportSize(panel);
+        Vector2 p = _dragOrigin + new Vector2(update.DeltaX, update.DeltaY);
+        panel.Position = _touchMode ? ClampTouchPosition(p, vp) : new Vector2(
+            Math.Clamp(p.X, 0, Math.Max(0, vp.X - panel.Size.X)),
+            Math.Clamp(p.Y, 0, Math.Max(0, vp.Y - 40)));
+        if (_touchMode) PositionTouchBody(vp.Y);
+        if (update.Result == TapResult.DragEnded && panel.Position != _dragOrigin) Moved?.Invoke(panel.Position);
     }
 
     public void SetModel(string text, string? tooltip = null)
@@ -708,6 +789,7 @@ public sealed class Hud : IDisposable
         _floors.Text = floors.HasValue ? (zh ? "剩余 " : "floors ") + floors.Value.ToString("0.0") + (zh ? " 层" : "") : "";
         _latency.Text = ms.HasValue ? ms.Value.ToString("0") + " ms" : "";
         UpdateMiniWinLabel();
+        LayoutTouch();
     }
 
     /// <summary>The ranked rows, then the extra rows (end turn / potions outside the top N) under a small header.</summary>

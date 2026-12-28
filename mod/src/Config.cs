@@ -106,6 +106,8 @@ public sealed class Config
     [JsonPropertyName("log_decisions")] public bool LogDecisions { get; set; } = false;
     [JsonPropertyName("dump_frames")] public bool DumpFrames { get; set; } = false;
     [JsonPropertyName("hud_scale")] public float HudScale { get; set; } = 1.0f;
+    [JsonPropertyName("hud_touch_mode")] public bool HudTouchMode { get; set; } = false;
+    [JsonPropertyName("hud_touch_scale")] public float HudTouchScale { get; set; } = 1.0f;
     [JsonPropertyName("hud_x")] public float HudX { get; set; } = -1;
     [JsonPropertyName("hud_y")] public float HudY { get; set; } = 132;
     [JsonPropertyName("start_visible")] public bool StartVisible { get; set; } = true;
@@ -229,6 +231,7 @@ public sealed class Config
         SelectedModel = string.IsNullOrWhiteSpace(SelectedModel) ? "auto" : SelectedModel.Trim();
         Language = NormalizeLanguage(Language);
         HudScale = float.IsFinite(HudScale) ? Math.Clamp(HudScale, 0.65f, 1.8f) : 1.0f;
+        HudTouchScale = float.IsFinite(HudTouchScale) ? Math.Clamp(HudTouchScale, 0.8f, 1.5f) : 1.0f;
         TopN = Math.Clamp(TopN, 1, 16);
         TopP = float.IsFinite(TopP) ? Math.Clamp(TopP, 0.50f, 1.0f) : 1.0f;
         if (TopP >= 0.999f)
@@ -273,6 +276,8 @@ public sealed class Config
         SelectedModel = d.SelectedModel;
         Language = d.Language;
         HudScale = d.HudScale;
+        HudTouchMode = d.HudTouchMode;
+        HudTouchScale = d.HudTouchScale;
         TopN = d.TopN;
         TopP = d.TopP;
         ShowCombatExtraRows = d.ShowCombatExtraRows;

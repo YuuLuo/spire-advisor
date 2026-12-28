@@ -8,26 +8,6 @@ using SpireAdvisor.Net;
 
 namespace SpireAdvisor.Ui;
 
-public readonly struct ModelOption
-{
-    public readonly string Id;
-    public readonly string File;
-    public readonly string Character;
-    public readonly bool Active;
-    public readonly bool Failed;
-    public readonly bool IsDread;
-
-    public ModelOption(string file, string character, bool active, bool failed, string? id = null, bool isDread = false)
-    {
-        Id = string.IsNullOrEmpty(id) ? file : id;
-        File = file;
-        Character = character;
-        Active = active;
-        Failed = failed;
-        IsDread = isDread;
-    }
-}
-
 /// <summary>
 /// In-game Settings overlay (Layer 95, toggled via HUD header button or F11, closed via Esc/F11).
 /// Uses ONLY plain Godot engine nodes (no custom Node subclasses) styled identically to <see cref="Hud"/>.
@@ -45,9 +25,12 @@ public sealed class SettingsPanel : IDisposable
 
     private readonly CanvasLayer _layer;
     private readonly PanelContainer _panel;
+    private readonly HBoxContainer _header;
+    private readonly Window _window;
     private readonly ScrollContainer _scroll;
     private readonly Label _statusLabel;
     private readonly Label _modelInfoLabel;
+    private readonly Label _modelAvailability;
     private readonly Label _modelWarnLabel;
     private readonly Label _modelEmptyLabel;
     private readonly VBoxContainer _modelListBox;
@@ -56,11 +39,14 @@ public sealed class SettingsPanel : IDisposable
     private string _modelUiSig = "";
     private readonly StyleBoxFlat _modelAutoActiveStyle;
     private readonly StyleBoxFlat _modelManualActiveStyle;
-    private readonly StyleBoxFlat _modelMismatchActiveStyle;
+    private readonly StyleBoxFlat _modelUnavailableStyle;
+    private readonly StyleBoxFlat _modelMatchStyle;
     private readonly StyleBoxFlat _modelIdleStyle;
     private readonly StyleBoxFlat _modelHoverStyle;
     private readonly StyleBoxFlat _modelFailedStyle;
     private readonly float _scale;
+    private readonly bool _touchMode;
+    private float TouchControlHeight => Math.Max(88, 92 * _scale);
 
     private readonly LineEdit _presetNameInput;
     private readonly HFlowContainer _customPresetsFlow;
@@ -68,8 +54,9 @@ public sealed class SettingsPanel : IDisposable
 
     private readonly List<Action> _refreshers = new List<Action>();
     private bool _suppressCallbacks;
-    private bool _dragging;
-    private Vector2 _dragOffset;
+    private readonly HudPointer _headerDrag = new(recognizeTaps: false);
+    private Vector2 _dragOrigin;
+    private Vector2 _lastViewport;
     private bool _positionedOnce;
 
     private bool _saveDirty;
@@ -116,7 +103,8 @@ public sealed class SettingsPanel : IDisposable
     {
         _cfg = cfg;
         _configPath = configPath;
-        _scale = Math.Clamp(scale, 0.65f, 1.8f);
+        _touchMode = cfg.HudTouchMode;
+        _scale = _touchMode ? Math.Clamp(cfg.HudTouchScale, 0.8f, 1.15f) : Math.Clamp(scale, 0.65f, 1.8f);
         _getAutoplayEnabled = getAutoplayEnabled;
         _setAutoplayEnabled = setAutoplayEnabled;
         _server = server;
@@ -139,7 +127,7 @@ public sealed class SettingsPanel : IDisposable
         Color accent = Hud.ThemeAccent;
         Color accentDim = Hud.ThemeAccentDim;
 
-        _layer = new CanvasLayer { Layer = 95, Name = "SpireAdvisorSettings", Visible = false };
+        _layer = new CanvasLayer { Layer = 95, Name = "SpireAdvisorSettings", Visible = false, ProcessMode = Node.ProcessModeEnum.Always };
         parent.AddChild(_layer);
 
         _panel = new PanelContainer
@@ -168,20 +156,40 @@ public sealed class SettingsPanel : IDisposable
         _panel.AddChild(root);
 
         // ---- Header (draggable handle) ----
-        HBoxContainer head = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        HBoxContainer head = _header = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Stop };
+        head.GuiInput += OnHeaderInput;
         head.AddThemeConstantOverride("separation", (int)(8 * _scale));
-        root.AddChild(head);
+        if (_touchMode)
+        {
+            PanelContainer headerSurface = new() { MouseFilter = Control.MouseFilterEnum.Ignore };
+            StyleBoxFlat headerStyle = TouchHudTheme.SurfaceStyle(TouchHudTheme.Surface, TouchHudTheme.Border);
+            headerStyle.ContentMarginLeft = headerStyle.ContentMarginRight = 12;
+            headerStyle.ContentMarginTop = headerStyle.ContentMarginBottom = 5;
+            headerSurface.AddThemeStyleboxOverride("panel", headerStyle);
+            root.AddChild(headerSurface);
+            headerSurface.AddChild(head);
+        }
+        else root.AddChild(head);
 
-        MakeLabel(head, zh ? $"⚙ SpireAdvisor v{Entry.Version} · 设置" : $"⚙ SpireAdvisor v{Entry.Version} · Settings", 17, accent, bold: true);
-        if (Entry.IsBetaVersion)
+        Label headerTitle = MakeLabel(head, zh ? $"⚙ SpireAdvisor v{Entry.Version} · 设置" : $"⚙ SpireAdvisor v{Entry.Version} · Settings",
+            17, _touchMode ? TouchHudTheme.Mint : accent, bold: true);
+        if (_touchMode)
+        {
+            headerTitle.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            headerTitle.ClipText = true;
+            headerTitle.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+        }
+        if (Entry.IsBetaVersion && !_touchMode)
         {
             head.AddChild(Hud.CreateBetaBadge(_scale));
         }
-        Control headSpacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
-        head.AddChild(headSpacer);
-        MakeLabel(head, $"{cfg.SettingsKey} / Esc", 12, accentDim);
+        if (!_touchMode)
+        {
+            head.AddChild(new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore });
+            MakeLabel(head, $"{cfg.SettingsKey} / Esc", 12, accentDim);
+        }
         Button closeX = MakeButton(head, "✕", 13, new Color(accent, 0.10f), new Color(accent, 0.45f), Hud.Cream);
-        closeX.CustomMinimumSize = new Vector2(28 * _scale, 24 * _scale);
+        SetControlMin(closeX, 28, 24, touchWidth: 96);
         closeX.Pressed += Hide;
 
         AddSeparator(root);
@@ -190,7 +198,7 @@ public sealed class SettingsPanel : IDisposable
         HFlowContainer presetRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         presetRow.AddThemeConstantOverride("h_separation", (int)(6 * _scale));
         presetRow.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
-        root.AddChild(presetRow);
+        if (!_touchMode) root.AddChild(presetRow);
 
         Label presetTitle = MakeLabel(presetRow, zh ? "节奏预设:" : "Presets:", 13, accent, bold: true);
         presetTitle.CustomMinimumSize = new Vector2(68 * _scale, 0);
@@ -225,6 +233,7 @@ public sealed class SettingsPanel : IDisposable
 
         // ---- Section 0: Interface & Display (Language, Scale, TopN, TopP, Extra Rows) ----
         AddSectionHeader(body, zh ? "界面与显示" : "Interface & Display");
+        AddTouchOptions(body);
 
         HFlowContainer langRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         langRow.AddThemeConstantOverride("h_separation", (int)(6 * _scale));
@@ -243,7 +252,8 @@ public sealed class SettingsPanel : IDisposable
             () => Config.NormalizeLanguage(_cfg.Language) == "en",
             () => ApplyLanguage("en"));
 
-        AddScaleRow(body, zh ? "界面缩放" : "HUD Scale");
+        AddScaleRow(body, zh ? "桌面界面缩放" : "Desktop HUD Scale");
+        if (_touchMode) body.AddChild(presetRow);
 
         HFlowContainer dispRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         dispRow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
@@ -260,16 +270,23 @@ public sealed class SettingsPanel : IDisposable
             idx => zh ? $"{idx + 1} 条" : $"{idx + 1} rows",
             compact: true);
 
-        Label topPLabel = MakeLabel(dispRow, zh ? "概率截断:" : "Top-P:", 12, Hud.Muted);
+        HFlowContainer topPRow = dispRow;
+        if (_touchMode)
+        {
+            topPRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+            topPRow.AddThemeConstantOverride("h_separation", 8);
+            body.AddChild(topPRow);
+        }
+        Label topPLabel = MakeLabel(topPRow, zh ? "概率截断:" : "Top-P:", 12, Hud.Muted);
         topPLabel.TooltipText = zh
             ? "仅展示累计概率达到该阈值的动作（始终保留第 1 推荐）"
             : "Hide low-probability tail actions past this cumulative cutoff (always keeps #1)";
-        AddChoicePill(dispRow, zh ? "不限" : "Off", () => _cfg.TopP >= 0.999f, () => SetTopP(1.0f));
-        AddChoicePill(dispRow, "99%", () => Math.Abs(_cfg.TopP - 0.99f) < 0.005f, () => SetTopP(0.99f));
-        AddChoicePill(dispRow, "95%", () => Math.Abs(_cfg.TopP - 0.95f) < 0.005f, () => SetTopP(0.95f));
-        AddChoicePill(dispRow, "90%", () => Math.Abs(_cfg.TopP - 0.90f) < 0.005f, () => SetTopP(0.90f));
+        AddChoicePill(topPRow, zh ? "不限" : "Off", () => _cfg.TopP >= 0.999f, () => SetTopP(1.0f));
+        AddChoicePill(topPRow, "99%", () => Math.Abs(_cfg.TopP - 0.99f) < 0.005f, () => SetTopP(0.99f));
+        AddChoicePill(topPRow, "95%", () => Math.Abs(_cfg.TopP - 0.95f) < 0.005f, () => SetTopP(0.95f));
+        AddChoicePill(topPRow, "90%", () => Math.Abs(_cfg.TopP - 0.90f) < 0.005f, () => SetTopP(0.90f));
 
-        AddTogglePill(dispRow, zh ? "战斗附带结束回合/药水行" : "Extra Combat End-Turn/Potion Rows",
+        AddTogglePill(_touchMode ? body : dispRow, zh ? "战斗附带结束回合/药水行" : "Extra Combat End-Turn/Potion Rows",
             () => _cfg.ShowCombatExtraRows,
             v => { _cfg.ShowCombatExtraRows = v; NotifyChanged(immediateSave: true); },
             expand: false);
@@ -277,12 +294,15 @@ public sealed class SettingsPanel : IDisposable
         // ---- Section 1: Model Selection (Auto / Manual) ----
         _modelAutoActiveStyle = MakeStyle(new Color(Hud.Good, 0.20f), new Color(Hud.Good, 0.82f), 6, 8, 4);
         _modelManualActiveStyle = MakeStyle(new Color(accent, 0.22f), new Color(accent, 0.90f), 6, 8, 4);
-        _modelMismatchActiveStyle = MakeStyle(new Color(Hud.Bad, 0.20f), new Color(Hud.Bad, 0.85f), 6, 8, 4);
+        _modelUnavailableStyle = MakeStyle(new Color(0.12f, 0.14f, 0.16f, 0.86f), new Color(0.35f, 0.39f, 0.41f, 0.55f), 6, 8, 4);
+        _modelMatchStyle = MakeStyle(new Color(_touchMode ? TouchHudTheme.Surface : Hud.Good, 0.15f), new Color(_touchMode ? TouchHudTheme.Border : Hud.Good, 0.65f), 6, 8, 4);
         _modelIdleStyle = MakeStyle(new Color(1f, 1f, 1f, 0.05f), new Color(accentDim, 0.40f), 6, 8, 4);
         _modelHoverStyle = MakeStyle(new Color(accent, 0.16f), new Color(accent, 0.78f), 6, 8, 4);
         _modelFailedStyle = MakeStyle(new Color(Hud.Bad, 0.10f), new Color(Hud.Bad, 0.45f), 6, 8, 4);
 
-        AddSectionHeader(body, zh ? "模型选择（自动按角色 / 手动指定）" : "Model Selection (Auto / Manual)");
+        AddSectionHeader(body, zh ? "单人模型选择（自动 / 手动）" : "Solo Model Selection (Auto / Manual)");
+        _modelAvailability = MakeLabel(body, "", 13, _touchMode ? TouchHudTheme.Mint : accent, bold: true);
+        _modelAvailability.AutowrapMode = TextServer.AutowrapMode.WordSmart;
 
         HBoxContainer modelHeadRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         modelHeadRow.AddThemeConstantOverride("separation", (int)(6 * _scale));
@@ -313,10 +333,7 @@ public sealed class SettingsPanel : IDisposable
 
         // ---- Section 2: Quick Toggles ----
         AddSectionHeader(body, zh ? "功能开关" : "Feature Toggles");
-        HFlowContainer toggleFlow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        toggleFlow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
-        toggleFlow.AddThemeConstantOverride("v_separation", (int)(6 * _scale));
-        body.AddChild(toggleFlow);
+        Container toggleFlow = MakeSettingsGroup(body);
 
         AddTogglePill(toggleFlow, zh ? $"自动爬塔 ({cfg.AutoplayKey})" : $"Auto-Play ({cfg.AutoplayKey})",
             _getAutoplayEnabled,
@@ -376,10 +393,7 @@ public sealed class SettingsPanel : IDisposable
         }
 
         // Auto-restart target mode, character & ascension (default: follow last played run)
-        HFlowContainer restartFlow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        restartFlow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
-        restartFlow.AddThemeConstantOverride("v_separation", (int)(6 * _scale));
-        body.AddChild(restartFlow);
+        Container restartFlow = MakeSettingsGroup(body);
 
         (string Id, string Zh, string En)[] modeOpts =
         {
@@ -462,7 +476,8 @@ public sealed class SettingsPanel : IDisposable
         {
             _presetNameInput.AddThemeFontOverride("font", Hud.BodyFont);
         }
-        _presetNameInput.AddThemeFontSizeOverride("font_size", Math.Max(10, (int)(12 * _scale)));
+        _presetNameInput.AddThemeFontSizeOverride("font_size", SettingsFontSize(12));
+        if (_touchMode) SetControlMin(_presetNameInput, 0, 0, touchWidth: 0);
         _presetNameInput.AddThemeColorOverride("font_color", Hud.Cream);
         _presetNameInput.AddThemeColorOverride("font_placeholder_color", Hud.Muted);
         _presetNameInput.AddThemeStyleboxOverride("normal", MakeStyle(new Color(1f, 1f, 1f, 0.06f), new Color(accentDim, 0.55f), 5, 8, 4));
@@ -570,17 +585,31 @@ public sealed class SettingsPanel : IDisposable
         foot.AddThemeConstantOverride("separation", (int)(8 * _scale));
         root.AddChild(foot);
 
-        _statusLabel = MakeLabel(foot, DefaultStatusText(), 12, Hud.Muted);
+        _statusLabel = MakeLabel(_touchMode ? root : foot, DefaultStatusText(), 12, Hud.Muted);
         _statusLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _statusLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        if (_touchMode)
+        {
+            _statusLabel.ClipText = true;
+            _statusLabel.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+            root.MoveChild(_statusLabel, foot.GetIndex());
+            Button up = MakeButton(foot, zh ? "▲ 上翻" : "▲ Up", 13, new Color(accent, 0.12f), accentDim, Hud.Cream);
+            Button down = MakeButton(foot, zh ? "▼ 下翻" : "▼ Down", 13, new Color(accent, 0.12f), accentDim, Hud.Cream);
+            up.SizeFlagsHorizontal = down.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            up.Pressed += () => PageSettings(-1);
+            down.Pressed += () => PageSettings(1);
+        }
+        else _statusLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
 
-        Button resetBtn = MakeButton(foot, zh ? "恢复默认" : "Reset Defaults", 13, new Color(Hud.Bad, 0.14f), new Color(Hud.Bad, 0.55f), Hud.Cream);
+        Button resetBtn = MakeButton(_touchMode ? body : foot, zh ? "恢复默认" : "Reset Defaults", 13, new Color(Hud.Bad, 0.14f), new Color(Hud.Bad, 0.55f), Hud.Cream);
         resetBtn.TooltipText = zh ? "恢复默认数值与界面选项（不会删除已保存的自定义速度模板）" : "Restore default values & display options (keeps saved custom speed presets)";
         resetBtn.Pressed += ResetDefaults;
 
-        Button closeBtn = MakeButton(foot, zh ? "关闭" : "Close", 13, new Color(accent, 0.18f), new Color(accent, 0.80f), accent);
-        closeBtn.CustomMinimumSize = new Vector2(76 * _scale, 0);
-        closeBtn.Pressed += Hide;
+        if (!_touchMode)
+        {
+            Button closeBtn = MakeButton(foot, zh ? "关闭" : "Close", 13, new Color(accent, 0.18f), new Color(accent, 0.80f), accent);
+            closeBtn.CustomMinimumSize = new Vector2(76 * _scale, 0);
+            closeBtn.Pressed += Hide;
+        }
 
         if (initialPosition.HasValue)
         {
@@ -589,6 +618,8 @@ public sealed class SettingsPanel : IDisposable
         }
 
         _panel.GuiInput += OnGuiInput;
+        _window = parent.GetTree().Root;
+        _window.FocusExited += _headerDrag.Reset;
         RefreshFromConfig();
     }
 
@@ -596,15 +627,19 @@ public sealed class SettingsPanel : IDisposable
     {
         FlushSaveNow();
         UnbindEscAll();
+        _headerDrag.Reset();
+        if (GodotObject.IsInstanceValid(_window)) _window.FocusExited -= _headerDrag.Reset;
         if (GodotObject.IsInstanceValid(_layer))
         {
+            _header.GuiInput -= OnHeaderInput;
+            _panel.GuiInput -= OnGuiInput;
             _layer.GetParent()?.RemoveChild(_layer);
             _layer.QueueFree();
         }
     }
 
     private static string DefaultStatusText() =>
-        Labels.Chinese ? "拖动面板顶部可移动 · 所有修改实时生效并自动保存" : "Drag panel to move · Changes apply live & auto-save";
+        Labels.Chinese ? "拖动面板顶部可移动 · 所有修改实时生效并自动保存" : "Drag the header to move · Changes apply live & auto-save";
 
     private void ShowToast(string text, Color color, double durationMs = 2200)
     {
@@ -693,7 +728,7 @@ public sealed class SettingsPanel : IDisposable
 
             Button delBtn = MakeButton(chip, "✕", 11, new Color(Hud.Bad, 0.12f), new Color(Hud.Bad, 0.50f), Hud.Muted);
             delBtn.TooltipText = zh ? $"删除模板「{preset.Name}」" : $"Delete preset '{preset.Name}'";
-            delBtn.CustomMinimumSize = new Vector2(22 * _scale, 0);
+            SetControlMin(delBtn, 22, 0);
             string delName = preset.Name;
             delBtn.Pressed += () =>
             {
@@ -784,10 +819,14 @@ public sealed class SettingsPanel : IDisposable
             return;
         }
         _modelUiSig = sigStr;
-
         Color accent = Hud.ThemeAccent;
         Color accentDim = Hud.ThemeAccentDim;
-        int totalRows = 1 + models.Count;
+        ModelPresentation[] presentation = ModelCompatibility.Present(models, runChar);
+        int matches = Array.FindAll(presentation, item => item.Fit == ModelFit.Match).Length;
+        _modelAvailability.Text = string.IsNullOrEmpty(runChar)
+            ? (zh ? "尚未进入单人对局 · 可选择任意角色模型" : "No active solo run · models for all characters can be selected")
+            : (zh ? $"当前角色：{Labels.CharacterName(runChar)} · 可用模型 {matches} 个" : $"Current character: {Labels.CharacterName(runChar)} · {matches} compatible model(s)");
+        int totalRows = 1 + presentation.Length;
         while (_modelBtns.Count < totalRows)
         {
             int idx = _modelBtns.Count;
@@ -797,7 +836,7 @@ public sealed class SettingsPanel : IDisposable
             b.AutowrapMode = TextServer.AutowrapMode.WordSmart;
             b.Pressed += () =>
             {
-                if (_suppressCallbacks || idx < 0 || idx >= _modelTargets.Count) return;
+                if (_suppressCallbacks || b.Disabled || idx >= _modelTargets.Count) return;
                 string target = _modelTargets[idx];
                 _cfg.SelectedModel = target;
                 NotifyChanged(immediateSave: true);
@@ -811,6 +850,8 @@ public sealed class SettingsPanel : IDisposable
         Button autoBtn = _modelBtns[0];
         autoBtn.Visible = true;
         autoBtn.Disabled = switching;
+        autoBtn.AddThemeColorOverride("font_disabled_color", Hud.Muted);
+        autoBtn.AddThemeStyleboxOverride("disabled", _modelUnavailableStyle);
         _modelTargets.Add("auto");
         autoBtn.Text = isAuto
             ? (zh ? "★ 自动按角色匹配  ● 当前启用" : "★ Auto-Match by Character  ● Active")
@@ -822,19 +863,19 @@ public sealed class SettingsPanel : IDisposable
         autoBtn.AddThemeStyleboxOverride("pressed", _modelHoverStyle);
 
         // Rows 1..N: Individual .pt checkpoints (full untruncated filename + step)
-        for (int i = 0; i < models.Count; i++)
+        for (int i = 0; i < presentation.Length; i++)
         {
-            ModelOption m = models[i];
+            ModelPresentation item = presentation[i];
+            ModelOption m = item.Option;
             Button btn = _modelBtns[i + 1];
             btn.Visible = true;
-            btn.Disabled = switching;
+            btn.Disabled = switching || !item.Selectable;
+            btn.AddThemeColorOverride("font_disabled_color", Hud.Muted);
+            btn.AddThemeStyleboxOverride("disabled", _modelUnavailableStyle);
             _modelTargets.Add(m.Id);
 
             bool isPinnedHere = !isAuto && (string.Equals(selectedModel, m.Id, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(selectedModel, m.File, StringComparison.OrdinalIgnoreCase));
-            bool isMismatchActive = m.Active && !string.IsNullOrEmpty(runChar) && !string.IsNullOrEmpty(m.Character)
-                && !string.Equals(runChar, m.Character, StringComparison.OrdinalIgnoreCase);
-
             string roleTag = string.IsNullOrEmpty(m.Character)
                 ? (zh ? "[未识别]" : "[?]")
                 : "[" + Labels.CharacterName(m.Character) + "]";
@@ -853,18 +894,20 @@ public sealed class SettingsPanel : IDisposable
             }
             bool mentionsDread = displayName.Contains("dread", StringComparison.OrdinalIgnoreCase) || displayName.Contains("恐惧");
             string dreadTag = m.IsDread && !mentionsDread ? (zh ? " [恐惧]" : " [Dread]") : "";
-            btn.Text = $"{prefix}{roleTag} {displayName}{dreadTag}{suffix}";
+            string fitTag = item.Fit switch
+            {
+                ModelFit.Match => zh ? "[可用] " : "[Available] ",
+                ModelFit.OtherRole => zh ? "[其他角色] " : "[Other character] ",
+                ModelFit.UnknownRole => zh ? "[角色未知] " : "[Unverified character] ",
+                _ => "",
+            };
+            btn.Text = $"{fitTag}{prefix}{roleTag} {displayName}{dreadTag}{suffix}";
             btn.TooltipText = btn.Text;
 
             if (m.Failed)
             {
                 btn.AddThemeColorOverride("font_color", Hud.Bad);
                 btn.AddThemeStyleboxOverride("normal", _modelFailedStyle);
-            }
-            else if (isMismatchActive)
-            {
-                btn.AddThemeColorOverride("font_color", Hud.Bad);
-                btn.AddThemeStyleboxOverride("normal", _modelMismatchActiveStyle);
             }
             else if (isPinnedHere)
             {
@@ -878,8 +921,8 @@ public sealed class SettingsPanel : IDisposable
             }
             else
             {
-                btn.AddThemeColorOverride("font_color", Hud.Cream);
-                btn.AddThemeStyleboxOverride("normal", _modelIdleStyle);
+                btn.AddThemeColorOverride("font_color", item.Fit == ModelFit.Match ? (_touchMode ? TouchHudTheme.Mint : Hud.Good) : Hud.Cream);
+                btn.AddThemeStyleboxOverride("normal", item.Fit == ModelFit.Match ? _modelMatchStyle : _modelIdleStyle);
             }
             btn.AddThemeStyleboxOverride("hover", _modelHoverStyle);
             btn.AddThemeStyleboxOverride("pressed", _modelHoverStyle);
@@ -899,7 +942,7 @@ public sealed class SettingsPanel : IDisposable
         bool wasVisible = _layer.Visible;
         FlushSaveNow();
         _layer.Visible = false;
-        _dragging = false;
+        _headerDrag.Reset();
         if (_panel.HasFocus())
         {
             _panel.ReleaseFocus();
@@ -996,6 +1039,7 @@ public sealed class SettingsPanel : IDisposable
     public void Tick(double nowMs)
     {
         _lastTickMs = nowMs;
+        if (Visible && _lastViewport != _panel.GetViewportRect().Size) FitToViewport();
         if ((_escReleasedBound || _escBlocking) && !Visible && _escReleaseCleanupAtMs > 0
             && (nowMs >= _escReleaseCleanupAtMs || (nowMs >= _escReleaseMinCleanupMs && !Input.IsKeyPressed(Key.Escape))))
         {
@@ -1020,6 +1064,17 @@ public sealed class SettingsPanel : IDisposable
         {
             vp = new Vector2(1920, 1080);
         }
+        _lastViewport = vp;
+        if (_touchMode)
+        {
+            Vector2 target = new(Math.Min(vp.X * 0.92f, 1200f), Math.Min(vp.Y * 0.88f, 920f));
+            _scroll.CustomMinimumSize = Vector2.Zero;
+            _panel.CustomMinimumSize = target;
+            _panel.ResetSize();
+            _panel.Position = _positionedOnce ? ClampSettingsPosition(_panel.Position, vp) : (vp - _panel.Size) * 0.5f;
+            _positionedOnce = true;
+            return;
+        }
         float panelW = Math.Clamp(660f * _scale, 420f, Math.Max(420f, vp.X - 28f));
         float scrollH = Math.Clamp(vp.Y * 0.80f - 175f * _scale, 220f, 660f * _scale);
         _panel.CustomMinimumSize = new Vector2(panelW, 0);
@@ -1042,6 +1097,56 @@ public sealed class SettingsPanel : IDisposable
             p.Y = Math.Clamp(p.Y, 0, Math.Max(0, vp.Y - 60));
             _panel.Position = p;
         }
+    }
+
+    private int SettingsFontSize(int desktopSize) => _touchMode
+        ? Math.Max(22, (int)Math.Round((desktopSize + 12) * _scale))
+        : Math.Max(10, (int)(desktopSize * _scale));
+
+    private void SetControlMin(Control control, float desktopWidth, float desktopHeight, float touchWidth = 88f)
+    {
+        control.CustomMinimumSize = _touchMode ? new Vector2(touchWidth, TouchControlHeight)
+            : new Vector2(desktopWidth * _scale, desktopHeight * _scale);
+    }
+
+    private Container MakeSettingsGroup(Control parent)
+    {
+        Container group = _touchMode ? new VBoxContainer() : new HFlowContainer();
+        group.MouseFilter = Control.MouseFilterEnum.Ignore;
+        group.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        group.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
+        group.AddThemeConstantOverride("v_separation", (int)(6 * _scale));
+        parent.AddChild(group);
+        return group;
+    }
+
+    private void AddTouchOptions(Control parent)
+    {
+        bool zh = Labels.Chinese;
+        void Apply()
+        {
+            _saveDirty = true;
+            FlushSaveNow();
+            UiRebuildRequested?.Invoke();
+        }
+        AddTogglePill(parent, zh ? "触控模式（手机串流）" : "Touch Mode (Phone Streaming)", () => _cfg.HudTouchMode, enabled =>
+        {
+            _cfg.HudTouchMode = enabled;
+            Apply();
+        });
+        AddCycleSelector(parent, zh ? "触控缩放" : "Touch Scale", 8,
+            () => (int)Math.Round((_cfg.HudTouchScale - 0.8f) * 10),
+            index => { _cfg.HudTouchScale = (80 + 10 * index) / 100f; Apply(); },
+            index => $"{80 + 10 * index}%");
+    }
+
+    private void PageSettings(int direction)
+    {
+        VScrollBar bar = _scroll.GetVScrollBar();
+        // Keep a little overlap so a control that straddled the bottom remains easy to find.
+        double delta = Math.Max(1, bar.Page - 0.65 * TouchControlHeight);
+        _scroll.ScrollVertical = (int)Math.Round(Math.Clamp(bar.Value + direction * delta,
+            bar.MinValue, Math.Max(bar.MinValue, bar.MaxValue - bar.Page)));
     }
 
     private void AddChoicePill(Control parent, string label, Func<bool> isSelected, Action onSelect)
@@ -1087,7 +1192,7 @@ public sealed class SettingsPanel : IDisposable
         name.CustomMinimumSize = new Vector2(140 * _scale, 0);
 
         Button minus = MakeButton(row, "−", 13, new Color(1f, 1f, 1f, 0.06f), new Color(accentDim, 0.55f), Hud.Cream);
-        minus.CustomMinimumSize = new Vector2(26 * _scale, 24 * _scale);
+        SetControlMin(minus, 26, 24);
 
         HSlider slider = new HSlider
         {
@@ -1114,7 +1219,8 @@ public sealed class SettingsPanel : IDisposable
         row.AddChild(slider);
 
         Button plus = MakeButton(row, "+", 13, new Color(1f, 1f, 1f, 0.06f), new Color(accentDim, 0.55f), Hud.Cream);
-        plus.CustomMinimumSize = new Vector2(26 * _scale, 24 * _scale);
+        SetControlMin(plus, 26, 24);
+        if (_touchMode) SetControlMin(slider, 0, 0, touchWidth: 32);
 
         Label valLbl = MakeLabel(row, "", 13, accent);
         valLbl.CustomMinimumSize = new Vector2(66 * _scale, 0);
@@ -1194,7 +1300,7 @@ public sealed class SettingsPanel : IDisposable
         Color accent = Hud.ThemeAccent;
         Color accentDim = Hud.ThemeAccentDim;
         Button b = MakeButton(parent, label, 12, new Color(1f, 1f, 1f, 0.06f), new Color(accent, 0.35f), Hud.Cream);
-        if (expand)
+        if (expand || _touchMode)
         {
             b.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         }
@@ -1238,7 +1344,7 @@ public sealed class SettingsPanel : IDisposable
         Color accentDim = Hud.ThemeAccentDim;
         HBoxContainer wrap = new HBoxContainer
         {
-            SizeFlagsHorizontal = compact ? Control.SizeFlags.ShrinkBegin : Control.SizeFlags.ExpandFill,
+            SizeFlagsHorizontal = compact && !_touchMode ? Control.SizeFlags.ShrinkBegin : Control.SizeFlags.ExpandFill,
             MouseFilter = Control.MouseFilterEnum.Ignore,
         };
         wrap.AddThemeConstantOverride("separation", (int)(4 * _scale));
@@ -1251,17 +1357,17 @@ public sealed class SettingsPanel : IDisposable
         }
 
         Button prev = MakeButton(wrap, "◀", 11, new Color(1f, 1f, 1f, 0.06f), new Color(accentDim, 0.55f), Hud.Cream);
-        prev.CustomMinimumSize = new Vector2(24 * _scale, 24 * _scale);
+        SetControlMin(prev, 24, 24);
 
         Button valBtn = MakeButton(wrap, "", 12, new Color(accent, 0.12f), new Color(accent, 0.50f), accent);
-        valBtn.CustomMinimumSize = new Vector2(compact ? 74 * _scale : 0, 0);
-        if (!compact)
+        SetControlMin(valBtn, compact ? 74 : 0, 0);
+        if (!compact || _touchMode)
         {
             valBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         }
 
         Button next = MakeButton(wrap, "▶", 11, new Color(1f, 1f, 1f, 0.06f), new Color(accentDim, 0.55f), Hud.Cream);
-        next.CustomMinimumSize = new Vector2(24 * _scale, 24 * _scale);
+        SetControlMin(next, 24, 24);
 
         void Sync()
         {
@@ -1308,7 +1414,7 @@ public sealed class SettingsPanel : IDisposable
         name.TooltipText = label;
 
         Button minus = MakeButton(row, "−", 13, new Color(1f, 1f, 1f, 0.06f), new Color(accentDim, 0.55f), Hud.Cream);
-        minus.CustomMinimumSize = new Vector2(26 * _scale, 24 * _scale);
+        SetControlMin(minus, 26, 24);
 
         HSlider slider = new HSlider
         {
@@ -1335,7 +1441,8 @@ public sealed class SettingsPanel : IDisposable
         row.AddChild(slider);
 
         Button plus = MakeButton(row, "+", 13, new Color(1f, 1f, 1f, 0.06f), new Color(accentDim, 0.55f), Hud.Cream);
-        plus.CustomMinimumSize = new Vector2(26 * _scale, 24 * _scale);
+        SetControlMin(plus, 26, 24);
+        if (_touchMode) SetControlMin(slider, 0, 0, touchWidth: 32);
 
         Label valLbl = MakeLabel(row, "", 13, accent);
         valLbl.CustomMinimumSize = new Vector2(102 * _scale, 0);
@@ -1408,12 +1515,15 @@ public sealed class SettingsPanel : IDisposable
     private void ResetDefaults()
     {
         float oldScale = _cfg.HudScale;
+        float oldTouchScale = _cfg.HudTouchScale;
+        bool oldTouch = _cfg.HudTouchMode;
         string oldLang = Config.NormalizeLanguage(_cfg.Language);
         _cfg.ResetSettingsToDefaults();
         RefreshFromConfig();
         NotifyChanged(immediateSave: true);
         SelectModelRequested?.Invoke(_cfg.SelectedModel);
         bool needRebuild = Math.Abs(oldScale - _cfg.HudScale) >= 0.005f
+            || oldTouch != _cfg.HudTouchMode || Math.Abs(oldTouchScale - _cfg.HudTouchScale) >= 0.005f
             || !string.Equals(oldLang, Config.NormalizeLanguage(_cfg.Language), StringComparison.OrdinalIgnoreCase);
         if (needRebuild)
         {
@@ -1495,7 +1605,7 @@ public sealed class SettingsPanel : IDisposable
         {
             l.AddThemeFontOverride("font", font);
         }
-        l.AddThemeFontSizeOverride("font_size", Math.Max(10, (int)(size * _scale)));
+        l.AddThemeFontSizeOverride("font_size", SettingsFontSize(size));
         l.AddThemeColorOverride("font_color", color);
         l.AddThemeColorOverride("font_outline_color", new Color(0f, 0f, 0f, 0.85f));
         l.AddThemeConstantOverride("outline_size", Math.Max(1, (int)(2 * _scale)));
@@ -1528,7 +1638,8 @@ public sealed class SettingsPanel : IDisposable
         {
             b.AddThemeFontOverride("font", Hud.BodyFont);
         }
-        b.AddThemeFontSizeOverride("font_size", Math.Max(10, (int)(size * _scale)));
+        b.AddThemeFontSizeOverride("font_size", SettingsFontSize(size));
+        if (_touchMode) SetControlMin(b, 0, 0);
         b.AddThemeColorOverride("font_color", textColor);
         b.AddThemeColorOverride("font_hover_color", Hud.Cream);
         b.AddThemeColorOverride("font_pressed_color", Hud.ThemeAccent);
@@ -1536,6 +1647,7 @@ public sealed class SettingsPanel : IDisposable
         b.AddThemeStyleboxOverride("hover", MakeStyle(new Color(border, 0.28f), new Color(border, 0.95f), 5, 7, 3));
         b.AddThemeStyleboxOverride("pressed", MakeStyle(new Color(border, 0.40f), border, 5, 7, 3));
         parent.AddChild(b);
+        GodotHudInput.BindNativeButton(b);
         return b;
     }
 
@@ -1549,29 +1661,21 @@ public sealed class SettingsPanel : IDisposable
             }
             _panel.AcceptEvent();
             _panel.GetViewport()?.SetInputAsHandled();
-            return;
         }
-        if (e is InputEventMouseButton mb && mb.ButtonIndex == MouseButton.Left)
-        {
-            if (mb.Pressed)
-            {
-                _dragging = true;
-                _dragOffset = mb.GlobalPosition - _panel.Position;
-            }
-            else if (_dragging)
-            {
-                _dragging = false;
-            }
-            _panel.AcceptEvent();
-        }
-        else if (e is InputEventMouseMotion mm && _dragging)
-        {
-            Vector2 vp = _panel.GetViewportRect().Size;
-            Vector2 p = mm.GlobalPosition - _dragOffset;
-            p.X = Math.Clamp(p.X, 0, Math.Max(0, vp.X - _panel.Size.X));
-            p.Y = Math.Clamp(p.Y, 0, Math.Max(0, vp.Y - 60));
-            _panel.Position = p;
-            _panel.AcceptEvent();
-        }
+    }
+
+    private Vector2 ClampSettingsPosition(Vector2 p, Vector2 vp) => new(
+        Math.Clamp(p.X, 0, Math.Max(0, vp.X - _panel.Size.X)),
+        Math.Clamp(p.Y, 0, Math.Max(0, vp.Y - (_touchMode ? _panel.Size.Y : 60))));
+
+    private void OnHeaderInput(InputEvent e)
+    {
+        bool wasPressed = _headerDrag.Pressed;
+        PointerUpdate result = GodotHudInput.Route(_header, _headerDrag, e);
+        if (!result.Handled) return;
+        if (!wasPressed && _headerDrag.Pressed) _dragOrigin = _panel.Position;
+        TapUpdate update = result.Update;
+        if (update.Result is TapResult.Dragging or TapResult.DragEnded)
+            _panel.Position = ClampSettingsPosition(_dragOrigin + new Vector2(update.DeltaX, update.DeltaY), _panel.GetViewportRect().Size);
     }
 }

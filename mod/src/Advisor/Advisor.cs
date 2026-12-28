@@ -168,7 +168,8 @@ public sealed class AdvisorLoop : IDisposable
         Vector2? settingsPos,
         bool reopenSettings)
     {
-        _hud = new Hud(_root, _cfg.HudScale, hudPos, hudVisible, hudDetailed, hudCollapsed);
+        _hud = new Hud(_root, _cfg.HudScale, hudPos, hudVisible, hudDetailed, hudCollapsed,
+            _cfg.HudTouchMode, _cfg.HudTouchScale);
         _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey);
         _marks = new Highlighter(_root, _cfg.HudScale) { Enabled = _cfg.HighlightEnabled };
         _settings = new SettingsPanel(
@@ -211,19 +212,43 @@ public sealed class AdvisorLoop : IDisposable
             _nextScan = 0;
         };
         _settings.SelectModelRequested = RequestSelectModel;
-        _settings.RefreshModelsRequested = () => RequestListModels(refresh: true);
-        _hud.OpenSettings = () => _settings.Toggle();
-        _hud.DetailToggled = () => Render();
+        _settings.RefreshModelsRequested = () =>
+        {
+            if (_client.Connected) SyncSettingsModelState();
+            RequestListModels(refresh: true);
+        };
+        _hud.OpenSettings = () =>
+        {
+            if (!_settings.Visible) _settings.Show();
+        };
+        void SaveHudState()
+        {
+            try { _cfg.Save(_configPath); }
+            catch (Exception ex) { Log.Warn("Could not save HUD settings: " + ex.GetType().Name); }
+        }
+        _hud.DetailToggled = () =>
+        {
+            _cfg.StartDetailed = _hud.Detailed;
+            SaveHudState();
+            Render();
+        };
+        _hud.VisibilityChanged = visible =>
+        {
+            _cfg.StartVisible = visible;
+            SaveHudState();
+            Render();
+        };
         _hud.CollapsedChanged = collapsed =>
         {
             _cfg.HudCollapsed = collapsed;
-            try { _cfg.Save(_configPath); } catch { }
+            SaveHudState();
         };
         _hud.Moved = p =>
         {
+            if (_cfg.HudX == p.X && _cfg.HudY == p.Y) return;
             _cfg.HudX = p.X;
             _cfg.HudY = p.Y;
-            try { _cfg.Save(_configPath); } catch { }
+            SaveHudState();
         };
         SyncSettingsModelState();
         if (reopenSettings)
@@ -236,11 +261,11 @@ public sealed class AdvisorLoop : IDisposable
     {
         _pendingUiRebuild = false;
         bool wasSettingsOpen = _settings.Visible;
-        Vector2 settingsPos = _settings.PanelPosition;
-        Vector2 hudPos = _hud.Position;
+        Vector2? settingsPos = _hud.TouchMode == _cfg.HudTouchMode ? _settings.PanelPosition : null;
+        Vector2 hudPos = new(_cfg.HudX, _cfg.HudY);
         bool hudVisible = _hud.Visible;
         bool hudDetailed = _hud.Detailed;
-        bool hudCollapsed = _hud.Collapsed;
+        bool hudCollapsed = _cfg.HudCollapsed;
 
         Labels.Detect(_cfg.Language);
         Entry.EnsureFontsForCurrentLanguage();
@@ -489,20 +514,17 @@ public sealed class AdvisorLoop : IDisposable
 
     private string CurrentRunCharacterId()
     {
-        if (_shownState is ScanState.NoRun or ScanState.Multiplayer)
-        {
-            return "";
-        }
         try
         {
-            RunState? run = RunManager.Instance?.DebugOnlyGetState();
-            if (run != null && run.Players.Count == 1 && run.Players[0]?.Character?.Id != null)
-            {
-                return Labels.NormalizeCharacterId(run.Players[0].Character.Id.Entry);
-            }
+            RunManager? manager = RunManager.Instance;
+            if (manager == null || !manager.IsInProgress || manager.HasRunEnded) return "";
+            RunState? run = manager.DebugOnlyGetState();
+            if (run?.Players.Count != 1) return "";
+            return run.Players[0]?.Character?.Id != null
+                ? Labels.NormalizeCharacterId(run.Players[0].Character.Id.Entry)
+                : _liveFrameCharacter;
         }
-        catch { }
-        return _liveFrameCharacter;
+        catch { return ""; }
     }
 
     private GameMode CurrentRunGameModeEnum()
@@ -801,9 +823,7 @@ public sealed class AdvisorLoop : IDisposable
         }
         string runChar = CurrentRunCharacterId();
         string modelChar = _liveModelCharacter;
-        return !string.IsNullOrEmpty(runChar)
-            && !string.IsNullOrEmpty(modelChar)
-            && !string.Equals(runChar, modelChar, StringComparison.OrdinalIgnoreCase);
+        return ModelCompatibility.Classify(runChar, modelChar) == ModelFit.OtherRole;
     }
 
     private string? BuildMismatchWarning(out bool severe)
@@ -818,14 +838,26 @@ public sealed class AdvisorLoop : IDisposable
             severe = true;
             return (zh ? $"⚠ 切换模型失败：{_modelSwitchError}" : $"⚠ Model switch failed: {_modelSwitchError}") + pausedNote;
         }
+        string runChar = CurrentRunCharacterId();
         if (!_client.Connected)
         {
+            if (!string.IsNullOrEmpty(runChar) && !string.Equals(_cfg.SelectedModel, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                ModelOption pinned = _availableModels.Find(m => string.Equals(m.Id, _cfg.SelectedModel, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(m.File, _cfg.SelectedModel, StringComparison.OrdinalIgnoreCase));
+                if (ModelCompatibility.Classify(runChar, pinned.Character) == ModelFit.OtherRole)
+                {
+                    severe = true;
+                    string runName = Labels.CharacterName(runChar), modelName = Labels.CharacterName(pinned.Character);
+                    return zh
+                        ? $"⚠ 角色与模型不匹配：当前【{runName}】，已固定【{modelName}】模型。请在设置中选择可用模型或自动匹配。"
+                        : $"⚠ Character/model mismatch: playing [{runName}], with a [{modelName}] model pinned. In Settings choose a compatible model or Auto.";
+                }
+            }
             return null;
         }
-        string runChar = CurrentRunCharacterId();
         string modelChar = _liveModelCharacter;
-        if (!string.IsNullOrEmpty(runChar) && !string.IsNullOrEmpty(modelChar)
-            && !string.Equals(runChar, modelChar, StringComparison.OrdinalIgnoreCase))
+        if (ModelCompatibility.Classify(runChar, modelChar) == ModelFit.OtherRole)
         {
             severe = true;
             string runName = Labels.CharacterName(runChar);
@@ -948,12 +980,10 @@ public sealed class AdvisorLoop : IDisposable
         if (t && !_toggleDown)
         {
             _hud.Toggle();
-            Render();
         }
         if (d && !_detailDown)
         {
             _hud.ToggleDetail();
-            Render();
         }
         if (a && !_assistDown && _cfg.AssistClickEnabled)
         {
