@@ -89,7 +89,9 @@ class RemovalRule:
 
     def __init__(self, vocab: Vocab, table: Mapping[str, Any]) -> None:
         assert table["version"] == TABLE_VERSION, table["version"]
-        assert table["vocab_hash"] == vocab.hash, "removal table built for another vocabulary"
+        # The table is keyed by card name (see module docstring), so a table from an older vocabulary with the
+        # same table version stays usable across append-only vocab revisions: the cid() lookups below verify
+        # every named card exists in this vocabulary. vocab_hash is provenance only.
         index = vocab["card"].index
         n = vocab.size("card")
 

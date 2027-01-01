@@ -873,11 +873,14 @@ class TokenizerConfig:
     """``"frame"``: the map tables as the frame carries them. ``"no_combat"``: the DROP rule - a frame with
     GLOBAL[IN_COMBAT] = 1 and GLOBAL[KIND] != MAP is tokenized as if MAP_NODES, MAP_EDGES and ROUTE had 0 rows, with
     assertion A1 (no ACTIONS / OPTIONS / REFS row references a MAP_NODES row there). For a network fed by hosts with
-    RESET bit 1 (MAP_IN_COMBAT). notes/inputs2/contract.md 1; ``"decision"`` is not built (notes/inputs2/v2a.md 1)."""
+    RESET bit 1 (MAP_IN_COMBAT). ``"ahead"``: MAP_AHEAD - keep only the MAP_NODE tokens still reachable from the
+    CURRENT / REACHABLE nodes (or a boss / named by an action, option or reference), dropping the rest and their
+    ROUTE / map-node kids and vars. notes/inputs2/contract.md 1; ``"decision"`` is not built (notes/inputs2/v2a.md 1)."""
     route_summary: bool = False
     """One AHEAD kid row of the GLOBAL token in every frame: what lies ahead on the map, from the ROUTE rows and their
-    nodes (notes/inputs2/contract.md 2, v2a.md 2). Needs ``calc``, ``pool_children``, ``map_tokens = "no_combat"``
-    and frames with the map in fights (RESET bit 1: ``schema.reset_flags_for(..., map_in_combat=True)``)."""
+    nodes (notes/inputs2/contract.md 2, v2a.md 2). Needs ``calc``, ``pool_children``, ``map_tokens`` in
+    ``("no_combat", "ahead")`` and frames with the map in fights (RESET bit 1: ``schema.reset_flags_for(...,
+    map_in_combat=True)``)."""
     second_boss_table: bool = False
     """GLOBAL[SECOND_BOSS_ENCOUNTER] indexes its own embedding table ``encounter#second`` (notes/inputs2/contract.md
     4), so the two act-3 boss ids are no longer summed from one table."""
@@ -931,10 +934,10 @@ class TokenizerConfig:
             "mask_reward_relic_before_card uses the cycle-ban mask"
         assert self.rules_mode in ("mask", "teach", "free"), f"tokenizer.rules_mode {self.rules_mode!r}"
         assert self.rules_mode == "mask" or (self.cycle_ban and self.removal_rule),             "tokenizer.rules_mode teach / free needs cycle_ban and removal_rule"
-        assert self.map_tokens in ("frame", "no_combat"), \
-            f"tokenizer.map_tokens {self.map_tokens!r}: 'frame' or 'no_combat' (notes/inputs2/v2a.md 1)"
-        assert not self.route_summary or (self.calc and self.pool_children and self.map_tokens == "no_combat"), \
-            "tokenizer.route_summary needs calc, pool_children and map_tokens = 'no_combat'"
+        assert self.map_tokens in ("frame", "no_combat", "ahead"), \
+            f"tokenizer.map_tokens {self.map_tokens!r}: 'frame', 'no_combat' or 'ahead' (notes/inputs2/v2a.md 1)"
+        assert not self.route_summary or (self.calc and self.pool_children and self.map_tokens != "frame"), \
+            "tokenizer.route_summary needs calc, pool_children and map_tokens = 'no_combat' / 'ahead'"
         assert not self.structured_obs or self.pool_children, "tokenizer.structured_obs needs pool_children"
         assert not self.public_inputs_v2 or self.pool_children, "tokenizer.public_inputs_v2 needs pool_children"
         assert not self.calc5_inputs or self.pool_children, "tokenizer.calc5_inputs needs pool_children"
@@ -1679,6 +1682,7 @@ class Tokenizer:
                        _N_TAB_AH if config.route_summary else _N_TAB_ALL if config.calc else
                        N_TABLES_FORECAST if config.forecast else N_TABLES)
         self._drop = config.map_tokens == "no_combat"  # the DROP rule (notes/inputs2/contract.md 1)
+        self._ahead = config.map_tokens == "ahead"  # MAP_AHEAD post-pass: prune unreachable map nodes
         # vocab ids of the six room types of AHEAD slots 1-6 (unused, 0, without the route summary)
         self._pt_ids = (tuple(vocab.id("enum:MapPointType", n) for n in AHEAD_TYPES) if config.route_summary
                         else (0,) * len(AHEAD_TYPES))
@@ -1803,19 +1807,128 @@ class Tokenizer:
             f"calc6_inputs={self.config.calc6_inputs} calc6r6_inputs={self.config.calc6r6_inputs}"
         )
         if self._nat is not None:
-            return self._encode_native(W, fb, lens, sort)
-        if not sort:
-            return self._encode(W, fb, lens, None)
-        if self._pooled:
+            enc = self._encode_native(W, fb, lens, sort)
+        elif not sort:
+            enc = self._encode(W, fb, lens, None)
+        elif self._pooled:
             D = W[fb[:, None] + _DIR_CNT_IDX]  # (B, 16) row counts
             n_tok = 2 + D[:, _TOK_TABS_A].sum(1, dtype=np.int64)
             if self._drop:  # a DROP frame has no MAP_NODE tokens
                 n_tok -= np.where(_drop_frames(W[fb[:, None] + _GLOB_IDX]), D[:, _NODES], 0)
             order = self._bucket_order(n_tok)
-            return self._encode(W, fb[order], lens[order], order) if order is not None else self._encode(W, fb, lens, None)
-        enc = self._encode(W, fb, lens, None)
-        order = self._bucket_order(enc.counts[:, 0])
-        return self._encode(W, fb[order], lens[order], order) if order is not None else enc
+            enc = self._encode(W, fb[order], lens[order], order) if order is not None else self._encode(W, fb, lens, None)
+        else:
+            enc = self._encode(W, fb, lens, None)
+            order = self._bucket_order(enc.counts[:, 0])
+            if order is not None:
+                enc = self._encode(W, fb[order], lens[order], order)
+        return self._map_ahead(enc) if self._ahead else enc
+
+    def _map_ahead(self, enc: "EncodedBatch") -> "EncodedBatch":
+        """MAP_AHEAD (``map_tokens = "ahead"``; port of spire/tokenize.py ``map_ahead``): per sample, drop the
+        MAP_NODE tokens the player can no longer reach - keep the CURRENT / REACHABLE nodes, everything reachable
+        from them along out-edges, bosses, and any token named by an action, option, reference or pool owner; drop
+        their ROUTE kids and vars too. The whole sample stays when it has no CURRENT / REACHABLE node, too many
+        nodes, a malformed edge, or a REACHABLE node that is not a neighbour of CURRENT (free travel)."""
+        L = self.layout
+        node_cols = L.slot_cols[Ent.MAP_NODE]
+        state_col = int(np.flatnonzero(node_cols == int(MapNodeCol.STATE))[0])
+        flags_col = int(np.flatnonzero(node_cols == int(MapNodeCol.FLAGS))[0])
+        boss_mask = int(MapNodeFlag.BOSS) | int(MapNodeFlag.SECOND_BOSS)
+        r0, e0, cnt = enc.row0, enc.edge0, enc.counts
+        types, raw, rel, edges = enc.types, enc.raw, enc.rel, enc.edges
+        out_parts: list[tuple[Any, ...]] = []
+        new_counts = cnt.copy()
+        changed_all = False
+        for i in range(len(cnt)):
+            a, b = int(r0[i]), int(r0[i + 1])
+            ea, eb = int(e0[i]), int(e0[i + 1])
+            ty, rw, rl, ed = types[a:b], raw[a:b], rel[a:b], edges[ea:eb]
+            t, k, v, na = (int(x) for x in cnt[i])
+            n = b - a
+            node = ty[:t] == Ent.MAP_NODE
+            n_nodes = int(node.sum())
+            if n_nodes == 0 or n_nodes > 256:
+                out_parts.append((ty, rw, rl, ed)); continue
+            state = rw[:t, state_col]
+            is_cur = node & (state == 3)  # MapNodeState.CURRENT
+            is_next = node & (state == 1)  # MapNodeState.REACHABLE
+            any_cur, any_next = bool(is_cur.any()), bool(is_next.any())
+            if not (any_cur or any_next):
+                out_parts.append((ty, rw, rl, ed)); continue
+            keep = np.zeros(n, bool)
+            keep[:t] = is_cur | is_next
+            ok = True
+            if len(ed):
+                fr = ed[:, 0].astype(np.int64)
+                to = ed[:, 1].astype(np.int64)
+                direction = ed[:, 2]
+                if (fr < 0).any() or (to < 0).any() or (fr >= t).any() or (to >= t).any() \
+                        or not node[fr].all() or not node[to].all():
+                    ok = False
+                if ok:
+                    fwd = direction == 0
+                    beside = np.zeros(t, bool)
+                    cur_out = fwd & is_cur[np.clip(fr, 0, t - 1)]
+                    beside[to[cur_out]] = True
+                    if any_cur and bool((is_next[:t] & ~beside).any()):
+                        ok = False
+                if ok:
+                    fo, tof = fr[fwd], to[fwd]
+                    grown = True
+                    while grown:
+                        grown = False
+                        add = keep[fo] & ~keep[tof]
+                        if add.any():
+                            keep[tof[add]] = True
+                            grown = True
+            if not ok:
+                out_parts.append((ty, rw, rl, ed)); continue
+            keep[:t] |= node & ((rw[:t, flags_col].astype(np.int32) & boss_mask) != 0)
+            for c in (1, 2):
+                x = rl[:, c].astype(np.int64)
+                good = (x >= 0) & (x < n)
+                keep[x[good]] = True
+            x = rl[t + k + v:, 0].astype(np.int64)
+            good = (x >= 0) & (x < n)
+            keep[x[good]] = True
+            gone = np.zeros(n, bool)
+            gone[:t] = node & ~keep[:t]
+            own = rl[t:t + k + v, 0].astype(np.int64)
+            own_tok = (own >= 0) & (own < t)
+            gone[t:t + k + v] = own_tok & node[np.clip(own, 0, t - 1)] & ~keep[np.clip(own, 0, t - 1)]
+            kept = ~gone
+            if kept.all():
+                out_parts.append((ty, rw, rl, ed)); continue
+            changed_all = True
+            num = np.full(n, -1, np.int64)
+            num[kept] = np.arange(int(kept.sum()))
+            new_ty = ty[kept]
+            new_rw = rw[kept]
+            new_rl = rl[kept].astype(np.int64)
+            valid = (new_rl >= 0) & (new_rl < n)
+            new_rl[valid] = num[new_rl[valid]]
+            new_rl = new_rl.astype(rl.dtype)
+            if len(ed):
+                nf, nt = num[fr], num[to]
+                eok = (nf >= 0) & (nt >= 0)
+                new_ed = np.stack([nf[eok], nt[eok], direction[eok]], axis=1).astype(ed.dtype)
+            else:
+                new_ed = ed
+            new_counts[i] = (int((~gone[:t]).sum()), int((~gone[t:t + k]).sum()),
+                             int((~gone[t + k:t + k + v]).sum()), na)
+            out_parts.append((new_ty, new_rw, new_rl, new_ed))
+        if not changed_all:
+            return enc
+        r0n = np.zeros(len(cnt) + 1, np.int64)
+        e0n = np.zeros(len(cnt) + 1, np.int64)
+        np.cumsum([len(p[0]) for p in out_parts], out=r0n[1:])
+        np.cumsum([len(p[3]) for p in out_parts], out=e0n[1:])
+        out = EncodedBatch(np.concatenate([p[0] for p in out_parts]), np.concatenate([p[1] for p in out_parts]),
+                           np.concatenate([p[2] for p in out_parts]), np.concatenate([p[3] for p in out_parts]),
+                           enc.cond, new_counts, r0n, e0n, enc.order, enc.words, enc.act0, enc.card_base)
+        out.history, out.ban_cards = enc.history, enc.ban_cards
+        return out
 
     def _encode_native(self, W: I32, fb: I64, lens: I64, sort: bool) -> "EncodedBatch":
         """Pooled layout via ``spire._native`` (one C loop over the frames; same output)."""

@@ -522,6 +522,10 @@ class ModelConfig:
     """Zero-init pure-Python MacroPubRunFixV1 residual branch inside MacroObsV1Module fixing I-09 + I-14 (False = off)."""
     crystal_mech_v2: bool = False
     """Zero-init pure-Python Crystal Sphere v2 exact rectangular placement & Relic gate module (False = off)."""
+    cut: tuple[str, ...] = ()
+    """Training-silenced input modules (checkpoint ``model_config.cut``): their tensors stay in the file, but
+    their forward contribution is skipped. ``"macro_fights"`` skips macro_obs_v1 on combat_fast (plain fight)
+    frames; ``"ic1"`` / ``"ic2"`` / ``"oc1"`` / ``"dd1"`` / ``"rc1"`` skip the matching control module."""
     orb_control_v1: bool = False
     """Zero-init Defect Orb-Control v1 reader for Calc6r3 CARDS.HAND_FLAGS bits 4..7 + continuous orb context."""
     fool_control_v1: bool = False
@@ -597,6 +601,11 @@ class ModelConfig:
         assert isinstance(self.draw_top_select_v1, bool), f"draw_top_select_v1 {self.draw_top_select_v1!r}: bool"
         assert isinstance(self.dominated_and_power_first_v1, bool), f"dominated_and_power_first_v1 {self.dominated_and_power_first_v1!r}: bool"
         assert isinstance(self.enchant_select_v1, bool), f"enchant_select_v1 {self.enchant_select_v1!r}: bool"
+        cut = tuple(self.cut or ())
+        allowed_cut = ("macro_fights", "ic1", "ic2", "rc1", "oc1", "dd1")
+        bad = [c for c in cut if not isinstance(c, str) or c not in allowed_cut]
+        assert not bad, f"cut {bad!r}: allowed {allowed_cut}"
+        object.__setattr__(self, "cut", cut)
 
     def to_dict(self) -> dict[str, Any]:
         return model_config_dict(self)
@@ -655,6 +664,8 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["macro_pubrun_fix_v1"]
     if not config.crystal_mech_v2:
         del d["crystal_mech_v2"]
+    if not config.cut:
+        del d["cut"]
     if not config.orb_control_v1:
         del d["orb_control_v1"]
     if not config.fool_control_v1:
@@ -1577,7 +1588,7 @@ class SpireNet(nn.Module):
                 x = x + pf2_ent
                 mech_global_delta = pf2_pre if mech_global_delta is None else mech_global_delta + pf2_pre
                 mech_post_delta = pf2_post if mech_post_delta is None else mech_post_delta + pf2_post
-            if self.macro_obs_v1 is not None:
+            if self.macro_obs_v1 is not None and not (combat_fast and "macro_fights" in self.config.cut):
                 if _pre is not None:
                     _mo1_pre = _pre["mo1"]
                     if combat_fast:
@@ -1734,7 +1745,7 @@ class SpireNet(nn.Module):
                 T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw,
                 pre_feats=None if _pre is None else _pre.get("c6r6"),
             )
-        if self.orb_control_v1 is not None:
+        if self.orb_control_v1 is not None and "oc1" not in self.config.cut:
             P_tok = self.orb_control_v1.apply_post_kid_tok(
                 P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
                 T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
@@ -1746,19 +1757,19 @@ class SpireNet(nn.Module):
                 P_tok, types, batch["raw"], batch["rel"], dest, B, T,
                 pre_feats=None if _pre is None else _pre.get("fc1"),
             )
-        if self.defect_detail_v1 is not None:
+        if self.defect_detail_v1 is not None and "dd1" not in self.config.cut:
             P_tok = self.defect_detail_v1.apply_post_kid_tok(
                 P_tok, types, batch["raw"], batch["rel"], dest, T, BT, B,
                 pre_feats=None if _pre is None else _pre.get("dd1"),
             )
-        if self.ironclad_control_v1 is not None:
+        if self.ironclad_control_v1 is not None and "ic1" not in self.config.cut:
             P_tok = self.ironclad_control_v1.apply_post_kid_tok(
                 P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
                 T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
                 var_owner=R[v0:a0, 0],
                 pre_feats=None if _pre is None else _pre.get("ic1"),
             )
-        if self.ironclad_control_v2 is not None:
+        if self.ironclad_control_v2 is not None and "ic2" not in self.config.cut:
             P_tok = self.ironclad_control_v2.apply_post_kid_tok(
                 P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
                 T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
@@ -1778,7 +1789,7 @@ class SpireNet(nn.Module):
                 all_rel0=batch["rel"][:, 0],
                 pre_feats=None if _pre is None else _pre.get("sc2"),
             )
-        if self.regent_control_v1 is not None:
+        if self.regent_control_v1 is not None and "rc1" not in self.config.cut:
             P_tok = self.regent_control_v1.apply_post_kid_tok(
                 P_tok, types, batch["raw"], batch["rel"], dest, B, T,
                 pre_feats=None if _pre is None else _pre.get("rc1"),
