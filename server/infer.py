@@ -58,6 +58,8 @@ from ux_guard import UXGuard, UXGuardDecision
 log = logging.getLogger("advisor_infer")
 
 # Known v0.114.0, v0.113.1, and v0.113.0 hashes (append-only category ids).
+# Frames from the bundled game client always carry one of these; newer append-only
+# vocabs (e.g. v0.115.0 / Spire Spirit v5) are accepted in addition to their own hash.
 VOCAB_HASH_V01140 = -2099757099  # 0x82D83FD5
 CATALOG_HASH_V01140 = -1799481386  # 0x94BE17D6
 VOCAB_HASH_V01131 = -1205581798  # 0xB824481A
@@ -676,29 +678,46 @@ def _unique_dirs(dirs: Sequence[Path]) -> list[Path]:
     return out
 
 
-def candidate_vocab_dirs(ckpt_path: Path, extra: Mapping[str, Any], vocab_dir: Path | None = None) -> list[Path]:
-    """Local directories searched for vocab.json / catalog.json."""
-    dirs: list[Path] = []
+def _vocab_roots(ckpt_path: Path, vocab_dir: Path | None = None) -> list[Path]:
+    """Root directories that may hold vocab.json / catalog.json for any game version."""
+    roots: list[Path] = []
     if vocab_dir is not None:
-        vd = Path(vocab_dir)
-        dirs.append(vd)
-        dirs.append(vd / "v01131")
-    dirs.extend([
+        roots.append(Path(vocab_dir))
+    roots.extend([
         _REPO_DIR / "vocab",
-        _REPO_DIR / "vocab" / "v01131",
         _SERVER_DIR / "vocab",
-        _SERVER_DIR / "vocab" / "v01131",
         ckpt_path.parent.parent / "vocab",
-        ckpt_path.parent.parent / "vocab" / "v01131",
         ckpt_path.parent / "vocab",
         ckpt_path.parent,
     ])
+    return _unique_dirs(roots)
+
+
+def _expand_version_subdirs(dirs: Sequence[Path]) -> list[Path]:
+    """Each directory plus its immediate versioned subdirectories (v01131/, v0115/, ...)."""
+    out: list[Path] = []
+    for d in dirs:
+        out.append(d)
+        try:
+            subs = sorted(
+                p for p in d.iterdir()
+                if p.is_dir() and ((p / "vocab.json").is_file() or (p / "catalog.json").is_file())
+            )
+        except OSError:
+            subs = []
+        out.extend(subs)
+    return _unique_dirs(out)
+
+
+def candidate_vocab_dirs(ckpt_path: Path, extra: Mapping[str, Any], vocab_dir: Path | None = None) -> list[Path]:
+    """Local directories searched for vocab.json / catalog.json (any versioned subdir included)."""
+    dirs = _vocab_roots(ckpt_path, vocab_dir)
     raw_v = extra.get("vocab")
     if isinstance(raw_v, str) and raw_v not in ("synthetic", "host", "none"):
         p = Path(raw_v)
         if p.is_file():
             dirs.append(p.parent)
-    return _unique_dirs(dirs)
+    return _expand_version_subdirs(dirs)
 
 
 _KNOWN_VOCAB_VERSIONS: dict[int, str] = {
@@ -767,6 +786,8 @@ def resolve_vocab_and_catalog(
         searched_c: list[str] = []
         catalog = None
         catalog_path = None
+        fallback_catalog: Catalog | None = None
+        fallback_catalog_path: Path | None = None
         for d in cdirs:
             p = d / "catalog.json"
             if not p.is_file():
@@ -781,6 +802,17 @@ def resolve_vocab_and_catalog(
                 catalog = c
                 catalog_path = p.resolve()
                 break
+            if fallback_catalog is None:
+                fallback_catalog = c
+                fallback_catalog_path = p.resolve()
+        if catalog is None and fallback_catalog is not None:
+            log.warning(
+                "no catalog.json matches checkpoint catalog_hash %s (%s); using closest catalog %s (%s) — "
+                "catalog-derived static features may differ slightly from training",
+                hex32(want_chash), want_chash, fallback_catalog_path, hex32(fallback_catalog.hash),
+            )
+            catalog = fallback_catalog
+            catalog_path = fallback_catalog_path
         if catalog is None:
             raise FileNotFoundError(
                 f"no local catalog.json matches checkpoint catalog_hash {hex32(want_chash)} ({want_chash}); "
@@ -796,27 +828,20 @@ def resolve_removal_ratings(
     extra_ratings: str,
     vocab_dir: Path | None = None,
 ) -> Path:
-    """Resolve local removal-ratings.json strictly by version and vocab.hash."""
-    candidates: list[Path] = []
-    if vocab_dir is not None:
-        vd = Path(vocab_dir)
-        candidates.append(vd / "removal-ratings.json")
-        candidates.append(vd / "v01131" / "removal-ratings.json")
-    candidates.extend([
-        _REPO_DIR / "vocab" / "removal-ratings.json",
-        _REPO_DIR / "vocab" / "v01131" / "removal-ratings.json",
-        _SERVER_DIR / "vocab" / "removal-ratings.json",
-        _SERVER_DIR / "vocab" / "v01131" / "removal-ratings.json",
-        ckpt_path.parent.parent / "vocab" / "removal-ratings.json",
-        ckpt_path.parent.parent / "vocab" / "v01131" / "removal-ratings.json",
-        ckpt_path.parent / "removal-ratings.json",
-    ])
+    """Resolve local removal-ratings.json by table version, preferring an exact vocab_hash match.
+
+    Ratings are keyed by card name, not vocab id, so an append-only vocab revision can reuse the
+    nearest table of the same table version; only an incompatible table version is rejected.
+    """
+    bases = _vocab_roots(ckpt_path, vocab_dir)
     if extra_ratings:
         p = Path(extra_ratings)
         if p.is_file():
-            candidates.append(p)
+            bases.insert(0, p.parent)
+    candidates = [d / "removal-ratings.json" for d in _expand_version_subdirs(bases)]
     checked: list[str] = []
     seen: set[str] = set()
+    fallback: tuple[Path, int] | None = None
     for p in candidates:
         if not p.is_file():
             continue
@@ -828,8 +853,19 @@ def resolve_removal_ratings(
         vh = int(table.get("vocab_hash", 0))
         ver = table.get("version")
         checked.append(f"{p} (v={ver}, hash={hex32(vh)})")
-        if ver == REMOVAL_TABLE_VERSION and vh == vocab.hash:
+        if ver != REMOVAL_TABLE_VERSION:
+            continue
+        if vh == vocab.hash:
             return p.resolve()
+        if fallback is None:
+            fallback = (p.resolve(), vh)
+    if fallback is not None:
+        log.warning(
+            "no removal-ratings.json matches vocab_hash %s (%s); using %s (table vocab_hash %s) — "
+            "ratings are keyed by card name, safe across append-only vocab revisions",
+            hex32(vocab.hash), vocab.hash, fallback[0], hex32(fallback[1]),
+        )
+        return fallback[0]
     raise FileNotFoundError(
         f"no local removal-ratings.json matches vocab_hash {hex32(vocab.hash)} ({vocab.hash}); "
         f"checked: {checked}"
@@ -1330,11 +1366,9 @@ def load_model(
     if isinstance(raw_ckpt_rf, int) and not isinstance(raw_ckpt_rf, bool) and raw_ckpt_rf > 0:
         ckpt_reset_flags = int(raw_ckpt_rf) & ~int(ResetFlag.HIDDEN)
 
-    accepted = (
-        COMPATIBLE_VOCAB_HASHES
-        if vocab.hash in COMPATIBLE_VOCAB_HASHES
-        else frozenset({vocab.hash})
-    )
+    # Vocab categories are append-only: the bundled game client frames against the bundled
+    # (legacy) vocab, while a checkpoint may carry its own newer vocab hash. Accept both.
+    accepted = COMPATIBLE_VOCAB_HASHES | {vocab.hash}
 
     loaded_char = meta_char or infer_character_from_ckpt_name(ckpt_path, probe_file=False)
     if loaded_char is not None:
