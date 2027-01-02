@@ -756,7 +756,7 @@ class DominatedAndPowerFirstV1Module(nn.Module):
             if pid > 0
         )
 
-        self._id_arr_avail = _lookup_id(vocab, "enum:ArrowStatus", "Available")
+        self._id_arr_avail = _lookup_id(vocab, "enum:ArrowStatus", "Retrieved")
         self._id_v_dmg = _lookup_id(vocab, "var_name", "Damage")
         self._id_v_calc_dmg = _lookup_id(vocab, "var_name", "CalculatedDamage")
         self._id_v_blk = _lookup_id(vocab, "var_name", "Block")
